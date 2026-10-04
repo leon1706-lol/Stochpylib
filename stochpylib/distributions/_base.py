@@ -193,27 +193,34 @@ class Distribution:
 
     def ks_test(self, data):
         data = np.sort(np.asarray(data, dtype=float))
-        n = len(data)
-        cdf_vals = np.array([self.cdf(x) for x in data])
-        i = np.arange(1, n + 1)
-        d_plus = np.max(i / n - cdf_vals)
-        d_minus = np.max(cdf_vals - (i - 1) / n)
-        d_stat = max(d_plus, d_minus)
-        lam = max((np.sqrt(n) + 0.12 + 0.11 / np.sqrt(n)) * d_stat, 0.0)
-        p_value = 2.0 * sum(
-            (-1) ** (k - 1) * np.exp(-2.0 * k**2 * lam**2) for k in range(1, 101)
-        )
-        p_value = float(np.clip(p_value, 0.0, 1.0))
-        return float(d_stat), p_value
+        return _ks_from_cdf(np.array([self.cdf(x) for x in data]))
+
+
+def _ks_from_cdf(cdf_vals):
+    """One-sample KS statistic and Stephens-corrected asymptotic p-value from the model cdf
+    evaluated at the *sorted* sample."""
+    n = len(cdf_vals)
+    i = np.arange(1, n + 1)
+    d_plus = np.max(i / n - cdf_vals)
+    d_minus = np.max(cdf_vals - (i - 1) / n)
+    d_stat = max(d_plus, d_minus)
+    lam = max((np.sqrt(n) + 0.12 + 0.11 / np.sqrt(n)) * d_stat, 0.0)
+    p_value = 2.0 * sum((-1) ** (k - 1) * np.exp(-2.0 * k**2 * lam**2) for k in range(1, 101))
+    return float(d_stat), float(np.clip(p_value, 0.0, 1.0))
 
 
 class MultivariateDistribution:
     """Base class for multivariate distributions.
 
-    ``.ppf()``, ``.skewness()``, ``.kurtosis()``, and ``.ks_test()`` have no single standard
-    generalization to the multivariate case and raise ``NotImplementedError`` rather than fake a
-    scalar/approximate answer. ``.cdf()`` is computed via Monte Carlo integration (approximate by
-    construction — exact multivariate CDF integration from scratch is impractical).
+    ``.mgf(t)``/``.cf(t)`` take a vector ``t`` of shape ``(d,)`` (scalar result) or ``(m, d)``
+    (``m`` results); matrix variates take ``T`` of shape ``(p, p)``/``(m, p, p)``. A class whose
+    mgf or cf has no closed form raises ``NotImplementedError``; one for which the mgf provably
+    does not exist raises ``ValueError``. ``.skewness()``/``.kurtosis()`` return the vector of
+    *marginal* values where the marginals are known (``NotImplementedError`` otherwise), and
+    ``.ks_test(data)`` is a radial (Mahalanobis) or Bonferroni-over-marginals test where one exists
+    (``NotImplementedError`` otherwise). ``.ppf()`` has no standard multivariate generalization and
+    always raises. ``.cdf()`` is computed via Monte Carlo integration (approximate by
+    construction).
     """
 
     def pdf(self, x):
@@ -245,14 +252,37 @@ class MultivariateDistribution:
     def ppf(self, q):
         raise NotImplementedError("not defined for multivariate distributions")
 
+    def mgf(self, t):
+        raise NotImplementedError(f"{type(self).__name__}.mgf has no closed form")
+
+    def cf(self, t):
+        raise NotImplementedError(f"{type(self).__name__}.cf has no closed form")
+
     def skewness(self):
-        raise NotImplementedError("not defined for multivariate distributions")
+        raise NotImplementedError(f"{type(self).__name__}: marginal skewness is not available")
 
     def kurtosis(self):
-        raise NotImplementedError("not defined for multivariate distributions")
+        raise NotImplementedError(f"{type(self).__name__}: marginal kurtosis is not available")
 
     def ks_test(self, data):
-        raise NotImplementedError("not defined for multivariate distributions")
+        raise NotImplementedError(f"{type(self).__name__}: no one-sample KS test is defined")
+
+    @staticmethod
+    def _batch(t, ndim):
+        """``(array of shape (m,) + core, was_single)`` for an argument of core dimension ``ndim``."""
+        t = np.asarray(t)
+        single = t.ndim == ndim
+        return (t[None] if single else t), single
+
+    def _bonferroni_ks(self, data, marginal_cdfs):
+        """Bonferroni-corrected KS over the marginals: ``(max D, min(1, d * min p))``."""
+        data = np.atleast_2d(np.asarray(data, dtype=float))
+        d = data.shape[1]
+        res = []
+        for j in range(d):
+            x = np.sort(data[:, j])
+            res.append(_ks_from_cdf(np.asarray(marginal_cdfs[j](x), dtype=float)))
+        return max(r[0] for r in res), float(min(1.0, d * min(r[1] for r in res)))
 
 
 def regularized_gamma_lower(a, x):

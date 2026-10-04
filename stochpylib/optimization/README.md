@@ -100,34 +100,18 @@ natively on numpy/scipy.
   algorithm is implemented from its published update rule, and the test suite compares
   against scipy independently.
 
-## Known limitations
+## New in V0.20.5
 
-- **The metaheuristics are single-run, not restarted.** `CMA_ES`, `DifferentialEvolution`
-  and `SimulatedAnnealing` regularly land in a local basin on strongly multimodal problems
-  (Rastrigin in 5+ dimensions); the published restart schemes (IPOP/BIPOP-CMA) are not
-  implemented, so wrap them in your own restart loop when the global optimum matters.
-- **`RMSProp` settles in an `O(learning_rate)` neighbourhood.** Its step is normalized to
-  roughly the learning rate regardless of gradient size, so without decay it oscillates
-  around the minimum rather than converging to it. `AdaGrad`'s non-decaying accumulator has
-  the opposite failure mode: it can stall before arriving.
-- **`Adadelta` is slow by construction.** The update-RMS accumulator starts at zero, so the
-  first steps are of order `sqrt(epsilon)`; the paper's `learning_rate=1.0` needs far more
-  iterations than Adam on a well-conditioned problem.
-- **`InteriorPoint` handles equalities by penalty, not by a KKT step.** They are satisfied
-  only to `O(1/mu_eq)`, and `x0` must be strictly feasible for the inequalities. Use
-  `AugmentedLagrangian` when equalities dominate.
-- **`LagrangianRelaxation` does not guarantee feasibility.** It returns the least-infeasible
-  primal iterate (the usual recovery heuristic); its genuine output is the dual lower bound
-  in `extras["dual_bound"]`. Its `ctol` default is correspondingly looser (`1e-4`), because
-  subgradient dual ascent converges at `O(1/k)`.
-- **`ActiveSet` is a QP solver.** It builds `G`/`c` from the Hessian and gradient at `x0`, so
-  a non-quadratic objective is solved as its second-order model there, not globally.
-- **`BayesianOptimization` maximizes its acquisition by random candidate search.** A
-  `n_candidates` uniform sample is scored rather than the acquisition being optimized
-  properly, which is adequate in low dimension and degrades above roughly ten.
-- **No autodiff.** Missing gradients and Hessians are finite differences, so derivative-free
-  Hessians cost `O(dim^2)` evaluations and carry `~1e-4` accuracy; supply `grad=`/`hess=`
-  whenever you have them.
+- **Restarts**: `CMA_ES(restarts=, restart_strategy="ipop"|"bipop")`, `DifferentialEvolution(restarts=)`, `SimulatedAnnealing(restarts=)` (shared seeded stream, `n_restarts`, `restart_history`).
+- **Schedules and accumulators**: `lr_schedule=` (`inverse_sqrt`, `inverse`, `exponential`, callable) on the gradient optimisers, `RMSProp(centered=True)`, `AdaGrad(initial_accumulator=)`.
+- **Constrained**: `InteriorPoint` runs a phase-I search from any `x0` and satisfies equalities through an augmented-Lagrangian loop; `LagrangianRelaxation(primal_recovery="averaging", polish=True)`; `ActiveSet(sqp=True, bounds=)`.
+- **`BayesianOptimization`** polishes acquisition candidates with `LBFGS` and fits GP hyperparameters each iteration. **Gradients are native**: `Objective(gradient="auto"|"fd"|"autodiff")` differentiates numpy objectives exactly (`extras["gradient_method"]`).
+
+## Notes
+
+- A constant learning rate leaves `RMSProp` oscillating in an `O(learning_rate)` neighbourhood and `AdaGrad` can stall; pass an `lr_schedule`. `Adadelta` is slow by construction (the published algorithm).
+- `LagrangianRelaxation`'s raw primal iterate is not feasible by theory; its guaranteed output is the dual bound, and `polish=True` recovers a feasible point for convex problems.
+- `ActiveSet` without `sqp=True` solves the second-order model at `x0`.
 
 Spec: vault `Modules/optimization.md` (private). Tests: `tests/optimization/tests.py`
 (oracles: `scipy.optimize`, closed-form quadratic/constrained solutions, published global

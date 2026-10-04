@@ -6,6 +6,7 @@ Every function returns a :class:`~stochpylib.statistics.RegressionResult`.
 """
 
 import math
+import warnings
 
 import numpy as np
 from scipy import optimize, special
@@ -164,25 +165,29 @@ def _mu_bounds(family, link):
     return max(flo, llo), min(fhi, lhi)
 
 
-def _deviance(family, y, mu, alpha=1.0):
+def _unit_deviance(family, y, mu, alpha=1.0):
     eps = 1e-10
     if family == "gaussian":
-        return np.sum((y - mu) ** 2)
+        return (y - mu) ** 2
     if family == "binomial":
         t1 = np.where(y > 0, y * np.log(np.clip(y, eps, None) / mu), 0.0)
         t2 = np.where(y < 1, (1 - y) * np.log(np.clip(1 - y, eps, None) / (1 - mu)), 0.0)
-        return 2.0 * np.sum(t1 + t2)
+        return 2.0 * (t1 + t2)
     if family == "poisson":
         t1 = np.where(y > 0, y * np.log(np.clip(y, eps, None) / mu), 0.0)
-        return 2.0 * np.sum(t1 - (y - mu))
+        return 2.0 * (t1 - (y - mu))
     if family == "gamma":
-        return 2.0 * np.sum(-np.log(np.clip(y, eps, None) / mu) + (y - mu) / mu)
+        return 2.0 * (-np.log(np.clip(y, eps, None) / mu) + (y - mu) / mu)
     if family == "inverse_gaussian":
-        return np.sum((y - mu) ** 2 / (mu ** 2 * y))
+        return (y - mu) ** 2 / (mu ** 2 * y)
     if family == "negative_binomial":
         t1 = np.where(y > 0, y * np.log(np.clip(y, eps, None) / mu), 0.0)
-        return 2.0 * np.sum(t1 - (y + 1.0 / alpha) * np.log((1 + alpha * y) / (1 + alpha * mu)))
+        return 2.0 * (t1 - (y + 1.0 / alpha) * np.log((1 + alpha * y) / (1 + alpha * mu)))
     raise ValueError(family)
+
+
+def _deviance(family, y, mu, alpha=1.0):
+    return np.sum(_unit_deviance(family, y, mu, alpha))
 
 
 def _loglik(family, y, mu, scale, alpha=1.0):
@@ -205,7 +210,7 @@ def _loglik(family, y, mu, scale, alpha=1.0):
 
 
 def glm(X, y, family="gaussian", link=None, weights=None, offset=None, alpha=1.0,
-        fit_intercept=True, max_iter=100, tol=1e-10):
+        fit_intercept=True, max_iter=100, tol=1e-10, step_halving=True):
     """Generalized linear model via iteratively reweighted least squares (IRLS).
 
     ``family``: ``"gaussian"``, ``"binomial"``, ``"poisson"``, ``"gamma"``,
@@ -214,6 +219,12 @@ def glm(X, y, family="gaussian", link=None, weights=None, offset=None, alpha=1.0
     conventions: dispersion (``dispersion_``) is fixed at 1 for binomial/poisson/
     negative_binomial and estimated as the Pearson chi-squared/df_resid otherwise;
     ``loglik_``/``aic_``/``bic_`` are evaluated at that dispersion.
+
+    ``step_halving=True`` (Marschner 2011, as ``glm2``) halves an IRLS step toward the previous
+    iterate whenever it leaves the family/link domain or increases the deviance, which makes
+    non-canonical pairings such as Poisson/identity converge when an interior MLE exists.
+    ``extras["converged"]``/``extras["n_iter"]`` report the outcome; a ``RuntimeWarning`` is
+    emitted if ``max_iter`` is exhausted.
     """
     family = family.lower()
     link = link or _DEFAULT_LINK[family]
@@ -233,7 +244,29 @@ def glm(X, y, family="gaussian", link=None, weights=None, offset=None, alpha=1.0
     eta = link_fn(mu) - off
     beta = np.zeros(p)
 
-    for _ in range(max_iter):
+    def inside_domain(eta_vec):
+        raw = inv_link(np.clip(eta_vec + off, eta_lo, eta_hi))
+        return bool(np.all(np.isfinite(raw)) and np.all(raw > lo) and np.all(raw < hi))
+
+    def weighted_deviance(eta_vec):
+        m = np.clip(inv_link(np.clip(eta_vec + off, eta_lo, eta_hi)), lo, hi)
+        return float(np.sum(w_prior * _unit_deviance(family, y, m, alpha)))
+
+    dev_old = None
+    if step_halving:
+        # a feasible, consistent start (eta in the column space of X): project the data-based
+        # start, falling back toward the constant fit when the projection leaves the domain
+        mean_y = float(np.average(y_clipped, weights=w_prior))
+        for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+            mu_s = np.clip((1.0 - t) * mu + t * mean_y, lo, hi)
+            b0, *_ = np.linalg.lstsq(Xd, link_fn(mu_s) - off, rcond=None)
+            if inside_domain(Xd @ b0):
+                beta, eta = b0, Xd @ b0
+                dev_old = weighted_deviance(eta)
+                break
+    converged = False
+    n_iter = 0
+    for n_iter in range(1, max_iter + 1):
         mu = np.clip(inv_link(np.clip(eta + off, eta_lo, eta_hi)), lo, hi)
         deta_dmu = deta_dmu_fn(mu)
         var = var_fn(mu)
@@ -244,10 +277,26 @@ def glm(X, y, family="gaussian", link=None, weights=None, offset=None, alpha=1.0
         Xw, zw = Xd * sw[:, None], z * sw
         beta_new, *_ = np.linalg.lstsq(Xw, zw, rcond=None)
         eta_new = Xd @ beta_new
-        if np.max(np.abs(eta_new - eta)) < tol * (1.0 + np.max(np.abs(eta))):
-            beta, eta = beta_new, eta_new
-            break
+        if step_halving and dev_old is not None:
+            step = 1.0
+            beta_try, eta_try = beta_new, eta_new
+            for _ in range(30):
+                dev_try = weighted_deviance(eta_try) if inside_domain(eta_try) else np.inf
+                if np.isfinite(dev_try) and dev_try <= dev_old + 1e-12 * (abs(dev_old) + 1.0):
+                    break
+                step *= 0.5
+                beta_try = beta + step * (beta_new - beta)
+                eta_try = Xd @ beta_try
+            beta_new, eta_new = beta_try, eta_try
+        dev_old = weighted_deviance(eta_new)
+        done = np.max(np.abs(eta_new - eta)) < tol * (1.0 + np.max(np.abs(eta)))
         beta, eta = beta_new, eta_new
+        if done:
+            converged = True
+            break
+    if not converged:
+        warnings.warn(f"glm IRLS did not converge in {max_iter} iterations", RuntimeWarning,
+                      stacklevel=2)
 
     mu = np.clip(inv_link(np.clip(eta + off, eta_lo, eta_hi)), lo, hi)
     deta_dmu = deta_dmu_fn(mu)
@@ -288,7 +337,10 @@ def glm(X, y, family="gaussian", link=None, weights=None, offset=None, alpha=1.0
         deviance_=deviance, null_deviance_=null_deviance, pseudo_r2_=pseudo_r2,
         dispersion_=dispersion, family=family, link=link,
     )
-    res.extras["_predict"] = lambda Xnew: inv_link(_design(Xnew, fit_intercept) @ beta)
+    res.extras["_predict"] = lambda Xnew, offset=0.0: inv_link(
+        _design(Xnew, fit_intercept) @ beta + offset)
+    res.extras["converged"] = converged
+    res.extras["n_iter"] = n_iter
     if family == "binomial":
         res.extras["_predict_proba"] = res.extras["_predict"]
     return res

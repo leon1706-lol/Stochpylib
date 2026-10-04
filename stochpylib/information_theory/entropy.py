@@ -152,16 +152,37 @@ class RenyiEntropy:
 
 
 class DifferentialEntropy:
-    """Continuous differential entropy via histogram binning.
+    """Differential entropy in bits of ``(n,)`` or ``(n, d)`` samples.
 
-    Uses the plug-in estimator: h(X) ~ H(digitised) - log(n_bins).
+    ``method="histogram"`` (default, 1-D): plug-in ``H(digitised) + log2(bin width)`` -- biased for
+    few samples. ``method="knn"``: the Kozachenko-Leonenko (1987) estimator
+    ``psi(n) - psi(k) + log V_d + (d/n) sum_i log eps_i`` (``eps_i`` the Euclidean distance to the
+    ``k``-th neighbour, ``V_d`` the unit-ball volume), consistent and nearly unbiased for smooth densities.
     """
 
-    def __init__(self, n_bins=50):
+    def __init__(self, n_bins=50, method="histogram", k=3):
+        if method not in ("histogram", "knn"):
+            raise ValueError("method must be 'histogram' or 'knn'")
         self.n_bins = int(n_bins)
+        self.method = method
+        self.k = int(k)
 
     def fit(self, samples):
-        samples = np.asarray(samples, dtype=float).ravel()
+        samples = np.asarray(samples, dtype=float)
+        if self.method == "knn":
+            from scipy import special
+
+            from stochpylib import _neighbors
+
+            X = samples.reshape(len(samples), -1)
+            n, d = X.shape
+            dist, _ = _neighbors.knn(X, self.k)
+            eps = np.maximum(dist[:, -1], 1e-300)
+            log_vd = 0.5 * d * np.log(np.pi) - special.gammaln(0.5 * d + 1.0)
+            nats = special.digamma(n) - special.digamma(self.k) + log_vd + d * np.mean(np.log(eps))
+            self.result_ = float(nats / np.log(2.0))
+            return self
+        samples = samples.ravel()
         hist, edges = np.histogram(samples, bins=self.n_bins)
         p = _normalise(hist)
         h_disc = _shannon_bits(p)

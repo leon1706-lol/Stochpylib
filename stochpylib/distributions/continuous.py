@@ -1130,6 +1130,18 @@ class VonMises(Distribution):
     def entropy(self):
         return np.log(2 * np.pi * special.i0(self.kappa)) - self.kappa * special.i1(self.kappa) / special.i0(self.kappa)
 
+    def skewness(self):
+        """Circular skewness (Fisher 1993, ``E sin 2(theta - mu) / (1 - rho_1)^(3/2)``): zero for a
+        symmetric von Mises."""
+        return 0.0
+
+    def kurtosis(self):
+        """Circular kurtosis (Fisher 1993) ``(rho_2 - rho_1^4) / (1 - rho_1)^2`` with
+        ``rho_p = I_p(kappa) / I_0(kappa)``; the linear ``mu_4/sigma^4 - 3`` does not apply on the circle."""
+        r1 = special.i1e(self.kappa) / special.i0e(self.kappa)
+        r2 = special.ive(2, self.kappa) / special.i0e(self.kappa)
+        return float((r2 - r1**4) / (1.0 - r1) ** 2) if r1 < 1.0 else float("nan")
+
     def rvs(self, size=1, random_state=None):
         rng = _rng(random_state)
         return rng.vonmises(self.mu, self.kappa, size=size)

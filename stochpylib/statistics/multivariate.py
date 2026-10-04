@@ -49,12 +49,15 @@ def PCA(X, n_components=None, standardize=False):
     return res
 
 
-def factor_analysis(X, n_factors, method="ml", rotation=None, standardize=True, max_iter=200):
+def factor_analysis(X, n_factors, method="ml", rotation=None, standardize=True, max_iter=200,
+                    n_starts=5, random_state=None):
     """Factor analysis on the correlation (``standardize=True``, the default and
     the ``statsmodels``-matching convention) or covariance matrix.
 
-    ``method="ml"``: maximum-likelihood via profiled Jöreskog concentration (BFGS
-    over the uniquenesses); ``method="pa"``: iterated principal-axis factoring.
+    ``method="ml"``: maximum-likelihood via profiled Jöreskog concentration (L-BFGS-B over the
+    uniquenesses) restarted from ``n_starts`` seeded perturbations of the SMC start, keeping the
+    lowest discrepancy (``extras["discrepancy"]``, ``extras["n_starts"]``);
+    ``method="pa"``: iterated principal-axis factoring.
     ``rotation``: ``None``, ``"varimax"``, or ``"quartimax"`` (Kaiser normalization).
     """
     X = _as_2d(X, "X")
@@ -67,11 +70,11 @@ def factor_analysis(X, n_factors, method="ml", rotation=None, standardize=True, 
     Z = (X - mean) / scale
     R = np.cov(Z, rowvar=False, ddof=1) if not standardize else np.corrcoef(Z, rowvar=False)
 
+    fa_extras = {}
     if method == "pa":
         psi = 1.0 - np.array([_smc(R, j) for j in range(p)])
         L = np.zeros((p, n_factors))
         for _ in range(max_iter):
-            R_reduced = R - np.diag(psi) + np.diag(1.0 - psi)
             reduced = R.copy()
             np.fill_diagonal(reduced, 1.0 - psi)
             w, V = np.linalg.eigh(reduced)
@@ -96,8 +99,17 @@ def factor_analysis(X, n_factors, method="ml", rotation=None, standardize=True, 
             return float(np.sum(w_rest - np.log(w_rest) - 1.0))
 
         x0 = np.log(np.clip(1.0 - np.array([_smc(R, j) for j in range(p)]), 0.05, 0.99))
-        res = optimize.minimize(neg_obj, x0, method="L-BFGS-B",
-                                 bounds=[(math.log(1e-4), math.log(1.0))] * p, options={"maxiter": max_iter})
+        bounds = [(math.log(1e-4), math.log(1.0))] * p
+        rng = _rng(random_state)
+        res = None
+        for start in range(max(int(n_starts), 1)):
+            xs = x0 if start == 0 else np.clip(x0 + rng.normal(0.0, 0.5, p), bounds[0][0],
+                                               bounds[0][1])
+            cand = optimize.minimize(neg_obj, xs, method="L-BFGS-B", bounds=bounds,
+                                     options={"maxiter": max_iter})
+            if res is None or cand.fun < res.fun - 1e-12:
+                res = cand
+        fa_extras = {"discrepancy": float(res.fun), "n_starts": max(int(n_starts), 1)}
         psi = np.exp(res.x)
         Psi_inv_sqrt = np.diag(1.0 / np.sqrt(psi))
         M = Psi_inv_sqrt @ R @ Psi_inv_sqrt
@@ -117,7 +129,8 @@ def factor_analysis(X, n_factors, method="ml", rotation=None, standardize=True, 
 
     communalities = np.sum(L ** 2, axis=1)
     return FactorResult(loadings_=L, uniquenesses_=psi, communalities_=communalities,
-                         loglik_=float(loglik), method=method, mean_=mean, scale_=scale)
+                         loglik_=float(loglik), method=method, mean_=mean, scale_=scale,
+                         extras=fa_extras)
 
 
 def _smc(R, j):
@@ -437,56 +450,96 @@ def _silhouette(X, labels):
     return float(np.mean(s))
 
 
-def MDS(D, n_components=2, method="classical", metric=True, max_iter=300, random_state=None):
+def _pairwise_dist(E):
+    return np.sqrt(np.sum((E[:, None, :] - E[None, :, :]) ** 2, axis=2))
+
+
+def _smacof_run(D, embedding, metric, max_iter):
+    """One SMACOF run from ``embedding``; returns ``(embedding, normalized stress, n_iter)``.
+    Non-metric disparities are the isotonic regression of the fitted distances against the
+    dissimilarity order, rescaled to ``sum d_hat^2 = n(n-1)/2`` (Kruskal), and the reported
+    stress is Kruskal's stress-1 against the fitted distances."""
+    n = D.shape[0]
+    iu = np.triu_indices(n, 1)
+    order = np.argsort(D[iu], kind="stable")
+    disparities = D.copy()
+
+    def update_disparities(dist_fit):
+        iso = _pava(dist_fit[iu][order])
+        dv = np.empty_like(iso)
+        dv[order] = iso
+        ss = float(np.sum(dv ** 2))
+        if ss > 0:
+            dv = dv * math.sqrt(dv.size / ss)
+        out = np.zeros((n, n))
+        out[iu] = dv
+        return out + out.T
+
+    prev_stress = np.inf
+    it = 0
+    for it in range(max_iter):
+        dist_fit = _pairwise_dist(embedding)
+        if not metric:
+            disparities = update_disparities(dist_fit)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = np.where(dist_fit > 1e-12, disparities / dist_fit, 0.0)
+        np.fill_diagonal(ratio, 0.0)
+        B = -ratio
+        B[np.diag_indices(n)] = np.sum(ratio, axis=1)
+        embedding = (B @ embedding) / n
+        stress = float(np.sum((disparities[iu] - dist_fit[iu]) ** 2))
+        if abs(prev_stress - stress) < 1e-9 * max(prev_stress, 1.0):
+            break
+        prev_stress = stress
+    dist_fit = _pairwise_dist(embedding)
+    if not metric:
+        disparities = update_disparities(dist_fit)
+    raw = float(np.sum((disparities[iu] - dist_fit[iu]) ** 2))
+    denom = float(np.sum((dist_fit[iu] if not metric else disparities[iu]) ** 2))
+    return embedding, (math.sqrt(raw / denom) if denom > 0 else 0.0), it + 1
+
+
+def MDS(D, n_components=2, method="classical", metric=True, max_iter=300, random_state=None,
+        n_init=4):
     """Multidimensional scaling. ``method="classical"``: Torgerson double-centering
     eigendecomposition (exact for a Euclidean distance matrix). ``method="smacof"``:
     Guttman-transform iterative stress majorization (metric, or non-metric with an
-    isotonic-regression disparity step when ``metric=False``)."""
+    isotonic-regression disparity step when ``metric=False``), run from ``n_init`` starts (the
+    classical solution plus seeded random configurations) keeping the lowest stress;
+    ``extras["stresses"]`` lists every run's stress."""
     D = np.asarray(D, dtype=float)
     n = D.shape[0]
     if D.shape != (n, n):
         raise ValueError("D must be a square distance matrix")
 
-    if method == "classical":
+    def classical():
         J = np.eye(n) - np.ones((n, n)) / n
         B = -0.5 * J @ (D ** 2) @ J
         w, V = np.linalg.eigh(B)
         order = np.argsort(w)[::-1][:n_components]
         w_top, V_top = np.clip(w[order], 0, None), V[:, order]
-        embedding = V_top * np.sqrt(w_top)
-        dist_fit = np.sqrt(np.sum((embedding[:, None, :] - embedding[None, :, :]) ** 2, axis=2))
+        return V_top * np.sqrt(w_top), w[order]
+
+    if method == "classical":
+        embedding, eigs = classical()
+        dist_fit = _pairwise_dist(embedding)
         iu = np.triu_indices(n, 1)
         stress = float(np.sqrt(np.sum((D[iu] - dist_fit[iu]) ** 2) / np.sum(D[iu] ** 2)))
-        return MDSResult(embedding_=embedding, stress_=stress, method="classical", eigenvalues_=w[order])
+        return MDSResult(embedding_=embedding, stress_=stress, method="classical",
+                         eigenvalues_=eigs)
 
     if method == "smacof":
         rng = _rng(random_state)
-        embedding = rng.normal(size=(n, n_components)) * D.max() / math.sqrt(n_components)
-        iu = np.triu_indices(n, 1)
-        disparities = D.copy()
-        prev_stress = np.inf
-        for it in range(max_iter):
-            dist_fit = np.sqrt(np.sum((embedding[:, None, :] - embedding[None, :, :]) ** 2, axis=2))
-            if not metric:
-                disparities = D.copy()
-                order = np.argsort(D[iu])
-                pooled = _pava(dist_fit[iu][order])
-                disparities[iu] = np.empty_like(pooled)
-                disparities[iu][order] = pooled
-                disparities.T[iu] = disparities[iu]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                ratio = np.where(dist_fit > 1e-12, disparities / dist_fit, 0.0)
-            np.fill_diagonal(ratio, 0.0)
-            B = -ratio  # Guttman transform matrix: B_ij = -w_ij*disparity_ij/dist_ij (j!=i)
-            B[np.diag_indices(n)] = np.sum(ratio, axis=1)  # B_ii = -sum_{j!=i} B_ij
-            embedding = (B @ embedding) / n
-            stress = float(np.sum((disparities[iu] - dist_fit[iu]) ** 2))
-            if abs(prev_stress - stress) < 1e-9 * max(prev_stress, 1.0):
-                prev_stress = stress
-                break
-            prev_stress = stress
-        stress_norm = float(math.sqrt(prev_stress / np.sum(disparities[iu] ** 2))) if np.sum(disparities[iu] ** 2) > 0 else 0.0
-        return MDSResult(embedding_=embedding, stress_=stress_norm, method="smacof", n_iter_=it + 1)
+        starts = []
+        init, _ = classical()
+        if np.all(np.std(init, axis=0) > 1e-12):
+            starts.append(init)
+        for _ in range(max(int(n_init), 1) - len(starts)):
+            starts.append(rng.normal(size=(n, n_components)) * D.max() / math.sqrt(n_components))
+        runs = [_smacof_run(D, e0, metric, max_iter) for e0 in starts]
+        best = min(runs, key=lambda r: r[1])
+        return MDSResult(embedding_=best[0], stress_=best[1], method="smacof", n_iter_=best[2],
+                         extras={"stresses": [r[1] for r in runs]})
 
     raise ValueError("method must be 'classical' or 'smacof'")
 

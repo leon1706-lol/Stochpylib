@@ -598,7 +598,7 @@ class TestGoodnessOfFit:
     def test_ks_matches_scipy_kstest(self):
         rng = np.random.default_rng(5)
         x = rng.standard_normal(500)
-        mine = goodness_of_fit(x, "Normal", tests=("ks",))["ks"]
+        mine = goodness_of_fit(x, "Normal", tests=("ks",), correction="none")["ks"]
         # Normal.fit() is the MLE (population std, ddof=0), not the sample std.
         ref = stats.kstest(x, lambda q: stats.norm(np.mean(x), np.std(x, ddof=0)).cdf(q))
         assert abs(mine.statistic - ref.statistic) < 1e-6
@@ -623,7 +623,7 @@ class TestGoodnessOfFit:
     def test_returns_test_result_instances(self):
         rng = np.random.default_rng(8)
         x = rng.standard_normal(300)
-        results = goodness_of_fit(x, "Normal")
+        results = goodness_of_fit(x, "Normal", n_bootstrap=19, random_state=0)
         for v in results.values():
             assert isinstance(v, stats_mod.TestResult)
 
@@ -1030,3 +1030,446 @@ class TestCompat:
         with pytest.raises(ImportError) as exc:
             jax_interface(np.array([1, 2, 3]))
         assert "stochpylib[jax]" in str(exc.value)
+
+
+def _fd_grad(f, x, h=1e-6):
+    x = np.asarray(x, dtype=float)
+    g = np.zeros(x.size)
+    for i in range(x.size):
+        d = np.zeros(x.size)
+        d[i] = h * max(1.0, abs(x.ravel()[i]))
+        up = (x.ravel() + d).reshape(x.shape)
+        dn = (x.ravel() - d).reshape(x.shape)
+        g[i] = (f(up) - f(dn)) / (2 * d[i])
+    return g
+
+
+def _fd_hess(f, x, h=1e-4):
+    x = np.asarray(x, dtype=float)
+    n = x.size
+    H = np.zeros((n, n))
+    for i in range(n):
+        d = np.zeros(n)
+        d[i] = h * max(1.0, abs(x.ravel()[i]))
+        gp = _fd_grad(f, (x.ravel() + d).reshape(x.shape))
+        gm = _fd_grad(f, (x.ravel() - d).reshape(x.shape))
+        H[:, i] = (gp - gm) / (2 * d[i])
+    return 0.5 * (H + H.T)
+
+
+_AD_RNG = np.random.default_rng(0)
+_AD_POS = _AD_RNG.uniform(0.3, 2.0, 3)
+_AD_ANY = _AD_RNG.normal(size=3)
+_AD_UNIT = _AD_RNG.uniform(0.1, 0.9, 3)
+_AD_A = _AD_RNG.normal(size=(3, 3))
+_AD_A = _AD_A @ _AD_A.T + 3 * np.eye(3)
+_AD_B = _AD_RNG.normal(size=3)
+_AD_M = _AD_RNG.normal(size=(4, 3))
+_AD_Y4 = _AD_RNG.normal(size=4)
+
+
+def _ad_sum(fn):
+    return lambda x: np.sum(fn(x))
+
+
+_AD_CASES = {
+    "exp": (_ad_sum(np.exp), _AD_ANY), "expm1": (_ad_sum(np.expm1), _AD_ANY),
+    "log": (_ad_sum(np.log), _AD_POS), "log2": (_ad_sum(np.log2), _AD_POS),
+    "log10": (_ad_sum(np.log10), _AD_POS), "log1p": (_ad_sum(np.log1p), _AD_POS),
+    "sqrt": (_ad_sum(np.sqrt), _AD_POS), "cbrt": (_ad_sum(np.cbrt), _AD_POS),
+    "square": (_ad_sum(np.square), _AD_ANY), "reciprocal": (_ad_sum(np.reciprocal), _AD_POS),
+    "sin": (_ad_sum(np.sin), _AD_ANY), "cos": (_ad_sum(np.cos), _AD_ANY),
+    "tan": (_ad_sum(np.tan), _AD_UNIT), "arcsin": (_ad_sum(np.arcsin), _AD_UNIT),
+    "arccos": (_ad_sum(np.arccos), _AD_UNIT), "arctan": (_ad_sum(np.arctan), _AD_ANY),
+    "sinh": (_ad_sum(np.sinh), _AD_ANY), "cosh": (_ad_sum(np.cosh), _AD_ANY),
+    "tanh": (_ad_sum(np.tanh), _AD_ANY), "arcsinh": (_ad_sum(np.arcsinh), _AD_ANY),
+    "arctanh": (_ad_sum(np.arctanh), _AD_UNIT), "abs": (_ad_sum(np.abs), _AD_ANY),
+    "gammaln": (_ad_sum(special.gammaln), _AD_POS), "gamma": (_ad_sum(special.gamma), _AD_POS),
+    "digamma": (_ad_sum(special.digamma), _AD_POS), "erf": (_ad_sum(special.erf), _AD_ANY),
+    "erfc": (_ad_sum(special.erfc), _AD_ANY), "ndtr": (_ad_sum(special.ndtr), _AD_ANY),
+    "log_ndtr": (_ad_sum(special.log_ndtr), _AD_ANY),
+    "expit": (_ad_sum(special.expit), _AD_ANY),
+    "log_expit": (_ad_sum(special.log_expit), _AD_ANY),
+    "logit": (_ad_sum(special.logit), _AD_UNIT), "i0": (_ad_sum(special.i0), _AD_ANY),
+    "i1": (_ad_sum(special.i1), _AD_ANY),
+    "pow_const": (lambda x: np.sum(x ** 2.5), _AD_POS),
+    "pow_jet": (lambda x: x[0] ** x[1], _AD_POS),
+    "rpow": (lambda x: np.sum(2.0 ** x), _AD_ANY),
+    "div": (lambda x: x[0] / x[1] + x[2] / x[0], _AD_POS),
+    "maximum": (lambda x: np.maximum(x[0], x[1]) * x[2], _AD_POS),
+    "minimum": (lambda x: np.minimum(x[0], 0.9) * x[2], _AD_POS),
+    "logaddexp": (lambda x: np.logaddexp(x[0], x[1]) * x[2], _AD_ANY),
+    "arctan2": (lambda x: np.arctan2(x[0], x[1]) * x[2], _AD_POS),
+    "hypot": (lambda x: np.hypot(x[0], x[1]) * x[2], _AD_POS),
+    "xlogy": (lambda x: special.xlogy(x[0], x[1]), _AD_POS),
+    "xlog1py": (lambda x: special.xlog1py(x[0], x[1]), _AD_POS),
+    "betaln": (lambda x: special.betaln(x[0], x[1]), _AD_POS),
+    "dot": (lambda x: np.dot(_AD_M, x) @ _AD_Y4, _AD_ANY),
+    "matmul": (lambda x: (_AD_M @ x) @ (_AD_M @ x), _AD_ANY),
+    "einsum": (lambda x: np.einsum("ij,j->i", _AD_M, x).sum() + np.einsum("i,i->", x, x), _AD_ANY),
+    "outer": (lambda x: np.sum(np.outer(x, x) ** 2), _AD_ANY),
+    "inner": (lambda x: np.inner(x, x) * np.inner(x, _AD_B), _AD_ANY),
+    "sum_axis": (lambda x: np.sum(np.sum(np.outer(x, x), axis=0) ** 2), _AD_ANY),
+    "mean_var_std": (lambda x: np.mean(x) + np.var(x) + np.std(x), _AD_ANY),
+    "cumsum": (lambda x: np.sum(np.cumsum(x) ** 2), _AD_ANY),
+    "diff": (lambda x: np.sum(np.diff(x) ** 2), _AD_ANY),
+    "prod": (lambda x: np.prod(x), _AD_ANY),
+    "index": (lambda x: x[0] * x[1] + x[2] ** 2, _AD_ANY),
+    "slice": (lambda x: np.sum(x[1:] * x[:-1]), _AD_ANY),
+    "concatenate": (lambda x: np.sum(np.concatenate([x, x[::-1] * 2.0, np.ones(2)]) ** 2),
+                    _AD_ANY),
+    "stack": (lambda x: np.sum(np.stack([x, x ** 2]) ** 2), _AD_ANY),
+    "hstack_vstack": (lambda x: np.sum(np.hstack([x, x]) ** 2)
+                      + np.sum(np.vstack([x, 2 * x]) ** 2), _AD_ANY),
+    "where": (lambda x: np.sum(np.where(x > 0, x ** 2, -x)), _AD_ANY),
+    "clip": (lambda x: np.sum(np.clip(x, -0.5, 0.5) * x), _AD_ANY),
+    "sort_max_min": (lambda x: np.sum(np.sort(x) * np.arange(3)) + np.max(x) ** 2 + np.min(x),
+                     _AD_ANY),
+    "reshape_transpose": (lambda x: np.sum(np.outer(x, x).reshape(9)[:4] ** 2)
+                          + np.sum(np.outer(x, x).T[0] ** 2), _AD_ANY),
+    "tile_repeat": (lambda x: np.sum(np.tile(x, 2) ** 2) + np.sum(np.repeat(x, 2) ** 3), _AD_ANY),
+    "diag_trace": (lambda x: np.sum(np.diag(x) ** 2) + np.trace(np.outer(x, x))
+                   + np.sum(np.diag(np.outer(x, x))), _AD_ANY),
+    "triu": (lambda x: np.sum(np.triu(np.outer(x, x)) ** 2), _AD_ANY),
+    "norm": (lambda x: np.linalg.norm(x) ** 3, _AD_ANY),
+    "take_flip": (lambda x: np.sum(np.take(x, [2, 0]) ** 2) + np.sum(np.flip(x) * np.arange(3)),
+                  _AD_ANY),
+    "solve": (lambda x: np.sum(np.linalg.solve(_AD_A + np.diag(np.exp(x)), _AD_B) ** 2), _AD_ANY),
+    "solve_matrix_rhs": (lambda x: np.sum(np.linalg.solve(
+        _AD_A + np.diag(np.exp(x)), np.outer(x, _AD_B)) ** 2), _AD_ANY),
+    "inv": (lambda x: np.sum(np.linalg.inv(_AD_A + np.diag(np.exp(x))) ** 2), _AD_ANY),
+    "slogdet": (lambda x: np.linalg.slogdet(_AD_A + np.diag(np.exp(x)))[1], _AD_ANY),
+    "det": (lambda x: np.linalg.det(_AD_A + np.diag(np.exp(x))), _AD_ANY),
+}
+
+
+class TestAutodiff:
+    @pytest.mark.parametrize("name", sorted(_AD_CASES))
+    def test_gradient_and_hessian_match_finite_differences(self, name):
+        from stochpylib.utils import grad, hessian, value_and_grad
+        f, x = _AD_CASES[name]
+        v, g = value_and_grad(f, x)
+        assert v == pytest.approx(float(f(np.asarray(x, dtype=float))), rel=1e-12)
+        np.testing.assert_allclose(g, grad(f, x))
+        np.testing.assert_allclose(g.ravel(), _fd_grad(lambda z: float(f(z)), x),
+                                   rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(hessian(f, x), _fd_hess(lambda z: float(f(z)), x),
+                                   rtol=2e-3, atol=1e-4)
+
+    def test_cholesky_gradient_and_hessian_fallback(self):
+        from stochpylib.utils import hessian, value_and_grad
+
+        def mvn_logp(x):
+            S = _AD_A + np.diag(np.exp(x))
+            L = np.linalg.cholesky(S)
+            z = np.linalg.solve(L, _AD_B)
+            return -0.5 * np.sum(z * z) - np.sum(np.log(np.diagonal(L)))
+
+        _, g = value_and_grad(mvn_logp, _AD_ANY)
+        np.testing.assert_allclose(g, _fd_grad(mvn_logp, _AD_ANY), rtol=1e-6, atol=1e-8)
+        np.testing.assert_allclose(hessian(mvn_logp, _AD_ANY), _fd_hess(mvn_logp, _AD_ANY),
+                                   rtol=1e-3, atol=1e-4)
+        with pytest.raises(TypeError):
+            hessian(mvn_logp, _AD_ANY, fallback=False)
+
+    def test_mvn_logpdf_gradient_is_exact(self):
+        from stochpylib.utils import grad
+        mu = np.array([0.3, -0.2, 1.0])
+        S = _AD_A
+        Sinv = np.linalg.inv(S)
+
+        def logp(x):
+            L = np.linalg.cholesky(S)
+            z = np.linalg.solve(L, x - mu)
+            return -0.5 * np.sum(z * z)
+
+        x = np.array([0.1, 0.4, -0.7])
+        np.testing.assert_allclose(grad(logp, x), -Sinv @ (x - mu), rtol=1e-10)
+
+    @pytest.mark.parametrize("fn", [
+        lambda x: np.sum(np.asarray(x) ** 2),
+        lambda x: float(x[0]) ** 2,
+        lambda x: x.__setitem__(0, 1.0),
+        lambda x: np.linalg.eigh(np.outer(x, x))[0][0],
+        lambda x: np.maximum.reduce(x),
+    ])
+    def test_coercing_and_unsupported_code_raises_autodiff_error(self, fn):
+        from stochpylib.utils.autodiff import AutodiffError, value_and_grad
+        with pytest.raises(AutodiffError):
+            value_and_grad(fn, _AD_ANY)
+
+    def test_jacobian_of_vector_function(self):
+        from stochpylib.utils import jacobian
+        x = np.array([0.4, 1.3, -0.6])
+
+        def f(z):
+            return np.stack([np.sum(z * z), z[0] * z[1], np.exp(z[2])])
+
+        J = jacobian(f, x)
+        assert J.shape == (3, 3)
+        for i in range(3):
+            np.testing.assert_allclose(J[i], _fd_grad(lambda z, i=i: float(f(z)[i]), x),
+                                       rtol=1e-5, atol=1e-7)
+
+    def test_constant_function_has_zero_gradient(self):
+        from stochpylib.utils import grad
+        np.testing.assert_array_equal(grad(lambda x: 3.0, _AD_ANY), np.zeros(3))
+
+    def test_logdensity_uses_autodiff_when_traceable(self):
+        from stochpylib.advanced_mcmc import LogDensity
+
+        def rosen_lp(t):
+            return -((1 - t[0]) ** 2 + 100 * (t[1] - t[0] ** 2) ** 2)
+
+        ld = LogDensity(rosen_lp)
+        x = np.array([0.3, 0.4])
+        analytic = np.array([2 * (1 - x[0]) + 400 * x[0] * (x[1] - x[0] ** 2),
+                             -200 * (x[1] - x[0] ** 2)])
+        np.testing.assert_allclose(ld.grad(x), analytic, rtol=1e-12)
+        assert ld.gradient_method_ == "autodiff"
+        H = ld.hessian(x)
+        assert ld.hessian_method_ == "autodiff"
+        np.testing.assert_allclose(H, [[-2 + 400 * x[1] - 1200 * x[0] ** 2, 400 * x[0]],
+                                       [400 * x[0], -200]], rtol=1e-12)
+
+    def test_logdensity_falls_back_and_strict_mode_raises(self):
+        from stochpylib.advanced_mcmc import LogDensity
+        from stochpylib.utils.autodiff import AutodiffError
+
+        def coercing(t):
+            return float(-np.sum(np.asarray(t, dtype=float) ** 2))
+
+        ld = LogDensity(coercing)
+        np.testing.assert_allclose(ld.grad(np.array([1.0, 2.0])), [-2.0, -4.0], atol=1e-6)
+        assert ld.gradient_method_ == "finite-difference"
+        with pytest.raises(AutodiffError):
+            LogDensity(coercing, gradient="autodiff").grad(np.array([1.0, 2.0]))
+        assert LogDensity(lambda t: -np.sum(t ** 2), gradient="fd").grad(
+            np.array([1.0, 2.0]))[0] == pytest.approx(-2.0, abs=1e-6)
+
+    def test_nuts_without_gradient_uses_autodiff_and_recovers_target(self):
+        from stochpylib.advanced_mcmc import ESS, NoUTurnSampler
+        cov = np.array([[1.0, 0.8, 0.0, 0.0, 0.0], [0.8, 1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 2.0, 0.5, 0.0], [0.0, 0.0, 0.5, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0, 0.5]])
+        prec = np.linalg.inv(cov)
+
+        def logp(t):
+            return -0.5 * (t @ prec @ t)
+
+        s = NoUTurnSampler(logp, n_samples=800, n_warmup=400, n_chains=2)
+        s.sample(np.zeros(5), random_state=3)
+        assert s.target.gradient_method_ == "autodiff"
+        draws = s.get_samples()
+        ess = np.array([ESS(s.chains_[:, :, j]) for j in range(5)])
+        se = np.sqrt(np.diag(cov)) / np.sqrt(ess)
+        assert np.all(np.abs(draws.mean(axis=0)) < 5 * se)
+
+    def test_bfgs_reports_autodiff_and_beats_finite_difference_cost(self):
+        from stochpylib.optimization import BFGS
+        from stochpylib.optimization._base import Objective
+
+        def rosen(x):
+            return (1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2
+
+        x0 = np.array([-1.2, 1.0])
+        opt = BFGS().minimize(rosen, x0=x0)
+        np.testing.assert_allclose(opt.x_, [1.0, 1.0], atol=1e-6)
+        fd_obj = Objective(rosen, gradient="fd")
+        fd_opt = BFGS().minimize(fd_obj, x0=x0)
+        assert opt.result_.nfev < fd_opt.result_.nfev
+        assert opt.result_.extras["gradient_method"] == "autodiff"
+
+    def test_neighbors_helpers_match_brute_force(self):
+        from stochpylib._neighbors import count_within, knn, sorted_window
+        X = np.random.default_rng(1).normal(size=(120, 3))
+        D = np.sqrt(((X[:, None] - X[None]) ** 2).sum(2))
+        np.fill_diagonal(D, np.inf)
+        d, i = knn(X, 4)
+        np.testing.assert_allclose(d, np.sort(D, axis=1)[:, :4])
+        assert np.array_equal(np.sort(D[np.arange(120)[:, None], i], axis=1), d)
+        np.testing.assert_array_equal(count_within(X, 0.9), (D < 0.9).sum(1))
+        Dc = np.abs(X[:, None] - X[None]).max(2)
+        np.fill_diagonal(Dc, np.inf)
+        np.testing.assert_allclose(knn(X, 2, metric="chebyshev")[0], np.sort(Dc, axis=1)[:, :2])
+        xs = np.sort(X[:, 0])
+        lo, hi = sorted_window(xs, [0.0], 0.5)
+        assert hi[0] - lo[0] == np.sum(np.abs(xs) <= 0.5)
+
+
+class TestGoodnessOfFitBootstrapCorrection:
+    def test_estimated_parameters_trigger_a_calibrated_bootstrap_pvalue(self):
+        rng = np.random.default_rng(1700)
+        trials, reject_corrected, reject_raw = 60, 0, 0
+        for i in range(trials):
+            x = rng.normal(5.0, 2.0, 40)
+            res = goodness_of_fit(x, "Normal", tests=("ks",), n_bootstrap=49, random_state=i)["ks"]
+            reject_corrected += res.pvalue < 0.05
+            reject_raw += res.extras["p_uncorrected"] < 0.05
+            assert res.extras["correction"] == "parametric bootstrap"
+        assert reject_raw / trials < 0.03
+        assert reject_corrected / trials < 0.16
+        assert reject_corrected >= reject_raw
+
+    def test_matches_lilliefors_on_skewed_and_normal_data(self):
+        from statsmodels.stats.diagnostic import lilliefors
+        rng = np.random.default_rng(1701)
+        skew = rng.exponential(size=80)
+        res = goodness_of_fit(skew, "Normal", tests=("ks",), n_bootstrap=999, random_state=1)["ks"]
+        assert res.pvalue < 0.01 and lilliefors(skew, pvalmethod="table")[1] < 0.01
+        norm = rng.normal(size=80)
+        res = goodness_of_fit(norm, "Normal", tests=("ks",), n_bootstrap=999, random_state=1)["ks"]
+        assert abs(res.pvalue - lilliefors(norm, pvalmethod="table")[1]) < 0.12
+
+    def test_corrects_ad_and_cvm_too_and_is_reproducible(self):
+        rng = np.random.default_rng(1702)
+        x = rng.gamma(3.0, 2.0, 60)
+        a = goodness_of_fit(x, "Gamma", tests=("ad", "cvm"), n_bootstrap=49, random_state=7)
+        b = goodness_of_fit(x, "Gamma", tests=("ad", "cvm"), n_bootstrap=49, random_state=7)
+        for key in ("ad", "cvm"):
+            assert a[key].pvalue == b[key].pvalue
+            assert a[key].pvalue >= 1.0 / 50 and a[key].extras["p_uncorrected"] is not None
+            assert a[key].pvalue != a[key].extras["p_uncorrected"] or a[key].pvalue == 1.0
+
+    def test_fitted_instances_are_not_corrected_unless_asked(self):
+        rng = np.random.default_rng(1703)
+        x = rng.normal(size=100)
+        inst = dist_mod.Normal(0.0, 1.0)
+        plain = goodness_of_fit(x, inst, tests=("ks",))["ks"]
+        assert "p_uncorrected" not in (plain.extras or {})
+        forced = goodness_of_fit(x, inst, tests=("ks",), correction="bootstrap", n_bootstrap=29,
+                                 random_state=0)["ks"]
+        assert forced.extras["n_bootstrap"] == 29
+        none = goodness_of_fit(x, "Normal", tests=("ks",), correction="none")["ks"]
+        assert "p_uncorrected" not in (none.extras or {})
+        with pytest.raises(ValueError):
+            goodness_of_fit(x, "Normal", correction="bogus")
+
+    def test_bins_controls_the_chi_squared_partition(self):
+        rng = np.random.default_rng(1704)
+        x = rng.normal(size=500)
+        d = dist_mod.Normal.fit(x)
+        a = goodness_of_fit(x, d, tests=("chi2",), bins=8, n_params=2)["chi2"]
+        b = goodness_of_fit(x, d, tests=("chi2",), bins=20, n_params=2)["chi2"]
+        assert a.df == 8 - 1 - 2 and b.df == 20 - 1 - 2
+
+
+class TestMissingImputationModels:
+    @staticmethod
+    def _mcar(rng, n=2000, p=0.3):
+        cov = np.array([[1.0, 0.6, 0.3], [0.6, 2.0, 0.5], [0.3, 0.5, 1.5]])
+        X = rng.multivariate_normal([0.0, 1.0, 2.0], cov, size=n)
+        Xm = X.copy()
+        Xm[rng.random(X.shape) < p] = np.nan
+        return X, Xm, cov
+
+    def test_em_recovers_the_covariance_not_a_shrunken_one(self):
+        rng = np.random.default_rng(1710)
+        X, Xm, cov = self._mcar(rng)
+        _, info = missing_imputation(Xm, "em", return_info=True, max_iter=500, tol=1e-8)
+        assert info["converged"]
+        full = np.cov(X, rowvar=False, ddof=0)
+        np.testing.assert_allclose(info["cov"], full, atol=0.15)
+        np.testing.assert_allclose(info["mean"], X.mean(axis=0), atol=0.1)
+        # the naive covariance of the single-imputed matrix is visibly shrunken
+        out = missing_imputation(Xm, "em", max_iter=500, tol=1e-8)
+        assert np.all(np.diag(np.cov(out, rowvar=False, ddof=0)) < np.diag(info["cov"]))
+
+    def test_mice_chooses_a_model_per_column_and_keeps_support(self):
+        rng = np.random.default_rng(1711)
+        B = np.column_stack([rng.normal(size=300), (rng.random(300) < 0.4).astype(float),
+                             rng.poisson(3, 300).astype(float)])
+        Bm = B.copy()
+        Bm[rng.random(B.shape) < 0.2] = np.nan
+        out, info = missing_imputation(Bm, "mice", return_info=True, random_state=2, max_iter=5)
+        assert info["kinds"] == ["normal", "binary", "count"]
+        miss1, miss2 = np.isnan(Bm[:, 1]), np.isnan(Bm[:, 2])
+        assert set(np.unique(out[miss1, 1])) <= {0.0, 1.0}
+        assert np.all(out[miss2, 2] >= 0) and np.all(out[miss2, 2] == np.round(out[miss2, 2]))
+        assert not np.isnan(out).any()
+
+    def test_mice_honours_max_iter_tol_and_multiple_imputation(self):
+        rng = np.random.default_rng(1712)
+        _, Xm, _ = self._mcar(rng, n=400)
+        _, info = missing_imputation(Xm, "mice", return_info=True, random_state=0, max_iter=30,
+                                     tol=1e-12)
+        assert info["iterations"] == 30 and info["converged"] is False
+        _, early = missing_imputation(Xm, "mice", return_info=True, random_state=0, max_iter=60,
+                                      tol=0.5)
+        assert early["converged"] and early["iterations"] < 60
+        runs = missing_imputation(Xm, "mice", random_state=1, n_imputations=3, max_iter=5)
+        assert len(runs) == 3 and all(r.shape == Xm.shape for r in runs)
+        assert not np.allclose(runs[0], runs[1])
+        again = missing_imputation(Xm, "mice", random_state=1, n_imputations=3, max_iter=5)
+        np.testing.assert_allclose(runs[2], again[2])
+
+    def test_mice_imputations_recover_the_marginal_moments(self):
+        rng = np.random.default_rng(1713)
+        X, Xm, _ = self._mcar(rng, n=3000, p=0.25)
+        out = missing_imputation(Xm, "mice", random_state=3, max_iter=10)
+        np.testing.assert_allclose(out.mean(axis=0), X.mean(axis=0), atol=0.12)
+        np.testing.assert_allclose(out.std(axis=0), X.std(axis=0), atol=0.15)
+
+
+class TestJITFallbackScope:
+    @staticmethod
+    def _fake_numba(monkeypatch, body):
+        import types
+
+        class CompileError(Exception):
+            pass
+
+        CompileError.__module__ = "numba.core.errors"
+        fake = types.ModuleType("numba")
+
+        def njit(**options):
+            def deco(fn):
+                def compiled(*a, **k):
+                    return body(fn, CompileError, *a, **k)
+                return compiled
+            return deco
+
+        fake.njit = njit
+        monkeypatch.setitem(sys.modules, "numba", fake)
+        monkeypatch.setattr("stochpylib.utils._backends.is_installed", lambda name: True)
+        return CompileError
+
+    def test_compiler_errors_fall_back_and_record_the_reason(self, monkeypatch):
+        def body(fn, err, *a, **k):
+            raise err("typing failed")
+
+        self._fake_numba(monkeypatch, body)
+
+        @JIT_compile(backend="numba")
+        def f(x):
+            return x * 3
+
+        with pytest.warns(RuntimeWarning, match="falling back"):
+            assert f(4) == 12
+        assert f.backend_ == "python" and "typing failed" in f.fallback_reason_
+
+    def test_user_exceptions_propagate_and_keep_the_compiled_backend(self, monkeypatch):
+        def body(fn, err, *a, **k):
+            return fn(*a, **k)
+
+        self._fake_numba(monkeypatch, body)
+
+        @JIT_compile(backend="numba")
+        def g(x):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            g(1)
+        assert g.backend_ == "numba" and g.fallback_reason_ is None
+
+
+def test_backend_maps_resolve_subclasses_and_report_unmapped_names():
+    from stochpylib.utils import _backends
+
+    class MyNormal(dist_mod.Normal):
+        pass
+
+    assert _backends._mapped_name(MyNormal(0, 1), _backends._TORCH_DIST_MAP) == "Normal"
+    assert _backends._mapped_name(dist_mod.Rayleigh(1.0), _backends._TORCH_DIST_MAP) is None
+    assert {"Chi2", "F", "Weibull", "Gumbel", "Pareto", "Kumaraswamy", "VonMises",
+            "NegBinomial", "Dirichlet", "MultivariateNormal"} <= set(_backends._TORCH_DIST_MAP)

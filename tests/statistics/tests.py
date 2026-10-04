@@ -582,16 +582,28 @@ def test_ks_test_one_sample_vs_scipy():
     assert r.pvalue == pytest.approx(ref.pvalue)
 
 
-def test_ks_test_two_sample_statistic_matches_and_pvalue_reasonable():
-    # Our p-value uses the classical asymptotic Kolmogorov formula, matching scipy's one-sample
-    # "asymp" but not ks_2samp's finite-sample refinement; the statistic always matches.
+@pytest.mark.parametrize("n,m", [(5, 7), (20, 20), (37, 51), (300, 250), (1000, 999)])
+def test_ks_test_two_sample_exact_matches_scipy_exact(n, m):
+    rng = np.random.default_rng(39 + n)
+    x = rng.normal(0, 1, n)
+    y = rng.normal(0.3, 1.2, m)
+    r = st.ks_test(x, y)
+    ref = sps.ks_2samp(x, y, method="exact")
+    assert r.statistic == pytest.approx(ref.statistic)
+    assert r.pvalue == pytest.approx(ref.pvalue, rel=1e-6)
+    assert r.extras["method"] == "exact"
+
+
+def test_ks_test_two_sample_asymp_keeps_the_classical_formula():
     rng = np.random.default_rng(39)
     x = rng.normal(0, 1, 300)
     y = rng.normal(0.2, 1.1, 250)
-    r = st.ks_test(x, y)
-    ref = sps.ks_2samp(x, y, method="asymp")
-    assert r.statistic == pytest.approx(ref.statistic)
-    assert r.pvalue == pytest.approx(ref.pvalue, rel=0.3)
+    r = st.ks_test(x, y, method="asymp")
+    lam = math.sqrt(300 * 250 / 550) * r.statistic
+    assert r.pvalue == pytest.approx(float(st_hyp._kolmogorov_sf(lam)), rel=1e-12)
+    assert r.extras["method"] == "asymp"
+    with pytest.raises(ValueError):
+        st.ks_test(x, y, method="bogus")
 
 
 def test_shapiro_wilk_vs_scipy():
@@ -1103,3 +1115,175 @@ def test_random_state_reproducibility():
     m1 = st.MDS(D, method="smacof", random_state=5)
     m2 = st.MDS(D, method="smacof", random_state=5)
     assert np.array_equal(m1.embedding_, m2.embedding_)
+
+
+def test_shapiro_wilk_monte_carlo_agrees_with_royston_and_scales_past_5000():
+    rng = np.random.default_rng(1401)
+    x = rng.normal(size=4000)
+    roy = st.shapiro_wilk(x, method="royston")
+    mc = st.shapiro_wilk(x, method="mc", n_mc=2000, random_state=1)
+    assert mc.statistic == pytest.approx(roy.statistic)
+    assert abs(mc.pvalue - roy.pvalue) < 4 * mc.extras["mc_se"] + 0.01
+    assert mc.extras["method"] == "mc"
+    assert st.shapiro_wilk(x, method="mc", random_state=1).pvalue == mc.pvalue
+    big = st.shapiro_wilk(rng.normal(size=8000), random_state=2)
+    assert big.pvalue > 0.01 and big.extras["method"] == "mc"
+    assert st.shapiro_wilk(rng.standard_t(3, size=8000), random_state=2).pvalue < 1e-3
+    with pytest.raises(ValueError):
+        st.shapiro_wilk(rng.normal(size=6000), method="royston")
+
+
+def _brute_rank_sum_p(ranks, n1, obs):
+    import itertools
+    vals = np.array([ranks[list(c)].sum() for c in itertools.combinations(range(len(ranks)), n1)])
+    cdf = float(np.mean(vals <= obs + 1e-9))
+    sf = float(np.mean(vals >= obs - 1e-9))
+    return cdf, sf
+
+
+def test_mann_whitney_exact_with_ties_matches_brute_force_enumeration():
+    x = np.array([1, 2, 2, 3, 5, 5, 7.0])
+    y = np.array([2, 3, 4, 5, 8, 9.0])
+    ranks = st_hyp._rank_with_ties(np.concatenate([x, y]))
+    cdf, sf = _brute_rank_sum_p(ranks, len(x), ranks[:len(x)].sum())
+    assert st.mann_whitney(x, y, method="exact").pvalue == pytest.approx(
+        min(1.0, 2 * min(cdf, sf)), abs=1e-12)
+    assert st.mann_whitney(x, y, method="exact", alternative="greater").pvalue == pytest.approx(
+        sf, abs=1e-12)
+    assert st.mann_whitney(x, y, method="exact", alternative="less").pvalue == pytest.approx(
+        cdf, abs=1e-12)
+    # unequal sizes in both orders give the same answer by symmetry
+    assert st.mann_whitney(y, x, method="exact").pvalue == pytest.approx(
+        st.mann_whitney(x, y, method="exact").pvalue, abs=1e-12)
+
+
+@pytest.mark.parametrize("alt", ["two-sided", "greater", "less"])
+def test_mann_whitney_exact_all_alternatives_vs_scipy(alt):
+    rng = np.random.default_rng(1402)
+    x, y = rng.normal(size=25), rng.normal(0.4, 1, size=31)
+    r = st.mann_whitney(x, y, method="exact", alternative=alt)
+    ref = sps.mannwhitneyu(x, y, method="exact", alternative=alt)
+    assert r.pvalue == pytest.approx(ref.pvalue, rel=1e-10)
+
+
+def test_mann_whitney_exact_runs_on_larger_samples_and_tracks_asymptotics():
+    rng = np.random.default_rng(1403)
+    x = np.round(rng.normal(size=40), 1)
+    y = np.round(rng.normal(0.2, 1, size=40), 1)
+    exact = st.mann_whitney(x, y, method="exact")
+    asym = st.mann_whitney(x, y, method="asymptotic")
+    assert abs(exact.pvalue - asym.pvalue) < 0.02
+
+
+def test_wilcoxon_exact_with_ties_matches_brute_force_enumeration():
+    import itertools
+    d = np.array([1.5, -0.5, 2, 2, -3, 1.5, 4, 0.7, -0.7, 2.5, 3.1, -1.2])
+    ranks = st_hyp._rank_with_ties(np.abs(d))
+    t_plus = ranks[d > 0].sum()
+    signs = np.array(list(itertools.product([0, 1], repeat=len(d))))
+    vals = (signs * ranks).sum(1)
+    assert st.wilcoxon(d, method="exact").pvalue == pytest.approx(
+        min(1.0, 2 * np.mean(vals <= min(t_plus, ranks.sum() - t_plus) + 1e-9)), abs=1e-12)
+    assert st.wilcoxon(d, method="exact", alternative="greater").pvalue == pytest.approx(
+        float(np.mean(vals >= t_plus - 1e-9)), abs=1e-12)
+    assert st.wilcoxon(d, method="exact", alternative="less").pvalue == pytest.approx(
+        float(np.mean(vals <= t_plus + 1e-9)), abs=1e-12)
+
+
+@pytest.mark.parametrize("alt", ["two-sided", "greater", "less"])
+def test_wilcoxon_exact_one_sided_alternatives_vs_scipy(alt):
+    d = np.arange(1, 16.0)
+    r = st.wilcoxon(d, method="exact", alternative=alt)
+    ref = sps.wilcoxon(d, method="exact", alternative=alt)
+    assert r.pvalue == pytest.approx(ref.pvalue, rel=1e-10)
+    rng = np.random.default_rng(1404)
+    d = rng.normal(0.4, 1, size=30)
+    assert st.wilcoxon(d, alternative=alt).pvalue == pytest.approx(
+        sps.wilcoxon(d, method="exact", alternative=alt).pvalue, rel=1e-10)
+
+
+@pytest.mark.parametrize("zero_method", ["wilcox", "pratt", "zsplit"])
+def test_wilcoxon_zero_methods_vs_scipy(zero_method):
+    rng = np.random.default_rng(1405)
+    d = np.concatenate([np.zeros(5), rng.normal(0.3, 1, size=55)])
+    r = st.wilcoxon(d, zero_method=zero_method)
+    ref = sps.wilcoxon(d, zero_method=zero_method)
+    assert r.pvalue == pytest.approx(ref.pvalue, rel=1e-10)
+    with pytest.raises(ValueError):
+        st.wilcoxon(d, zero_method="bogus")
+    if zero_method != "wilcox":
+        with pytest.raises(ValueError):
+            st.wilcoxon(d, zero_method=zero_method, method="exact")
+
+
+def test_glm_step_halving_recovers_constrained_mle_for_poisson_identity():
+    from scipy import optimize
+    rng = np.random.default_rng(1)
+    x = rng.uniform(0, 4, 30)
+    y = rng.poisson(0.05 + 1.2 * x).astype(float)
+
+    def nll(b):
+        m = b[0] + b[1] * x
+        return 1e10 if np.any(m <= 0) else -np.sum(y * np.log(m) - m)
+
+    ref = optimize.minimize(nll, [1.0, 1.0], method="Nelder-Mead",
+                            options={"xatol": 1e-10, "fatol": 1e-12, "maxiter": 5000}).x
+    good = st.glm(x[:, None], y, family="poisson", link="identity")
+    np.testing.assert_allclose(good.coef_, ref, atol=1e-5)
+    assert np.all(good.fitted_ > 0) and good.extras["converged"]
+    plain = st.glm(x[:, None], y, family="poisson", link="identity", step_halving=False)
+    assert np.max(np.abs(plain.coef_ - ref)) > 1e-2
+
+
+def test_glm_warns_when_not_converged_and_predict_uses_offset():
+    import warnings
+    rng = np.random.default_rng(1406)
+    Xo = rng.normal(size=(50, 1))
+    off = rng.normal(size=50)
+    yo = rng.poisson(np.exp(0.3 + 0.5 * Xo[:, 0] + off)).astype(float)
+    r = st.glm(Xo, yo, family="poisson", offset=off)
+    ref = sm.GLM(yo, sm.add_constant(Xo), family=sm.families.Poisson(), offset=off).fit()
+    np.testing.assert_allclose(r.coef_, ref.params, atol=1e-6)
+    np.testing.assert_allclose(r.predict(Xo, offset=off), ref.predict(sm.add_constant(Xo),
+                                                                     offset=off), rtol=1e-6)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        st.glm(Xo, yo, family="poisson", max_iter=1)
+    assert any(issubclass(w.category, RuntimeWarning) for w in caught)
+
+
+def test_factor_analysis_multi_start_never_worse_than_single_start():
+    rng = np.random.default_rng(1407)
+    Fz = rng.normal(size=(300, 2))
+    L = rng.uniform(0.3, 0.9, (6, 2))
+    X = Fz @ L.T + 0.5 * rng.normal(size=(300, 6))
+    multi = st.factor_analysis(X, 2, random_state=0)
+    single = st.factor_analysis(X, 2, n_starts=1)
+    assert multi.extras["n_starts"] == 5 and single.extras["n_starts"] == 1
+    assert multi.extras["discrepancy"] <= single.extras["discrepancy"] + 1e-12
+    ref = Factor(X, 2, method="ml").fit()
+    R = np.corrcoef(X, rowvar=False)
+    Sig = ref.loadings @ ref.loadings.T + np.diag(ref.uniqueness)
+
+    def disc(Sigma):
+        S_inv = np.linalg.inv(Sigma)
+        return float(np.trace(S_inv @ R) - np.linalg.slogdet(S_inv @ R)[1] - 6)
+
+    mine = multi.loadings_ @ multi.loadings_.T + np.diag(multi.uniquenesses_)
+    assert disc(mine) <= disc(Sig) + 1e-4
+
+
+def test_mds_nonmetric_smacof_recovers_monotone_distortion_and_multi_start_helps():
+    rng = np.random.default_rng(1408)
+    P = rng.normal(size=(20, 2))
+    D = np.sqrt(((P[:, None] - P[None]) ** 2).sum(2))
+    Dn = D ** 3
+    multi = st.MDS(Dn, 2, method="smacof", metric=False, random_state=0)
+    single = st.MDS(Dn, 2, method="smacof", metric=False, random_state=0, n_init=1)
+    assert multi.stress_ == pytest.approx(min(multi.extras["stresses"]))
+    assert multi.stress_ <= single.stress_ + 1e-12
+    assert multi.stress_ < 0.01
+    assert max(multi.extras["stresses"]) > multi.stress_
+    fit = np.sqrt(((multi.embedding_[:, None] - multi.embedding_[None]) ** 2).sum(2))
+    iu = np.triu_indices(20, 1)
+    assert sps.spearmanr(Dn[iu], fit[iu]).statistic > 0.999

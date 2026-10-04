@@ -24,6 +24,36 @@ _VALUES = _RNG.normal(size=60) + 0.05 * _COORDS[:, 0]
 _WINDOW = ((0.0, 10.0), (0.0, 10.0))
 
 
+@exercise("ObservationWindow")
+def _observation_window():
+    w = mod.ObservationWindow.polygon([(0, 0), (4, 0), (4, 2), (2, 2), (2, 4), (0, 4)])
+    pts = w.sample_uniform(80, random_state=1)
+    assert w.contains(pts).all() and abs(w.volume - 12.0) < 1e-12
+    k = mod.RipleyK(pts, w, r=np.array([0.2, 0.4]), correction="ripley")
+    assert np.all(np.isfinite(k.estimate))
+
+
+@exercise("SpaceTimeVariogram")
+def _space_time_variogram():
+    sp = mod.Semivariogram(model="exponential", nugget=0.0, sill=1.0, range=3.0)
+    tm = mod.Semivariogram(model="exponential", nugget=0.0, sill=1.0, range=2.0)
+    v = mod.SpaceTimeVariogram("product_sum", spatial=sp, temporal=tm, k=0.3)
+    assert v.gamma(0.0, 0.0) == 0.0 and v.gamma(1.0, 1.0) > 0.0
+
+
+@exercise("SpaceTimeKriging")
+def _space_time_kriging():
+    rng = np.random.default_rng(3)
+    X = rng.uniform(0, 10, size=(30, 2))
+    t = rng.uniform(0, 5, size=30)
+    y = np.sin(X[:, 0] / 3) + 0.2 * t
+    sp = mod.Semivariogram(model="exponential", nugget=0.0, sill=1.0, range=4.0)
+    tm = mod.Semivariogram(model="exponential", nugget=0.0, sill=1.0, range=3.0)
+    v = mod.SpaceTimeVariogram("separable", spatial=sp, temporal=tm)
+    pred = mod.SpaceTimeKriging(variogram=v).fit(X, y, times=t).predict(X[:3], times=t[:3])
+    assert np.allclose(pred, y[:3], atol=1e-6)
+
+
 @exercise("Variogram")
 def _variogram_base():
     v1 = mod.Semivariogram(model="spherical", nugget=0.1, sill=1.0, range=2.0)

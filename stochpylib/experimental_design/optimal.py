@@ -11,6 +11,7 @@ the Kiefer-Wolfowitz equivalence theorem).
 
 import numpy as np
 
+from stochpylib import _autodiff
 from stochpylib.experimental_design._base import OptimalDesign, _batched_inverse
 from stochpylib.experimental_design._common import _model_matrix, _model_terms, _sobol_reference
 
@@ -24,6 +25,7 @@ class D_OptimalDesign(OptimalDesign):
 
     kind = "D-optimal"
     criterion_name = "-log det(F'F)"
+    _continuous_kind = "D"
 
     def _score(self, M):
         _, logdet, singular = _batched_inverse(M)
@@ -35,6 +37,7 @@ class A_OptimalDesign(OptimalDesign):
 
     kind = "A-optimal"
     criterion_name = "trace((F'F)^-1)"
+    _continuous_kind = "A"
 
     def _score(self, M):
         inv, _, singular = _batched_inverse(M)
@@ -48,6 +51,7 @@ class G_OptimalDesign(OptimalDesign):
 
     kind = "G-optimal"
     criterion_name = "max f'(F'F)^-1 f"
+    _continuous_kind = "D"
 
     def _score(self, M):
         inv, _, singular = _batched_inverse(M[..., 0, :, :])
@@ -106,14 +110,14 @@ class T_OptimalDesign(OptimalDesign):
 
     def __init__(self, n_runs, true_model, rival_model="linear", n_factors=None,
                  candidates=None, levels=3, bounds=None, n_starts=5, max_iter=100, tol=1e-10,
-                 random_state=None):
+                 random_state=None, algorithm="fedorov"):
         if not callable(true_model):
             raise ValueError("true_model must be a callable eta(X) -> (n,)")
         self.true_model = true_model
         self.rival_model = rival_model
         super().__init__(n_runs, n_factors=n_factors, model=rival_model, candidates=candidates,
                          levels=levels, bounds=bounds, n_starts=n_starts, max_iter=max_iter,
-                         tol=tol, random_state=random_state)
+                         tol=tol, random_state=random_state, algorithm=algorithm)
 
     def _features(self, C):
         self._eta = np.asarray(self.true_model(C), dtype=float).ravel()
@@ -165,14 +169,15 @@ class BayesianDesign(OptimalDesign):
 
     def __init__(self, n_runs, model="linear", prior_precision=None, prior=None,
                  n_prior_samples=64, jacobian=None, n_factors=None, candidates=None, levels=3,
-                 bounds=None, n_starts=5, max_iter=100, tol=1e-10, random_state=None):
+                 bounds=None, n_starts=5, max_iter=100, tol=1e-10, random_state=None,
+                 algorithm="fedorov"):
         self.prior_precision = prior_precision
         self.prior = prior
         self.n_prior_samples = int(n_prior_samples)
         self.jacobian = jacobian
         super().__init__(n_runs, n_factors=n_factors, model=model, candidates=candidates,
                          levels=levels, bounds=bounds, n_starts=n_starts, max_iter=max_iter,
-                         tol=tol, random_state=random_state)
+                         tol=tol, random_state=random_state, algorithm=algorithm)
 
     def _nonlinear(self):
         return callable(self.model) and self.prior is not None
@@ -192,6 +197,9 @@ class BayesianDesign(OptimalDesign):
     def _jac(self, C, theta):
         if self.jacobian is not None:
             return np.asarray(self.jacobian(C, theta), dtype=float)
+        Jad = _autodiff.try_jacobian(lambda th: self.model(C, th), theta)
+        if Jad is not None:
+            return Jad
         q = len(theta)
         J = np.empty((len(C), q))
         for r in range(q):

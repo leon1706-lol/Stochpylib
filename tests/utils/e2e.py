@@ -322,6 +322,30 @@ def _jax_interface():
             mod.jax_interface(np.array([1.0, 2.0, 3.0]))
 
 
+@exercise("grad")
+def _grad():
+    g = mod.grad(lambda x: np.sum(np.sin(x) ** 2), np.array([0.3, 0.7]))
+    assert np.allclose(g, np.sin(2 * np.array([0.3, 0.7])))
+
+
+@exercise("value_and_grad")
+def _value_and_grad():
+    v, g = mod.value_and_grad(lambda x: x[0] ** 2 * x[1], np.array([2.0, 3.0]))
+    assert v == 12.0 and np.allclose(g, [12.0, 4.0])
+
+
+@exercise("jacobian")
+def _jacobian():
+    J = mod.jacobian(lambda x: np.stack([x[0] * x[1], x[0] + x[1]]), np.array([2.0, 3.0]))
+    assert np.allclose(J, [[3.0, 2.0], [1.0, 1.0]])
+
+
+@exercise("hessian")
+def _hessian():
+    H = mod.hessian(lambda x: x[0] ** 2 * x[1], np.array([2.0, 3.0]))
+    assert np.allclose(H, [[6.0, 4.0], [4.0, 0.0]])
+
+
 def test_every_public_name_is_exercised():
     assert set(EXERCISES) == set(mod.__all__), (
         set(mod.__all__) - set(EXERCISES), set(EXERCISES) - set(mod.__all__))

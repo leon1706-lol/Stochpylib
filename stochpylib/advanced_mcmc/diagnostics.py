@@ -201,13 +201,14 @@ def ESS(chains, method="bulk"):
 
 def GelmanRubin(chains):
     """Classic potential scale reduction factor with the Brooks-Gelman (1998) degrees-of-
-    freedom correction. Needs at least 2 chains. Returns a float (single parameter) or
-    ``(dim,)`` array.
+    freedom correction. A single chain is split into two halves (the split-chain form), so
+    the statistic is defined for any run with at least 4 draws per chain. Returns a float
+    (single parameter) or ``(dim,)`` array.
     """
     arr = _chains_3d(chains)
+    if arr.shape[0] < 2:
+        arr = _split(arr)
     m = arr.shape[0]
-    if m < 2:
-        raise ValueError("GelmanRubin needs at least 2 chains")
     dim = arr.shape[2]
     out = np.empty(dim)
     for d in range(dim):
@@ -237,14 +238,14 @@ def GelmanRubin(chains):
 def PSRF(chains):
     """Brooks & Gelman (1998) multivariate potential scale reduction factor.
 
-    Needs at least 2 chains. For a single parameter this reduces to a scalar ratio
-    (without the classic sqrt/df correction of :func:`GelmanRubin` -- the two agree only
+    A single chain is split into two halves. For a single parameter this reduces to a scalar
+    ratio (without the classic sqrt/df correction of :func:`GelmanRubin` -- the two agree only
     approximately).
     """
     arr = _chains_3d(chains)
+    if arr.shape[0] < 2:
+        arr = _split(arr)
     m, n, d = arr.shape
-    if m < 2:
-        raise ValueError("PSRF needs at least 2 chains")
     chain_means = arr.mean(axis=1)
     W = np.zeros((d, d))
     for c in range(m):
@@ -393,10 +394,21 @@ class RafteryLewisResult:
 
 
 def raftery_lewis(chain, q=0.025, r=0.005, s=0.95, eps=0.001):
-    """Raftery & Lewis (1992) run-length diagnostic for one univariate chain."""
-    x = np.asarray(chain, dtype=float).ravel()
-    if x.ndim != 1:
-        raise ValueError("raftery_lewis takes a single univariate chain")
+    """Raftery & Lewis (1992) run-length diagnostic.
+
+    A 1-D chain (or a single-column ``(n, 1)`` array) returns one :class:`RafteryLewisResult`;
+    an ``(n, d)`` array returns a list with one result per column; an ``(m, n, d)`` array pools
+    the ``m`` chains of each parameter and returns a list of ``d`` results.
+    """
+    arr = np.asarray(chain, dtype=float)
+    if arr.ndim == 2 and arr.shape[1] > 1:
+        return [raftery_lewis(arr[:, j], q, r, s, eps) for j in range(arr.shape[1])]
+    if arr.ndim == 3:
+        pooled = arr.transpose(2, 0, 1).reshape(arr.shape[2], -1)
+        return [raftery_lewis(pooled[j], q, r, s, eps) for j in range(arr.shape[2])]
+    if arr.ndim > 3 or (arr.ndim == 2 and arr.shape[1] == 0):
+        raise ValueError("raftery_lewis takes a 1-D chain, (n, d) or (m, n, d) draws")
+    x = arr.ravel()
     n = len(x)
     thresh = np.quantile(x, q)
     z_full = (x <= thresh).astype(int)
@@ -511,12 +523,47 @@ class TraceAnalysis:
         return out
 
     def geweke(self, first=0.1, last=0.5):
-        flat_per_chain = self.chains_.reshape(-1, self.chains_.shape[2]) \
-            if self.chains_.shape[0] == 1 else self.chains_[0]
-        return geweke_test(flat_per_chain, first=first, last=last)
+        """Geweke z-test per chain and parameter: ``statistic``/``pvalue`` have shape
+        ``(n_chains, dim)``."""
+        from stochpylib.statistics import TestResult
+
+        results = [geweke_test(self.chains_[c], first=first, last=last)
+                   for c in range(self.chains_.shape[0])]
+        return TestResult(statistic=np.array([np.atleast_1d(r.statistic) for r in results]),
+                          pvalue=np.array([np.atleast_1d(r.pvalue) for r in results]),
+                          null="chain segments share a mean", method="Geweke",
+                          extras={"first": first, "last": last})
 
     def running_mean(self):
         return np.cumsum(self.chains_, axis=1) / np.arange(1, self.chains_.shape[1] + 1)[None, :, None]
+
+    def to_figure(self, kind="trace"):
+        """Figure of the chains (needs ``stochpylib.viz``, an optional extra): ``"trace"`` (one
+        panel per parameter, titled with R-hat/ESS), ``"autocorr"`` (autocorrelation by lag, one
+        line per parameter) or ``"running_mean"`` (cumulative mean per parameter, one line per chain)."""
+        from stochpylib.viz import Figure, trace_plot
+
+        if kind == "trace":
+            return trace_plot(self.chains_, param_names=self.names)
+        fig = Figure()
+        ax = fig.ax
+        if kind == "autocorr":
+            ac = self.autocorr()
+            for j, name in enumerate(self.names):
+                ax.line(np.arange(ac.shape[1]), ac[j], label=name)
+            ax.set(title="Autocorrelation", xlabel="lag", ylabel="ACF", legend="best")
+            fig.data = {"autocorr": ac}
+        elif kind == "running_mean":
+            rm = self.running_mean()
+            for c in range(rm.shape[0]):
+                for j, name in enumerate(self.names):
+                    ax.line(np.arange(1, rm.shape[1] + 1), rm[c, :, j],
+                            label=f"{name} (chain {c})")
+            ax.set(title="Running mean", xlabel="iteration", ylabel="mean", legend="best")
+            fig.data = {"running_mean": rm}
+        else:
+            raise ValueError("kind must be 'trace', 'autocorr' or 'running_mean'")
+        return fig
 
     def thin(self, k):
         return TraceAnalysis(self.chains_[:, ::k, :], names=self.names)
@@ -526,7 +573,8 @@ class TraceAnalysis:
         std = self.std()
         mcse = self.mcse()
         q = self.quantiles()
-        rhat = np.atleast_1d(self.rhat())
+        rhat = np.atleast_1d(self.rhat()) if self.chains_.shape[1] >= 4 else np.full(
+            self.chains_.shape[2], np.nan)
         ess_bulk = np.atleast_1d(self.ess("bulk"))
         ess_tail = np.atleast_1d(self.ess("tail"))
         rows = []
@@ -543,7 +591,7 @@ class TraceAnalysis:
                 "q95": float(q[2, j]),
                 "ess_bulk": float(ess_bulk[j]),
                 "ess_tail": float(ess_tail[j]),
-                "rhat": float(rhat[j]) if (m >= 2 and n >= 4) else float("nan"),
+                "rhat": float(rhat[j]) if n >= 4 else float("nan"),
             })
         return rows
 

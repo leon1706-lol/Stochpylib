@@ -8,8 +8,7 @@ code (never re-derives them) and returns a :class:`~stochpylib.viz._figure.Figur
 import numpy as np
 
 from stochpylib.viz._common import (
-    _as_1d, _dist_grid, _dist_int_grid, _filliben_pp, _get_fig_ax,
-)
+    _as_1d, _dist_grid, _dist_int_grid, _filliben_pp, _get_fig_ax, _supports_tooltips)
 
 __all__ = ["plot_pdf", "plot_pmf", "plot_cdf", "plot_survival", "plot_hazard",
            "plot_qqplot", "plot_ppplot", "plot_histogram", "plot_kde"]
@@ -19,6 +18,7 @@ def _is_dist(obj):
     return hasattr(obj, "cdf") and callable(obj.cdf) and hasattr(obj, "pdf")
 
 
+@_supports_tooltips
 def plot_pdf(dist, x=None, n_points=200, ax=None, title=None, color=None, label=None):
     """Density (or list of densities, overlaid) of one or more distributions.
 
@@ -44,6 +44,7 @@ def plot_pdf(dist, x=None, n_points=200, ax=None, title=None, color=None, label=
     return fig
 
 
+@_supports_tooltips
 def plot_pmf(dist, k=None, ax=None, title=None, color=None, label=None):
     """Stem plot of a discrete distribution's probability mass function."""
     if getattr(dist, "is_discrete", False) is False and not isinstance(dist, (list, tuple)):
@@ -57,6 +58,7 @@ def plot_pmf(dist, k=None, ax=None, title=None, color=None, label=None):
     return fig
 
 
+@_supports_tooltips
 def plot_cdf(obj, dist=None, confidence=None, n_points=200, ax=None, title=None,
              color=None, label=None):
     """CDF of a distribution, or the empirical CDF of a data sample.
@@ -99,6 +101,7 @@ def plot_cdf(obj, dist=None, confidence=None, n_points=200, ax=None, title=None,
     return fig
 
 
+@_supports_tooltips
 def plot_survival(dist, x=None, n_points=200, ax=None, title=None, color=None, label=None):
     """Survival function ``S(x) = 1 - F(x)`` (or ``dist.sf(x)`` when available)."""
     fig, axes = _get_fig_ax(ax)
@@ -116,6 +119,7 @@ def plot_survival(dist, x=None, n_points=200, ax=None, title=None, color=None, l
     return fig
 
 
+@_supports_tooltips
 def plot_hazard(dist, x=None, n_points=200, cumulative=False, ax=None, title=None,
                 color=None, label=None):
     """Hazard rate ``h(x) = f(x) / S(x)`` (or cumulative hazard ``H(x) = -log S(x)``)."""
@@ -138,6 +142,7 @@ def plot_hazard(dist, x=None, n_points=200, cumulative=False, ax=None, title=Non
     return fig
 
 
+@_supports_tooltips
 def plot_qqplot(data, dist=None, line="fit", ax=None, title=None, color=None, label=None):
     """Q-Q plot of sample vs. theoretical quantiles (Filliben plotting positions).
 
@@ -149,18 +154,23 @@ def plot_qqplot(data, dist=None, line="fit", ax=None, title=None, color=None, la
     if hasattr(data, "theoretical_quantiles_") and hasattr(data, "sorted_effects_"):
         labels = [lab for lab, _ in data.sorted_effects_]
         vals = np.array([v for _, v in data.sorted_effects_])
+        half = bool(getattr(data, "half", False))
+        if half:
+            vals = np.abs(vals)
         q = data.theoretical_quantiles_
         axes.scatter(q, vals, color=color, label=label)
         for lab, qi, vi in zip(labels, q, vals):
             if lab in data.active_:
                 axes.text(qi, vi, lab, anchor="start", size=8)
-        axes.hline(0.0, dash="dash", color="#999999")
         axes.hline(data.me_, dash="dash", color="#E15759", label="ME")
-        axes.hline(-data.me_, dash="dash", color="#E15759")
         axes.hline(data.sme_, dash="dash", color="#B07AA1", label="SME")
-        axes.hline(-data.sme_, dash="dash", color="#B07AA1")
-        axes.set(title=title or "Normal plot of effects", xlabel="theoretical quantile",
-                 ylabel="effect", legend="best")
+        if not half:
+            axes.hline(0.0, dash="dash", color="#999999")
+            axes.hline(-data.me_, dash="dash", color="#E15759")
+            axes.hline(-data.sme_, dash="dash", color="#B07AA1")
+        axes.set(title=title or ("Half-normal plot of effects" if half else "Normal plot of effects"),
+                 xlabel="theoretical quantile",
+                 ylabel="|effect|" if half else "effect", legend="best")
         fig.data = {"theoretical": q, "sample": vals, "active": data.active_}
         return fig
 
@@ -194,6 +204,7 @@ def plot_qqplot(data, dist=None, line="fit", ax=None, title=None, color=None, la
     return fig
 
 
+@_supports_tooltips
 def plot_ppplot(data, dist, ax=None, title=None, color=None, label=None):
     """P-P plot: empirical CDF vs. a hypothesized distribution's CDF."""
     fig, axes = _get_fig_ax(ax)
@@ -211,6 +222,7 @@ def plot_ppplot(data, dist, ax=None, title=None, color=None, label=None):
     return fig
 
 
+@_supports_tooltips
 def plot_histogram(data, bins="auto", density=True, dist=None, kde=False, ax=None,
                    title=None, color=None, label=None):
     """Histogram of a data sample, with optional fitted-distribution and/or KDE overlay."""
@@ -233,6 +245,7 @@ def plot_histogram(data, bins="auto", density=True, dist=None, kde=False, ax=Non
     return fig
 
 
+@_supports_tooltips
 def plot_kde(data, bandwidth="silverman", kernel="gaussian", rug=False, n_points=200,
             ax=None, title=None, color=None, label=None):
     """Kernel density estimate of a data sample."""

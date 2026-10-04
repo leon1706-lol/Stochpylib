@@ -148,6 +148,7 @@ def test_multivariate_exports_and_conventions():
         "MultivariatePareto": lambda: D.MultivariatePareto(4, [0, 0], [1, 1]),
         "Multinomial": lambda: D.Multinomial(20, [0.2, 0.3, 0.5]),
     }
+    matrix_variates = {"Wishart", "InverseWishart"}
     for name, make in mv.items():
         d = make()
         x = np.atleast_1d(d.mean()) * 1.0 + (np.zeros_like(np.atleast_1d(d.mean())))
@@ -160,12 +161,123 @@ def test_multivariate_exports_and_conventions():
         assert smp.shape[0] == 30, name
         with pytest.raises(NotImplementedError):
             d.ppf(0.5)
-        with pytest.raises(NotImplementedError):
-            d.skewness()
-        with pytest.raises(NotImplementedError):
-            d.kurtosis()
-        with pytest.raises(NotImplementedError):
-            d.ks_test(np.zeros((3, k)))
+        assert np.isfinite(d.entropy()) if name in ("Wishart", "InverseWishart") else True
+        if name in matrix_variates:
+            with pytest.raises(NotImplementedError):
+                d.skewness()
+            with pytest.raises(NotImplementedError):
+                d.ks_test(np.zeros((3, k)))
+        else:
+            assert np.asarray(d.skewness()).shape == (k,), name
+            assert np.asarray(d.kurtosis()).shape == (k,), name
+    with pytest.raises(ValueError):
+        D.InverseWishart(6, I2).mgf(np.eye(2))
+    with pytest.raises(NotImplementedError):
+        D.InverseWishart(6, I2).cf(np.eye(2))
+    with pytest.raises(NotImplementedError):
+        D.Multinomial(5, [0.5, 0.5]).ks_test(np.zeros((3, 2)))
+
+
+def _mc_transform(d, t, n=200_000, seed=1, matrix=False):
+    x = d.rvs(n, random_state=seed)
+    z = np.einsum("ij,nji->n", t, x) if matrix else x @ t
+    e, c = np.exp(z), np.exp(1j * z)
+    return (e.mean(), e.std() / np.sqrt(n)), (c.mean(), max(c.real.std(), c.imag.std()) / np.sqrt(n))
+
+
+@pytest.mark.parametrize("make,t", [
+    (lambda: D.MultivariateNormal([0.5, -1.0], [[1.0, 0.3], [0.3, 0.5]]), [0.4, -0.3]),
+    (lambda: D.Dirichlet([1.5, 2.0, 3.0]), [0.7, -1.2, 0.5]),
+    (lambda: D.Multinomial(12, [0.2, 0.3, 0.5]), [0.3, -0.4, 0.2]),
+    (lambda: D.MultivariatePareto(4.0, [0.0, 1.0], [1.0, 2.0]), [-0.4, -0.2]),
+])
+def test_multivariate_mgf_and_cf_match_monte_carlo_within_four_standard_errors(make, t):
+    d, t = make(), np.array(t)
+    (m, se_m), (c, se_c) = _mc_transform(d, t)
+    assert abs(d.mgf(t) - m) < 4 * se_m
+    assert abs(d.cf(t).real - c.real) < 4 * se_c and abs(d.cf(t).imag - c.imag) < 4 * se_c
+    stacked = d.mgf(np.stack([t, 0.5 * t]))
+    assert stacked.shape == (2,) and stacked[0] == pytest.approx(d.mgf(t))
+    assert d.mgf(np.zeros_like(t)) == pytest.approx(1.0)
+    assert d.cf(np.zeros_like(t)) == pytest.approx(1.0)
+
+
+def test_multivariate_t_cf_matches_monte_carlo_and_mgf_follows_the_student_t_convention():
+    d = D.MultivariateT(5.0, [0.2, -0.1], [[1.0, 0.2], [0.2, 0.6]])
+    t = np.array([0.5, -0.8])
+    _, (c, se_c) = _mc_transform(d, t)
+    assert abs(d.cf(t) - c) < 4 * se_c * np.sqrt(2)
+    assert d.cf(np.zeros(2)) == pytest.approx(1.0)
+    assert d.mgf(np.zeros(2)) == 1.0 and d.mgf(t) == np.inf
+    assert D.Student_t(5.0).mgf(0.5) == np.inf
+
+
+def test_dirichlet_mgf_with_two_components_equals_the_beta_mgf_exactly():
+    b = D.Beta(1.5, 2.0)
+    d2 = D.Dirichlet([1.5, 2.0])
+    for t1 in (-2.0, 0.0, 1.3, 3.0):
+        assert d2.mgf(np.array([t1, 0.0])) == pytest.approx(b.mgf(t1), rel=1e-9)
+    c = D.Dirichlet([1.5, 2.0]).cf(np.array([0.9, 0.0]))
+    assert c == pytest.approx(b.cf(0.9), abs=1e-8)
+
+
+@pytest.mark.slow
+
+
+def test_wishart_mgf_cf_and_entropies_match_closed_forms_and_scipy():
+    from scipy import stats
+    S = np.array([[1.0, 0.3], [0.3, 0.8]])
+    W = D.Wishart(6, S)
+    T = np.array([[0.1, 0.05], [0.05, -0.1]])
+    (m, se_m), (c, se_c) = _mc_transform(W, T, matrix=True)
+    assert abs(W.mgf(T) - m) < 4 * se_m
+    assert abs(W.cf(T) - c) < 4 * se_c * np.sqrt(2)
+    assert W.mgf(np.eye(2)) == np.inf
+    assert W.mgf(np.stack([T, 0.5 * T])).shape == (2,)
+    assert W.entropy() == pytest.approx(stats.wishart(6, S).entropy(), rel=1e-10)
+    # scipy's invwishart.entropy() disagrees with -E log f; the oracle here is Monte Carlo on scipy's
+    # (correct) logpdf
+    Psi = np.array([[2.0, 0.5], [0.5, 1.0]])
+    ref = stats.invwishart(7, Psi)
+    draws = ref.rvs(200_000, random_state=3)
+    nll = -ref.logpdf(np.transpose(draws, (1, 2, 0)))
+    assert abs(D.InverseWishart(7, Psi).entropy() - nll.mean()) < 4 * nll.std() / np.sqrt(len(nll))
+
+
+def test_multivariate_marginal_skewness_and_kurtosis_match_scipy_marginals():
+    from scipy import stats
+    dr = D.Dirichlet([1.5, 2.0, 3.0])
+    a0 = 6.5
+    ref = [stats.beta(a, a0 - a) for a in (1.5, 2.0, 3.0)]
+    np.testing.assert_allclose(dr.skewness(), [r.stats("s") for r in ref], rtol=1e-6)
+    np.testing.assert_allclose(dr.kurtosis(), [r.stats("k") for r in ref], rtol=1e-6)
+    mn = D.Multinomial(20, [0.2, 0.3, 0.5])
+    bn = [stats.binom(20, p) for p in (0.2, 0.3, 0.5)]
+    np.testing.assert_allclose(mn.skewness(), [b.stats("s") for b in bn], rtol=1e-9)
+    np.testing.assert_allclose(mn.kurtosis(), [b.stats("k") for b in bn], rtol=1e-9)
+    mt = D.MultivariateT(7.0, [0, 0], np.eye(2))
+    np.testing.assert_allclose(mt.kurtosis(), [stats.t(7).stats("k")] * 2, rtol=1e-9)
+    mp = D.MultivariatePareto(6.0, [0, 0], [1.0, 2.0])
+    lomax = stats.lomax(6.0)
+    np.testing.assert_allclose(mp.skewness(), [lomax.stats("s")] * 2, rtol=1e-9)
+    np.testing.assert_allclose(mp.kurtosis(), [lomax.stats("k")] * 2, rtol=1e-9)
+    assert np.all(D.MultivariateNormal([0, 0, 0], np.eye(3)).skewness() == 0)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: D.MultivariateNormal([0.5, -1.0], [[1.0, 0.3], [0.3, 0.5]]),
+    lambda: D.MultivariateT(5.0, [0.2, -0.1], [[1.0, 0.2], [0.2, 0.6]]),
+    lambda: D.Dirichlet([1.5, 2.0, 3.0]),
+    lambda: D.MultivariatePareto(4.0, [0.0, 1.0], [1.0, 2.0]),
+])
+def test_multivariate_ks_test_is_calibrated_under_the_null_and_rejects_a_shift(make):
+    d = make()
+    pvals = np.array([d.ks_test(d.rvs(150, random_state=300 + i))[1] for i in range(60)])
+    assert np.mean(pvals < 0.05) <= 0.12
+    shift = 0.1 if isinstance(d, D.Dirichlet) else 0.9
+    shifted = np.array([d.ks_test(np.asarray(d.rvs(150, random_state=400 + i)) + shift)[1]
+                        for i in range(4)])
+    assert np.all(shifted < 0.01)
 
 
 def test_mvn_pdf_matches_closed_form():
@@ -425,17 +537,44 @@ def test_stable_alpha_one_skewed_sampler_matches_cf(beta):
     assert np.array_equal(d.rvs(100, random_state=32), d.rvs(100, random_state=32))
 
 
-def test_stable_alpha_one_quantile_accuracy():
-    from scipy import optimize
+@pytest.mark.parametrize("beta,loc,scale", [(0.7, 0.3, 1.0), (-0.5, -1.0, 2.0), (1.0, 0.0, 0.5)])
+def test_stable_alpha_one_weron_sampler_matches_cf_within_four_standard_errors(beta, loc, scale):
+    d = D.StableDistribution(1.0, beta, loc, scale)
+    x = np.asarray(d.rvs(300_000, random_state=34), dtype=float)
+    for u in (0.3, 0.7, 1.5):
+        e = np.exp(1j * u * x)
+        assert abs(e.mean() - d.cf(u)) < 4 * np.std(e) / np.sqrt(len(x))
 
-    d = D.StableDistribution(1.0, 0.5, 0.8, 2.0)
-    q_grid, x_grid = d._quantile_table()
-    for q in np.random.default_rng(33).uniform(0.02, 0.98, 10):
-        truth = float(
-            optimize.brentq(lambda v: d._cdf_scalar(v) - q, -300.0, 300.0, xtol=1e-9)
-        )
-        got = float(np.interp(q, q_grid, x_grid))
-        assert abs(got - truth) <= 2e-2 * d.scale
+
+def test_stable_alpha_one_has_no_warmup_and_matches_the_numerical_cdf():
+    import time
+    d = D.StableDistribution(1.0, 0.6, 0.2, 1.5)
+    t0 = time.perf_counter()
+    x = np.asarray(d.rvs(50_000, random_state=35), dtype=float)
+    assert time.perf_counter() - t0 < 1.0
+    for q in (-2.0, 0.0, 1.5, 4.0):
+        p = float(np.mean(x <= q))
+        assert abs(p - d.cdf(q)) < 4 * np.sqrt(p * (1 - p) / len(x)) + 1e-3
+
+
+def test_stable_rvs_respects_a_tuple_size_in_every_branch():
+    for alpha, beta in ((1.5, 0.3), (1.0, 0.4), (1.0, 0.0), (2.0, 0.0)):
+        d = D.StableDistribution(alpha, beta, 0.0, 1.0)
+        assert np.asarray(d.rvs((10, 3), random_state=36)).shape == (10, 3)
+        assert np.asarray(d.rvs(7, random_state=36)).shape == (7,)
+
+
+def test_von_mises_skewness_and_kurtosis_are_the_circular_measures():
+    from scipy import integrate, special
+    for kappa in (0.0, 0.5, 2.0, 8.0):
+        d = D.VonMises(0.4, kappa)
+        assert d.skewness() == 0.0
+        r1 = special.iv(1, kappa) / special.iv(0, kappa)
+        r2 = special.iv(2, kappa) / special.iv(0, kappa)
+        direct2 = integrate.quad(lambda t: np.cos(2 * (t - 0.4)) * d.pdf(t), -np.pi + 0.4, np.pi + 0.4)[0]
+        assert direct2 == pytest.approx(r2, abs=1e-9)
+        expect = (r2 - r1 ** 4) / (1 - r1) ** 2
+        assert d.kurtosis() == pytest.approx(expect, abs=1e-9)
 
 
 def test_cli_version_flag(capsys, monkeypatch):
@@ -479,11 +618,17 @@ def test_cli_help_shows_library_overview(capsys):
         assert planned_away not in status
 
 
+@pytest.mark.slow
+
+
 def test_cli_selftest_flag_green(capsys):
     rc = cli_mod.main(["--test"])
     out = capsys.readouterr().out
     assert rc == 0
     assert "101 checks" in out or "checks, OK" in out
+
+
+@pytest.mark.slow
 
 
 def test_selftest_run_returns_zero():

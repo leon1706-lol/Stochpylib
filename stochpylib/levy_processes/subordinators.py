@@ -143,6 +143,9 @@ def upper_gamma_negative(s, x):
     """
     if not -2.0 < s < 0.0:
         raise ValueError("s must lie in (-2, 0)")
+    if abs(s + 1.0) < 1e-12:
+        # the s = -1 recurrence divides by zero; Gamma(-1, x) = e^-x / x - E1(x)
+        return np.exp(-x) / x - special.exp1(x)
     if s > -1.0:
         g1 = special.gammaincc(1.0 + s, x) * special.gamma(1.0 + s)
         return (g1 - x ** s * np.exp(-x)) / s

@@ -6,7 +6,8 @@ Optional heavy dependencies (pandas/torch/jax/numba/cupy) are lazily imported an
 confined to ``utils/_backends.py`` -- ``import stochpylib.utils`` never requires any
 of them, mirroring ``viz``'s optional-matplotlib-backend pattern.
 
-``FitResult``/``OutlierResult``/``from_pickle`` are documented extras beyond the 38
+``FitResult``/``OutlierResult``/``from_pickle`` and the autodiff entry points
+(``grad``/``hessian``/``jacobian``/``value_and_grad``) are documented extras beyond the 38
 spec names (see ``Modules/utils.md``).
 """
 
@@ -30,6 +31,7 @@ from stochpylib.utils.compat import (
     jax_interface, numpy_interface, pandas_interface, scipy_interface, torch_interface,
 )
 from stochpylib.utils._results import FitResult, OutlierResult
+from stochpylib.utils.autodiff import grad, hessian, jacobian, value_and_grad
 
 __all__ = [
     "Benchmark",
@@ -58,6 +60,9 @@ __all__ = [
     "from_json",
     "from_pickle",
     "goodness_of_fit",
+    "grad",
+    "hessian",
+    "jacobian",
     "jax_interface",
     "missing_imputation",
     "moment_matching",
@@ -73,6 +78,7 @@ __all__ = [
     "to_json",
     "to_pickle",
     "torch_interface",
+    "value_and_grad",
 ]
 
 assert len(__all__) == len(set(__all__))

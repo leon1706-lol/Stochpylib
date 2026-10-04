@@ -868,3 +868,174 @@ def test_estimate_result_and_regression_result_reused():
     assert isinstance(TrimmedMean().fit(x).to_result(), EstimateResult)
     y = 1 + 2 * x + _RNG.normal(0, 0.1, 100)
     assert isinstance(HuberRegression().fit(x, y).to_result(), RegressionResult)
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 7, 12, 25, 201, 1001])
+@pytest.mark.parametrize("ties", [False, True])
+def test_sn_logarithmic_algorithm_equals_brute_force_with_and_without_ties(n, ties):
+    rng = np.random.default_rng(1800 + n)
+    x = rng.normal(size=n)
+    if ties:
+        x = np.round(x, 1)
+    assert Sn_Estimator(n_boot=0).fit(x).estimate_ == pytest.approx(_sn_bruteforce(x), abs=1e-12)
+
+
+def test_sn_scales_to_large_samples_quickly_and_is_consistent():
+    x = np.random.default_rng(1801).normal(size=20000)
+    assert Sn_Estimator(n_boot=0).fit(x).estimate_ == pytest.approx(1.0, abs=0.03)
+
+
+@pytest.mark.parametrize("kind", ["diff", "walsh"])
+@pytest.mark.parametrize("n", [40, 301])
+def test_exact_pairwise_selection_equals_materialised_order_statistics(kind, n):
+    rng = np.random.default_rng(1802 + n)
+    x = np.round(rng.normal(size=n), 2) if n == 301 else rng.normal(size=n)
+    total = n * (n - 1) // 2 if kind == "diff" else n * (n + 1) // 2
+    for k in (1, max(total // 7, 1), total // 2, total - 3, total):
+        assert _kth_pairwise(x, k, kind, max_explicit=0) == _kth_pairwise(
+            x, k, kind, max_explicit=10 ** 9)
+
+
+def test_exact_cross_difference_selection_equals_materialised_order_statistics():
+    rng = np.random.default_rng(1803)
+    x, y = rng.normal(size=120), np.round(rng.normal(size=90), 1)
+    total = 120 * 90
+    for k in (1, 77, total // 2, total - 1, total):
+        assert _kth_cross_diff(x, y, k, max_explicit=0) == _kth_cross_diff(
+            x, y, k, max_explicit=10 ** 9)
+
+
+def test_qn_and_hodges_lehmann_stay_exact_beyond_the_explicit_limit():
+    x = np.random.default_rng(1804).normal(size=1200)
+    qn = Qn_Estimator(n_boot=0).fit(x).estimate_
+    assert qn == pytest.approx(float(sms.qn_scale(x)), abs=1e-8)
+    hl = HodgesLehmann().fit(x).estimate_
+    i, j = np.triu_indices(1200)
+    assert hl == pytest.approx(float(np.median((x[i] + x[j]) / 2.0)), abs=1e-12)
+
+
+def test_mcd_nested_extension_flags_outliers_on_large_samples():
+    rng = np.random.default_rng(1805)
+    n, p = 4000, 4
+    X = rng.standard_normal((n, p))
+    out = rng.random(n) < 0.2
+    X[out] = rng.standard_normal((out.sum(), p)) * 0.5 + 8.0
+    m = MCD(random_state=0).fit(X)
+    assert not m.exhaustive_
+    assert np.mean(~m.support_mask_[out]) > 0.99 and np.mean(m.support_mask_[~out]) > 0.95
+    assert np.max(np.abs(m.location_)) < 0.1
+    assert not m.exact_fit_
+
+
+def test_mcd_reports_exact_fit_and_the_hyperplane():
+    rng = np.random.default_rng(1806)
+    Y = rng.standard_normal((200, 3))
+    Y[:130, 2] = Y[:130, 0] + 2 * Y[:130, 1]
+    with pytest.warns(RuntimeWarning, match="exact fit"):
+        m = MCD(random_state=0).fit(Y)
+    assert m.exact_fit_
+    v = m.exact_fit_hyperplane_ / np.abs(m.exact_fit_hyperplane_).max()
+    np.testing.assert_allclose(np.abs(v), [0.5, 1.0, 0.5], atol=1e-6)
+
+
+def test_lts_nested_extension_and_exact_fit_flag():
+    rng = np.random.default_rng(1807)
+    X = rng.standard_normal((3000, 3))
+    y = X @ np.array([1.0, 2.0, 3.0]) + 0.1 * rng.standard_normal(3000)
+    y[:600] += 50.0
+    m = LTS_Regression(random_state=0).fit(X, y)
+    np.testing.assert_allclose(m.coef_[1:], [1.0, 2.0, 3.0], atol=0.05)
+    assert not m.exhaustive_ and not m.exact_fit_
+    Xe = rng.standard_normal((100, 2))
+    ye = Xe @ np.array([1.0, -1.0])
+    ye[70:] += 5 * rng.standard_normal(30)
+    with pytest.warns(RuntimeWarning, match="hyperplane"):
+        assert LTS_Regression(random_state=0, fit_intercept=False).fit(Xe, ye).exact_fit_
+
+
+def test_finite_sample_factor_makes_the_scatter_unbiased_for_small_n():
+    n, p, reps = 30, 3, 60
+    raw, corrected = [], []
+    for r in range(reps):
+        Z = np.random.default_rng(1810 + r).standard_normal((n, p))
+        raw.append(np.trace(MCD(random_state=r).fit(Z).covariance_) / p)
+        fit = MCD(random_state=r, finite_sample=True).fit(Z)
+        corrected.append(np.trace(fit.covariance_) / p)
+    se = np.std(corrected, ddof=1) / math.sqrt(reps)
+    assert abs(np.mean(corrected) - 1.0) < 4 * se + 0.03
+    assert np.mean(raw) < 0.9
+    assert fit.finite_sample_factors_[1] > 1.0
+
+
+def test_theil_sen_multi_predictor_and_siegel_report_bootstrap_intervals_with_coverage():
+    rng = np.random.default_rng(1820)
+    cover_ts = cover_sg = 0
+    trials = 60
+    for t in range(trials):
+        x = rng.normal(size=60)
+        y = 0.5 + 2.0 * x + rng.standard_t(4, size=60)
+        ts = TheilSenRegression(random_state=t, n_boot=100).fit(x[:, None], y)
+        sg = SiegelRegression(random_state=t, n_boot=100).fit(x[:, None], y)
+        cover_ts += ts.conf_int_[1, 0] <= 2.0 <= ts.conf_int_[1, 1]
+        cover_sg += sg.conf_int_[1, 0] <= 2.0 <= sg.conf_int_[1, 1]
+    assert 0.85 <= cover_ts / trials <= 1.0
+    assert 0.80 <= cover_sg / trials <= 1.0
+    X = rng.normal(size=(80, 2))
+    y2 = 1.0 + X @ np.array([2.0, -1.0]) + rng.standard_t(4, size=80)
+    multi = TheilSenRegression(random_state=0, n_boot=80).fit(X, y2)
+    assert np.all(np.isfinite(multi.std_errors_)) and multi.conf_int_.shape == (3, 2)
+    assert np.all(multi.conf_int_[:, 0] < multi.coef_) and np.all(multi.coef_ < multi.conf_int_[:, 1])
+    solo = TheilSenRegression(random_state=0).fit(X[:, :1], y2)
+    ref = stats.theilslopes(y2, X[:, 0])
+    assert solo.conf_int_[1] == pytest.approx((ref.low_slope, ref.high_slope), abs=1e-9)
+    assert solo.std_errors_[0] > 0
+
+
+def test_r_estimator_normal_scores_root_property_with_heavy_ties():
+    rng = np.random.default_rng(1830)
+    x = np.round(rng.normal(1.0, 1.0, 200), 1)
+    est = R_Estimator("normal").fit(x).estimate_
+    from stochpylib.robust_statistics.location import _tie_averaged_scores
+    a = stats.norm.ppf(0.5 + 0.5 * np.arange(1, 201) / 201)
+
+    def S(theta):
+        d = x - theta
+        return float(np.sum(np.sign(d) * _tie_averaged_scores(np.abs(d), a)))
+
+    assert S(est - 1e-6) >= 0.0 >= S(est + 1e-6)
+    y = np.round(rng.normal(0.5, 1.2, 150), 1)
+    two = R_Estimator("normal").fit(np.round(rng.normal(1.5, 1.0, 200), 1), y)
+    assert abs(two.estimate_ - 1.0) < 0.4
+    big = R_Estimator("normal").fit(x + 1e9)
+    assert big.estimate_ - 1e9 == pytest.approx(est, abs=1e-4)
+
+
+def test_custom_psi_callable_matches_builtin_and_statsmodels_ramsay():
+    rng = np.random.default_rng(1840)
+    y = 1.0 + rng.standard_t(3, size=150)
+    hub = M_Estimator(psi=lambda u: np.clip(u, -1.345, 1.345), scale="mad").fit(y)
+    assert hub.estimate_ == pytest.approx(M_Estimator(psi="huber", scale="mad").fit(y).estimate_,
+                                          abs=1e-10)
+    ramsay = M_Estimator(psi=lambda u: u * np.exp(-0.3 * np.abs(u)), scale="mad").fit(y)
+    ref = sm.RLM(y, np.ones_like(y), M=sm.robust.norms.RamsayE(a=0.3)).fit()
+    assert ramsay.estimate_ == pytest.approx(float(ref.params[0]), abs=1e-6)
+    dict_psi = M_Estimator(psi={"psi": lambda u: np.clip(u, -1.345, 1.345),
+                                "weight": lambda u: np.minimum(
+                                    1.0, 1.345 / np.maximum(np.abs(u), 1e-12))},
+                           scale="mad").fit(y)
+    assert dict_psi.estimate_ == pytest.approx(hub.estimate_, abs=1e-10)
+    with pytest.raises(ValueError):
+        M_Estimator(psi="bogus")
+    with pytest.raises(ValueError):
+        M_Estimator(psi={"weight": None})
+
+
+def test_huber_regression_huber_scale_updates_like_statsmodels_rlm():
+    rng = np.random.default_rng(1841)
+    X = rng.normal(size=(150, 2))
+    y = 1.0 + X @ np.array([2.0, -1.0]) + rng.standard_t(3, size=150)
+    mine = HuberRegression(scale="huber").fit(X, y)
+    ref = sm.RLM(y, sm.add_constant(X), M=sm.robust.norms.HuberT(t=1.345)).fit(
+        scale_est=sm.robust.scale.HuberScale())
+    np.testing.assert_allclose(mine.coef_, ref.params, atol=1e-5)
+    assert mine.scale_ == pytest.approx(float(ref.scale), rel=1e-5)

@@ -423,8 +423,12 @@ class RoughHeston:
 
 
 class RoughBergomi:
-    """Bayer-Friz-Gatheral (2016) rough Bergomi via exact Cholesky simulation
-    of the joint Gaussian ``(Y, W)`` where ``Y`` is Riemann-Liouville fBM."""
+    """Bayer-Friz-Gatheral (2016) rough Bergomi. ``scheme="cholesky"`` simulates the joint Gaussian
+    ``(Y, W)`` (``Y`` Riemann-Liouville fBM) exactly but costs ``O(N^2)`` memory/time per batch;
+    ``scheme="hybrid"`` is the Bennedsen-Lunde-Pakkanen (2017) hybrid scheme with ``kappa = 1`` (exact
+    near-field integral over the latest step, Riemann sum with optimal evaluation points beyond it,
+    discrete convolution by FFT, ``O(N log N)`` per path); ``"auto"`` (default) picks the hybrid
+    scheme for ``N > 500``."""
 
     def __init__(self, S0, xi0, eta, rho, H, r=0.0, q=0.0):
         if not 0.0 < H < 0.5:
@@ -468,14 +472,44 @@ class RoughBergomi:
         bot = np.concatenate([Cyw.T, Cww], axis=1)
         return np.concatenate([top, bot], axis=0)
 
-    def simulate(self, T, N=252, n_paths=1, random_state=None, return_variance=False):
+    def _hybrid_draws(self, T, N, n_paths, rng):
+        """``(Y, W)`` on the grid by the hybrid scheme (kappa = 1): ``Y_i = sqrt(2H) [W_{i,1} +
+        sum_{k=2..i} (b_k dt)^(H-1/2) dW_{i-k+1}]`` with ``(dW_i, W_{i,1})`` jointly Gaussian."""
+        H = self.H
+        alpha = H - 0.5
+        dt = T / N
+        cov = np.array([[dt, dt ** (H + 0.5) / (H + 0.5)],
+                        [dt ** (H + 0.5) / (H + 0.5), dt ** (2.0 * H) / (2.0 * H)]])
+        Lc = np.linalg.cholesky(cov)
+        G = rng.standard_normal((n_paths, N, 2)) @ Lc.T
+        dW, near = G[:, :, 0], G[:, :, 1]
+        k = np.arange(2, N + 1, dtype=float)
+        b = ((k ** (alpha + 1.0) - (k - 1.0) ** (alpha + 1.0)) / (alpha + 1.0)) ** (1.0 / alpha)
+        kernel = np.zeros(N)
+        kernel[1:] = (b * dt) ** alpha
+        size = 1
+        while size < 2 * N:
+            size *= 2
+        conv = np.fft.irfft(np.fft.rfft(dW, size, axis=1) * np.fft.rfft(kernel, size)[None, :],
+                            size, axis=1)[:, :N]
+        Y = math.sqrt(2.0 * H) * (near + conv)
+        W = np.cumsum(dW, axis=1)
+        return Y, W
+
+    def simulate(self, T, N=252, n_paths=1, random_state=None, return_variance=False,
+                 scheme="auto"):
+        if scheme not in ("auto", "cholesky", "hybrid"):
+            raise ValueError("scheme must be 'auto', 'cholesky' or 'hybrid'")
         rng = _rng(random_state)
-        Sigma = self.covariance_matrix(T, N)
-        L = _cholesky_psd(Sigma)
-        Z = rng.standard_normal((n_paths, 2 * N))
-        draws = Z @ L.T
-        Y = draws[:, :N]
-        W = draws[:, N:]
+        if scheme == "hybrid" or (scheme == "auto" and N > 500):
+            Y, W = self._hybrid_draws(T, N, n_paths, rng)
+        else:
+            Sigma = self.covariance_matrix(T, N)
+            L = _cholesky_psd(Sigma)
+            Z = rng.standard_normal((n_paths, 2 * N))
+            draws = Z @ L.T
+            Y = draws[:, :N]
+            W = draws[:, N:]
 
         t = np.linspace(T / N, T, N)
         xi0_t = np.array([self._xi0(ti) for ti in t])
@@ -499,8 +533,8 @@ class RoughBergomi:
         return S
 
     @parallelizable("n_paths")
-    def call_price_mc(self, K, T, n_paths=20_000, N=100, random_state=None):
-        S = self.simulate(T, N=N, n_paths=n_paths, random_state=random_state)
+    def call_price_mc(self, K, T, n_paths=20_000, N=100, random_state=None, scheme="auto"):
+        S = self.simulate(T, N=N, n_paths=n_paths, random_state=random_state, scheme=scheme)
         payoff = np.maximum(S[:, -1] - K, 0.0)
         disc = math.exp(-self.r * T)
         return _mc_result(payoff, "rbergomi-mc", discount=disc)

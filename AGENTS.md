@@ -14,7 +14,7 @@ statistics, visualization, utilities — native on NumPy/SciPy, no wrapper deps.
 Thesis: one coherent package replaces scipy.stats + statsmodels + lifelines + copulas.
 
 - **State:** all 23 planned modules implemented (794 / 794 spec names).
-- **Runtime deps:** NumPy, SciPy (`special`/`optimize`/`integrate` only).
+- **Runtime deps:** NumPy, SciPy (`special`/`optimize`/`integrate` only; never `scipy.stats` or `scipy.spatial` — neighbour searches use the native `stochpylib/_neighbors.py`, derivatives the native `stochpylib/_autodiff.py`).
   **Test deps:** pytest. Nothing else, ever — except `matplotlib`, an optional,
   lazily-imported `viz` backend (`stochpylib/viz/_mpl.py` only, never at module import
   time), and pandas/torch/jax/numba/cupy, optional lazily-imported `utils` interop
@@ -45,10 +45,15 @@ Thesis: one coherent package replaces scipy.stats + statsmodels + lifelines + co
 - **Distribution contract (load-bearing):** every distribution exposes
   `.pdf()/.cdf()/.ppf()/.rvs()/.mean()/.var()/.skewness()/.kurtosis()/.entropy()/.mgf()/.cf()/.fit()/.ks_test()`.
   One sanctioned deviation: multivariate classes use `.pdf()` not `.pmf()`
-  and omit `.mgf()/.cf()`.
+  (their `.mgf()/.cf()` take vector arguments).
 - `.fit(data)` returns `self`. Every stochastic method takes `random_state=`.
 - Library code never wraps `scipy.stats`; it's the **test oracle** only.
   pandas/statsmodels/lifelines/pymc are allowed only in `tests/`.
+- **Derivatives are native.** Differentiable numpy code should not coerce inputs with
+  `np.asarray(x, dtype=float)` / `float(x)` / `math.*` inside a log-density, objective or
+  model: those calls raise `AutodiffError` on a jet and silently cost the caller its
+  exact gradient (`gradient="auto"` then falls back to finite differences). Use numpy ufuncs
+  and array operations; `stochpylib._autodiff` supports the common set.
 - Estimators return shared result objects (`MCResult`, `ForecastResult`,
   `QueueResult`): point estimate + standard error + confidence interval.
 - PascalCase classes, snake_case functions. Module `__all__` lists every
@@ -159,13 +164,13 @@ preference.
 
 ## 7. CI, Release, CLI
 
-- `ci.yml`: full pytest on push/PR, Python 3.10–3.13, ubuntu + windows
+- `ci.yml`: full pytest on push/PR, Python 3.10–3.14, ubuntu + windows
   (`fail-fast: false`); `smoke (<module>)` per module (oracle suite + e2e sweep
   + `spl demo`); `viz-matplotlib` (ubuntu + windows) installs matplotlib and runs
   `tests/viz/backend_mpl.py` (the only place that file runs) plus `viz`'s suites again;
   `utils-optional` (ubuntu + windows) installs CPU torch/pandas/numba/jax and runs
   `tests/utils/backend_optional.py` plus `utils`'s suites again (cupy/CUDA can't run
-  on a hosted runner, so it stays untested there); `cross-suite` (library/docs/cli);
+  on a hosted runner, so it stays untested there); `cross-suite` (library/docs/cli, then `spl --test`);
   `update-stats-badge` (push to `main` only, after every other job is green) recomputes
   `development/stats.json` (`development/scripts/update_stats.py`) and commits it with
   `[skip ci]` if it changed — the source README's `tests`/`public names` badges read live

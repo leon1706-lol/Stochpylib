@@ -246,7 +246,7 @@ def test_beta_laguerre_follows_marchenko_pastur_and_validates():
         rm.BetaEnsemble(10, 1.0, kind="cubic")
 
 
-@pytest.mark.parametrize("beta", [1, 2])
+@pytest.mark.parametrize("beta", [1, 2, 4])
 def test_jacobi_ensemble_support_mean_and_wachter_law(beta):
     j = rm.JacobiEnsemble(200, 800, 1200, beta=beta)
     e = j.eigenvalues(random_state=0)
@@ -411,7 +411,7 @@ def test_wishart_largest_eigenvalue_johnstone_scaling():
     lag = rm.LargestEigenvalue(rm.BetaEnsemble(100, 1.0, "laguerre", a=400))
     assert lag.kind_ == "wishart" and lag.center == pytest.approx(le.center)
     with pytest.raises(ValueError):
-        rm.LargestEigenvalue(rm.WishartMatrix(2, 10, sigma=[[2.0, 0.0], [0.0, 1.0]]))
+        rm.LargestEigenvalue(rm.WishartMatrix(3, 10, sigma=np.diag([2.0, 3.0, 1.0])))
     with pytest.raises(ValueError):
         rm.LargestEigenvalue(rm.CUE(10))
     custom = rm.LargestEigenvalue(rm.CUE(10), beta=2, center=0.0, scale=1.0)
@@ -520,3 +520,157 @@ def test_no_scipy_stats_in_library_code():
     for f in pkg.glob("*.py"):
         for line in f.read_text(encoding="utf-8").splitlines():
             assert not pattern.search(line), f"{f.name}: {line.strip()}"
+
+
+@pytest.mark.parametrize("beta", [1, 2, 4])
+def test_tracy_widom_tails_are_finite_monotone_continuous_and_invert_exactly(beta):
+    tw = rm.TracyWidomDistribution(beta)
+    q = np.array([1e-300, 1e-30, 1e-15, 1e-12, 1e-6, 0.01, 0.5, 0.99, 1 - 1e-8, 1 - 1e-12, 1 - 1e-16])
+    x = tw.ppf(q)
+    assert np.all(np.isfinite(x)) and np.all(np.diff(x) > 0)
+    back = tw.cdf(x[1:-1])
+    assert np.all(np.abs(back[:5] / q[1:6] - 1.0) < 1e-5)
+    assert np.all(np.abs((1 - back[5:]) / (1 - q[6:-1]) - 1.0) < 1e-5)
+    td = tw._tail_data()
+    for edge in (td["xl"], td["xr"]):
+        eps = 1e-7
+        assert abs(tw.cdf(edge + eps) - tw.cdf(edge - eps)) < 1e-12
+        assert abs(tw.pdf(edge + eps) - tw.pdf(edge - eps)) < 1e-6
+    assert not np.isnan(tw.rvs(100_000, random_state=1)).any()
+    assert tw.ppf(0.0) == -np.inf and tw.ppf(1.0) == np.inf
+
+
+def test_tracy_widom_2_left_tail_follows_the_published_asymptotics():
+    tw = rm.TracyWidomDistribution(2)
+    zeta_prime = -0.16542114370045092
+    ln_tau = math.log(2.0) / 24.0 + zeta_prime
+    for x in (-9.0, -12.0, -20.0):
+        expect = -abs(x) ** 3 / 12.0 - 0.125 * math.log(abs(x)) + ln_tau
+        assert math.log(tw.cdf(x)) == pytest.approx(expect, abs=0.02)
+
+
+def test_largest_eigenvalue_scaling_for_complex_wishart_beta_laguerre_and_inverse_wishart():
+    cases = [(rm.WishartMatrix(60, 150, beta=2), 2, 0.01),
+             (rm.BetaEnsemble(60, beta=2, kind="laguerre", a=150), 2, 0.01),
+             (rm.BetaEnsemble(60, beta=1, kind="laguerre", a=150), 1, 0.01),
+             (rm.InverseWishart(50, 150), 1, 0.01)]
+    for ens, beta, level in cases:
+        le = rm.LargestEigenvalue(ens)
+        res = le.compare(300, random_state=2)
+        assert le.beta == beta and res.pvalue > level, type(ens).__name__
+    z = rm.LargestEigenvalue(rm.BetaEnsemble(80, beta=4, kind="laguerre", a=120))
+    sample = z.scaled(z.sample(300, random_state=4))
+    tw4 = rm.TracyWidomDistribution(4)
+    assert abs(sample.mean() - tw4.mean()) < 0.35 and sample.std() == pytest.approx(
+        math.sqrt(tw4.var()), rel=0.2)
+
+
+def test_inverse_wishart_largest_eigenvalue_is_the_reciprocal_of_the_wishart_minimum():
+    iw = rm.InverseWishart(40, 120)
+    le = rm.LargestEigenvalue(iw)
+    e = le.ensemble
+    assert le.kind_ == "inverse_wishart"
+    assert le.center == pytest.approx((math.sqrt(e.n - 0.5) - math.sqrt(e.p - 0.5)) ** 2)
+    raw = le.sample(5, random_state=1)
+    assert np.all(raw < 1.0)
+    with pytest.raises(ValueError):
+        rm.LargestEigenvalue(rm.InverseWishart(10, 20, sigma=2 * np.eye(10)))
+
+
+def test_spiked_wishart_largest_eigenvalue_is_gaussian_above_the_bbp_threshold():
+    sig = np.eye(60)
+    sig[0, 0] = 4.0
+    le = rm.LargestEigenvalue(rm.WishartMatrix(60, 150, sigma=sig))
+    assert le.kind_ == "spiked" and le.bbp_threshold_ == pytest.approx(1 + math.sqrt(60 / 150))
+    z = le.scaled(le.sample(400, random_state=3))
+    assert abs(z.mean()) < 0.25 and z.std() == pytest.approx(1.0, rel=0.15)
+    assert type(le.limit_law()).__name__ == "Normal"
+    assert le.compare(samples=le.sample(400, random_state=3)).pvalue > 1e-3
+    with pytest.raises(ValueError):
+        le.tracy_widom()
+    sig[0, 0] = 1.3
+    sub = rm.LargestEigenvalue(rm.WishartMatrix(60, 150, sigma=sig))
+    assert sub.kind_ == "wishart" and sub.tracy_widom().beta == 1
+    sig[1, 1] = 3.0
+    with pytest.raises(ValueError):
+        rm.LargestEigenvalue(rm.WishartMatrix(60, 150, sigma=sig))
+
+
+def test_complex_wishart_matrix_is_hermitian_with_the_right_trace():
+    w = rm.WishartMatrix(8, 40, beta=2)
+    M = w.sample(random_state=3)
+    assert np.iscomplexobj(M) and np.allclose(M, M.conj().T)
+    traces = [np.trace(w.sample(random_state=i)).real for i in range(300)]
+    assert abs(np.mean(traces) - 8 * 40) < 4 * np.std(traces, ddof=1) / math.sqrt(300)
+    with pytest.raises(ValueError):
+        rm.WishartMatrix(8, 40, beta=3)
+
+
+@pytest.mark.parametrize("s", [0.5, 2.0, 6.0])
+def test_bessel_kernel_determinant_with_a_zero_is_the_exponential_law(s):
+    assert rm.SpectralEdge._bessel_det(s, 0.0) == pytest.approx(math.exp(-s / 4.0), abs=1e-12)
+
+
+def test_complex_rectangular_hard_edge_matches_simulation():
+    e = rm.WishartMatrix(80, 86, beta=2)
+    edge = rm.SpectralEdge(e)
+    z = edge.hard_edge_scaled(150, random_state=5)
+    assert edge.hard_edge_compare(samples=z).pvalue > 0.01
+    assert rm.SpectralEdge.hard_edge_cdf(30.0, a=6, beta=2) == pytest.approx(0.00976, abs=2e-4)
+    assert integrate.quad(lambda v: rm.SpectralEdge.hard_edge_pdf(v, a=2, beta=2), 0, 400)[0] \
+        == pytest.approx(1.0, abs=1e-3)
+    with pytest.raises(NotImplementedError):
+        rm.SpectralEdge.hard_edge_cdf(1.0, a=2, beta=1)
+    with pytest.raises(ValueError):
+        rm.SpectralEdge(rm.WishartMatrix(10, 20)).hard_edge_scaled(5)
+
+
+def test_jacobi_beta_four_and_the_square_second_wishart_case():
+    j4 = rm.JacobiEnsemble(60, 120, 90, beta=4)
+    e = j4.eigenvalues(random_state=1)
+    assert e.shape == (60,) and np.all((e >= 0) & (e <= 1))
+    means = [rm.JacobiEnsemble(40, 80, 60, beta=4).eigenvalues(random_state=i).mean() for i in range(30)]
+    assert abs(np.mean(means) - 80 / 140) < 4 * np.std(means, ddof=1) / math.sqrt(30) + 1e-3
+    j = rm.JacobiEnsemble(100, 200, 100, beta=2)
+    x = np.linspace(0.001, 0.999, 4000)
+    dens = j.limit_density(x)
+    assert np.all(np.isfinite(dens))
+    # the density has integrable singularities at 0 and 1 when n == m2, so integrate adaptively
+    mass = integrate.quad(lambda v: float(j.limit_density(np.array([v]))[0]), 0, 1, limit=400,
+                          points=[1e-6, 1e-3])[0]
+    assert mass == pytest.approx(1.0, abs=1e-6)
+    assert sps.kstest(j.eigenvalues(random_state=2), lambda v: np.interp(
+        v, x, np.concatenate([[0.0], np.cumsum(0.5 * (dens[1:] + dens[:-1]) * np.diff(x))])
+        / np.sum(0.5 * (dens[1:] + dens[:-1]) * np.diff(x)))).pvalue > 0.01
+    with pytest.raises(ValueError):
+        rm.JacobiEnsemble(10, 20, 20, beta=3)
+
+
+@pytest.mark.parametrize("group,n,det", [("U", 5, None), ("Sp", 3, None), ("O", 6, 1), ("O", 7, 1)])
+def test_haar_eigenangle_density_matches_simulated_angle_histograms(group, n, det):
+    if group == "O":
+        ens = rm.RandomOrthogonalMatrix(n, det=1)
+    else:
+        ens = rm.HaarMeasure(group, n)
+    rng = np.random.default_rng(7)
+    angles = np.concatenate([np.angle(np.linalg.eigvals(ens.sample(rng))) for _ in range(3000)])
+    angles = angles[(np.abs(angles) > 1e-6) & (np.abs(np.abs(angles) - np.pi) > 1e-6)]
+    edges = np.linspace(-np.pi, np.pi, 13)
+    counts, _ = np.histogram(angles, bins=edges)
+    grid = np.linspace(-np.pi, np.pi, 4001)
+    dens = ens.eigenangle_density(grid, **({"det": det} if group == "O" else {}))
+    for k in range(12):
+        sel = (grid >= edges[k]) & (grid <= edges[k + 1])
+        expected = 3000 * np.trapezoid(dens[sel], grid[sel])
+        assert abs(counts[k] - expected) < 4.5 * math.sqrt(expected) + 5, (group, n, k)
+    expected_total = {"U": n, "Sp": 2 * n, "O": n if n % 2 == 0 else n - 1}[group]
+    assert np.trapezoid(dens, grid) == pytest.approx(expected_total, rel=0.01)
+
+
+def test_spectral_laws_render_a_figure_with_their_density():
+    sc = rm.WignerSemicircle(2.0)
+    eig = sc.rvs(500, random_state=1)
+    fig = sc.to_figure(eig)
+    assert fig.data["x"].shape == fig.data["pdf"].shape and "histogram" in fig.data
+    np.testing.assert_allclose(fig.data["pdf"], sc.pdf(fig.data["x"]))
+    assert rm.TracyWidomDistribution(2).to_figure().data["pdf"].max() > 0.3

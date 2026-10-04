@@ -650,3 +650,193 @@ def test_cox_perfect_separation_converges():
     x_sep = np.r_[np.zeros(50), np.ones(50)]
     m = CoxProportionalHazards().fit(d_sep, ev_sep, x_sep[:, None])
     assert np.isfinite(m.coefficients_[0])
+
+
+def _censored_weibull(seed, n=400, shape=1.7, scale=5.0, cens=8.0):
+    rng = np.random.default_rng(seed)
+    t_true = rng.weibull(shape, n) * scale
+    c = rng.exponential(cens, n)
+    return np.minimum(t_true, c), (t_true <= c).astype(float)
+
+
+def test_parametric_fitters_match_lifelines_parameters_and_standard_errors():
+    lifelines = pytest.importorskip("lifelines")
+    t, e = _censored_weibull(0)
+    pairs = [
+        (WeibullSurvival(), lifelines.WeibullFitter(), ("shape", "scale"), ("rho_", "lambda_")),
+        (LogNormalSurvival(), lifelines.LogNormalFitter(), ("mu", "sigma"), ("mu_", "sigma_")),
+        (LogLogisticSurvival(), lifelines.LogLogisticFitter(), ("alpha", "beta"), ("alpha_", "beta_")),
+    ]
+    for ours, theirs, names, lnames in pairs:
+        ours.fit(t, e)
+        theirs.fit(t, e)
+        for n, ln in zip(names, lnames):
+            assert ours.params_[n] == pytest.approx(float(getattr(theirs, ln)), rel=1e-4)
+            se_ref = float(theirs.summary.loc[ln, "se(coef)"])
+            assert ours.standard_errors_[n] == pytest.approx(se_ref, rel=2e-2)
+        lo, hi = ours.confidence_intervals_[names[0]]
+        assert lo < ours.params_[names[0]] < hi
+        assert ours.variance_matrix_.shape == (2, 2)
+        assert ours.converged_
+
+
+def test_weibull_aft_matches_lifelines_coefficients_and_standard_errors():
+    lifelines = pytest.importorskip("lifelines")
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(1)
+    n = 400
+    X = rng.standard_normal((n, 2))
+    tt = np.exp(0.3 * X[:, 0] - 0.5 * X[:, 1]) * rng.weibull(1.5, n) * 4.0
+    cc = rng.exponential(10.0, n)
+    t, e = np.minimum(tt, cc), (tt <= cc).astype(float)
+    aft = AcceleratedFailureTime().fit(t, e, X)
+    ref = lifelines.WeibullAFTFitter().fit(
+        pd.DataFrame({"T": t, "E": e, "x0": X[:, 0], "x1": X[:, 1]}), "T", "E")
+    assert aft.coefficients_[0] == pytest.approx(-float(ref.params_[("lambda_", "x0")]), rel=1e-4)
+    assert aft.coefficients_[1] == pytest.approx(-float(ref.params_[("lambda_", "x1")]), rel=1e-4)
+    assert aft.intercept_ == pytest.approx(float(ref.params_[("lambda_", "Intercept")]), rel=1e-4)
+    assert aft.standard_errors_[2] == pytest.approx(float(ref.standard_errors_[("lambda_", "x0")]), rel=1e-2)
+    assert aft.standard_errors_[3] == pytest.approx(float(ref.standard_errors_[("lambda_", "x1")]), rel=1e-2)
+    assert aft.confidence_intervals_.shape == (4, 2) and aft.p_values_.shape == (2,)
+
+
+def test_gompertz_mle_matches_a_tight_nelder_mead_reference_and_reduces_to_the_exponential():
+    from scipy import optimize
+    rng = np.random.default_rng(2)
+    n = 300
+    u = rng.random(n)
+    a0, b0 = 0.08, 0.2
+    t_true = np.log1p(-b0 * np.log(u) / a0) / b0
+    c = rng.exponential(25.0, n)
+    t, e = np.minimum(t_true, c), (t_true <= c).astype(float)
+    g = GompertzSurvival().fit(t, e)
+
+    def nll(th):
+        a, b = np.exp(th[0]), th[1]
+        ls = -a / b * np.expm1(b * t)
+        return -np.sum(e * (np.log(a) + b * t) + ls)
+
+    ref = optimize.minimize(nll, [np.log(0.1), 0.1], method="Nelder-Mead",
+                            options={"xatol": 1e-10, "fatol": 1e-12, "maxiter": 5000})
+    assert g.params_["a"] == pytest.approx(np.exp(ref.x[0]), rel=1e-4)
+    assert g.params_["b"] == pytest.approx(ref.x[1], rel=1e-3)
+    assert g.loglik_ == pytest.approx(-ref.fun, abs=1e-6)
+    near = GompertzSurvival()
+    near.params_ = {"a": 0.5, "b": 1e-12}
+    ex = ExponentialSurvival()
+    ex.params_ = {"rate": 0.5}
+    tt = np.array([0.5, 2.0, 7.0])
+    np.testing.assert_allclose(near._log_survival(tt, near._theta()), -0.5 * tt, rtol=1e-9)
+    np.testing.assert_allclose(near._log_density(tt, near._theta()),
+                               np.log(0.5) - 0.5 * tt, rtol=1e-9)
+    decreasing = GompertzSurvival().fit(*_censored_decreasing_hazard())
+    assert decreasing.params_["b"] < 0
+
+
+def _censored_decreasing_hazard():
+    rng = np.random.default_rng(3)
+    n = 400
+    u = rng.random(n)
+    a0, b0 = 0.5, -0.4
+    arg = 1.0 - b0 * np.log(u) / a0
+    t_true = np.where(arg > 0, np.log(np.maximum(arg, 1e-300)) / b0, np.inf)
+    t_true = np.where(np.isfinite(t_true), t_true, 50.0)
+    c = rng.exponential(30.0, n)
+    return np.minimum(t_true, c), (t_true <= c).astype(float)
+
+
+def test_parametric_fits_use_autodiff_and_exponential_reports_exact_information():
+    t, e = _censored_weibull(4, n=200)
+    ex = ExponentialSurvival().fit(t, e)
+    d = float(e.sum())
+    assert ex.standard_errors_["rate"] == pytest.approx(ex.params_["rate"] / np.sqrt(d), rel=1e-12)
+    w = WeibullSurvival().fit(t, e)
+    assert np.all(np.isfinite(w.variance_matrix_)) and w.loglik_ < 0
+
+
+def test_aalen_ridge_matches_an_explicit_numpy_oracle_and_never_skips_event_times():
+    rng = np.random.default_rng(5)
+    n = 120
+    X = np.column_stack([np.ones(n), rng.standard_normal(n)])
+    t = rng.exponential(2.0, n)
+    e = (rng.random(n) < 0.8).astype(float)
+    lam = 0.5
+    am = AalenAdditiveModel(penalizer=lam).fit(t, e, X)
+    assert am.skipped_times_ == []
+    order = np.argsort(t, kind="mergesort")
+    ts, es, Xs = t[order], e[order], X[order]
+    cum = np.zeros(2)
+    expected = []
+    for u in np.unique(ts[es == 1]):
+        start = int(np.searchsorted(ts, u, side="left"))
+        Xr = Xs[start:]
+        dr = ((np.abs(ts[start:] - u) < 1e-12) & (es[start:] > 0)).astype(float)
+        cum = cum + np.linalg.solve(Xr.T @ Xr + lam * np.eye(2), Xr.T @ dr)
+        expected.append(cum.copy())
+    np.testing.assert_allclose(am.cumulative_coefficients_["coef"], np.array(expected), atol=1e-12)
+    dup = np.column_stack([X, X[:, 1]])
+    plain = AalenAdditiveModel().fit(t, e, dup)
+    assert len(plain.skipped_times_) > 0
+    ridge = AalenAdditiveModel(penalizer=1e-3).fit(t, e, dup)
+    assert ridge.skipped_times_ == [] and len(ridge.cumulative_coefficients_) == len(np.unique(t[e == 1]))
+    with pytest.raises(ValueError):
+        AalenAdditiveModel(penalizer=-1.0)
+
+
+def _fg_data(seed, n, beta=0.7):
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal((n, 1))
+    p1 = 1 - (1 - 0.6) ** np.exp(beta * x[:, 0])
+    is1 = rng.random(n) < p1
+    t1 = rng.exponential(1.0, n)
+    t2 = rng.exponential(1.5, n)
+    tt = np.where(is1, t1, t2)
+    cens = rng.exponential(3.0, n)
+    return np.minimum(tt, cens), np.where(tt <= cens, np.where(is1, 1, 2), 0), x
+
+
+def test_finegray_coefficients_match_the_published_weighted_partial_likelihood():
+    from scipy import optimize
+    t, cause, x = _fg_data(3, 90)
+    km = KaplanMeier().fit(t, (cause == 0).astype(float))
+    Gt = np.clip(np.asarray(km.predict(t), dtype=float), 1e-8, 1)
+    events = np.where(cause == 1)[0]
+
+    def nll(b):
+        eta = x @ b
+        total = 0.0
+        for i in events:
+            w = np.where(t >= t[i], 1.0, 0.0) + np.where((cause > 1) & (t < t[i]), Gt[i] / Gt, 0.0)
+            total += eta[i] - np.log(np.sum(w * np.exp(eta)))
+        return -total
+
+    ref = optimize.minimize(nll, np.zeros(1), method="BFGS", options={"gtol": 1e-9}).x
+    fg = FineGrayModel().fit(t, cause, x, variance="naive")
+    assert fg.coefficients_[0] == pytest.approx(ref[0], abs=1e-5)
+
+
+def test_finegray_sandwich_standard_errors_track_the_empirical_spread_with_proper_coverage():
+    est, se_sw, se_nv = [], [], []
+    for rep in range(80):
+        t, cause, x = _fg_data(600 + rep, 160)
+        fg = FineGrayModel().fit(t, cause, x, variance="sandwich")
+        est.append(fg.coefficients_[0])
+        se_sw.append(fg.standard_errors_[0])
+        nv = FineGrayModel().fit(t, cause, x, variance="naive")
+        se_nv.append(nv.standard_errors_[0])
+    est, se_sw = np.array(est), np.array(se_sw)
+    assert abs(np.mean(se_sw) / np.std(est, ddof=1) - 1.0) < 0.2
+    center = np.mean(est)
+    cover = np.mean(np.abs(est - center) <= 1.96 * se_sw)
+    assert 0.89 <= cover <= 1.0
+    assert fg.variance_method_ == "sandwich"
+
+
+def test_finegray_bootstrap_variance_runs_and_matches_the_sandwich_order_of_magnitude():
+    t, cause, x = _fg_data(7, 150)
+    sw = FineGrayModel().fit(t, cause, x, variance="sandwich")
+    bs = FineGrayModel().fit(t, cause, x, variance="bootstrap", n_bootstrap=60, random_state=1)
+    assert bs.variance_method_ == "bootstrap" and bs.bootstrap_coefficients_.shape[0] >= 40
+    assert 0.5 < bs.standard_errors_[0] / sw.standard_errors_[0] < 2.0
+    with pytest.raises(ValueError):
+        FineGrayModel().fit(t, cause, x, variance="bogus")

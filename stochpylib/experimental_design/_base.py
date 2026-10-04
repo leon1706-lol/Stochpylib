@@ -72,13 +72,28 @@ class OptimalDesign(DesignGenerator):
     is better, ``+inf`` when singular) for a stack of information matrices of shape
     ``(..., S, p, p)``, where ``S > 1`` only for pseudo-Bayesian designs (one information
     matrix per prior draw).
+
+    ``algorithm`` picks the search: ``"fedorov"`` (default; every run may move to any
+    candidate), ``"coordinate"`` (Meyer & Nachtsheim: a run may only change one factor at a time,
+    cheap moves that escape different local optima) or ``"annealing"`` (Metropolis swaps with
+    geometric cooling, then a Fedorov polish). Exact-design optimality is NP-hard, so every
+    algorithm is a heuristic; for the D-, A- and G-criteria ``efficiency_bound_`` reports the
+    design's criterion value relative to the optimal *continuous* design (multiplicative
+    algorithm, Silvey, Titterington & Torsney 1978) -- an upper bound on what any exact design can
+    reach, so a value near 1 certifies the exact design is near-optimal.
     """
 
     kind = "optimal design"
     criterion_name = "optimal"
+    _continuous_kind = None
+    _ALGORITHMS = ("fedorov", "coordinate", "annealing")
 
     def __init__(self, n_runs, n_factors=None, model="linear", candidates=None, levels=3,
-                 bounds=None, n_starts=5, max_iter=100, tol=1e-10, random_state=None):
+                 bounds=None, n_starts=5, max_iter=100, tol=1e-10, random_state=None,
+                 algorithm="fedorov"):
+        if algorithm not in self._ALGORITHMS:
+            raise ValueError(f"algorithm must be one of {self._ALGORITHMS}")
+        self.algorithm = algorithm
         self.n_runs = int(n_runs)
         self.n_factors = n_factors
         self.model = model
@@ -141,6 +156,59 @@ class OptimalDesign(DesignGenerator):
     def _design_score(self, G, idx):
         return float(self._score(self._info(G, idx)[None])[0])
 
+    def _fedorov_sweeps(self, G, idx, val, allowed=None):
+        """Sweep the runs, moving each to its best admissible candidate until no sweep improves;
+        ``allowed(i, idx)`` optionally restricts the moves of run ``i`` (boolean mask)."""
+        total = 0
+        for _ in range(self.max_iter):
+            total += 1
+            improved = False
+            for i in range(self.n_runs):
+                M = self._info(G, idx)
+                scores = self._swap_scores(G, idx, i, M)
+                if allowed is not None:
+                    scores = np.where(allowed(i, idx), scores, np.inf)
+                j = int(np.argmin(scores))
+                thresh = self.tol * max(1.0, abs(val)) if np.isfinite(val) else 0.0
+                if scores[j] < val - thresh:
+                    idx[i] = j
+                    val = float(scores[j])
+                    improved = True
+            if not improved:
+                break
+        return idx, val, total
+
+    def _anneal(self, G, idx, val, rng):
+        m = G.shape[1]
+        best_idx, best_val = idx.copy(), val
+        steps = max(200, 20 * self.n_runs * max(1, int(np.log2(m + 1))))
+        scale = abs(val) if np.isfinite(val) and val != 0 else 1.0
+        T = 0.05 * scale
+        cooling = (1e-4) ** (1.0 / steps)
+        for _ in range(steps):
+            i = int(rng.integers(self.n_runs))
+            j = int(rng.integers(m))
+            trial = idx.copy()
+            trial[i] = j
+            new = self._design_score(G, trial)
+            if np.isfinite(new) and (new < val or rng.random() < np.exp(-(new - val) / max(T, 1e-300))):
+                idx, val = trial, new
+                if val < best_val:
+                    best_idx, best_val = idx.copy(), val
+            T *= cooling
+        return best_idx, best_val
+
+    def _neighbour_mask(self, C):
+        cache = {}
+
+        def allowed(i, idx):
+            c = int(idx[i])
+            if c not in cache:
+                cache[c] = np.sum(~np.isclose(C, C[c]), axis=1) <= 1
+            return cache[c]
+
+        return allowed
+
     def _generate(self, rng):
         C = self._candidate_points()
         G = self._features(C)
@@ -148,6 +216,7 @@ class OptimalDesign(DesignGenerator):
         m, p = G.shape[1], G.shape[2]
         if self.n_runs < self._min_runs(p):
             raise ValueError(f"n_runs={self.n_runs} cannot support a {p}-parameter model")
+        allowed = self._neighbour_mask(C) if self.algorithm == "coordinate" else None
         best_idx, best_val, total_iter = None, np.inf, 0
         for _ in range(max(1, self.n_starts)):
             idx = rng.integers(0, m, self.n_runs)
@@ -157,34 +226,76 @@ class OptimalDesign(DesignGenerator):
                     break
                 idx = rng.integers(0, m, self.n_runs)
                 val = self._design_score(G, idx)
-            for it in range(self.max_iter):
-                total_iter += 1
-                improved = False
-                for i in range(self.n_runs):
-                    M = self._info(G, idx)
-                    scores = self._swap_scores(G, idx, i, M)
-                    j = int(np.argmin(scores))
-                    thresh = self.tol * max(1.0, abs(val)) if np.isfinite(val) else 0.0
-                    if scores[j] < val - thresh:
-                        idx[i] = j
-                        val = float(scores[j])
-                        improved = True
-                if not improved:
-                    break
+            if self.algorithm == "annealing" and np.isfinite(val):
+                idx, val = self._anneal(G, idx, val, rng)
+            idx, val, used = self._fedorov_sweeps(G, idx, val, allowed)
+            total_iter += used
+            if allowed is not None:
+                idx, val, used = self._fedorov_sweeps(G, idx, val)
+                total_iter += used
             if val < best_val:
                 best_val, best_idx = val, idx.copy()
         if best_idx is None or not np.isfinite(best_val):
             raise ValueError("no nonsingular design found; enlarge n_runs or the candidate set")
         pts = C[np.sort(best_idx)]
         props = {"criterion": best_val, "criterion_name": self.criterion_name,
-                 "n_iter": total_iter, "n_candidates": m, "n_starts": self.n_starts}
+                 "n_iter": total_iter, "n_candidates": m, "n_starts": self.n_starts,
+                 "algorithm": self.algorithm}
         props.update(self._efficiencies(G, np.sort(best_idx)))
+        bound = self._efficiency_bound(G, np.sort(best_idx))
+        self.efficiency_bound_ = bound
+        if bound is not None:
+            props["efficiency_bound"] = bound
         k = C.shape[1]
         terms = self._term_names(k)
         if terms is not None:
             props["model_terms"] = terms
         space = "natural" if self._natural_space() else "coded"
         return Design(pts, space=space, kind=self.kind, bounds=self.bounds, properties=props)
+
+    def continuous_optimum(self, max_iter=5000, tol=1e-12):
+        """Optimal continuous design over the candidate set for the D- or A-criterion (the
+        multiplicative algorithm): ``(weights, per-run-normalised criterion)``. Needs the
+        design to have been generated (the candidate features are cached then)."""
+        if self._continuous_kind is None or not hasattr(self, "_G_cand") or self._G_cand.shape[0] != 1:
+            raise ValueError("no continuous optimum for this criterion")
+        F = self._G_cand[0]
+        m, p = F.shape
+        w = np.full(m, 1.0 / m)
+        for _ in range(max_iter):
+            M = (F * w[:, None]).T @ F
+            inv, _, singular = _batched_inverse(M[None])
+            if singular[0]:
+                w = 0.5 * w + 0.5 / m
+                continue
+            inv = inv[0]
+            if self._continuous_kind == "D":
+                d = np.einsum("mp,pq,mq->m", F, inv, F)
+                new = w * d / p
+            else:
+                d = np.einsum("mp,pq,qr,mr->m", F, inv, inv, F)
+                new = w * d / np.trace(inv)
+            if np.max(np.abs(new - w)) < tol:
+                w = new
+                break
+            w = new
+        M = (F * w[:, None]).T @ F
+        inv, logdet, _ = _batched_inverse(M[None])
+        value = float(np.exp(logdet[0] / p)) if self._continuous_kind == "D" else float(np.trace(inv[0]))
+        return w / w.sum(), value
+
+    def _efficiency_bound(self, G, idx):
+        if self._continuous_kind is None or G.shape[0] != 1:
+            return None
+        F = G[0, idx, :]
+        n, p = F.shape
+        inv, logdet, singular = _batched_inverse((F.T @ F)[None])
+        if singular[0]:
+            return 0.0
+        _, value = self.continuous_optimum()
+        if self._continuous_kind == "D":
+            return float(min(1.0, np.exp(logdet[0] / p) / n / value))
+        return float(min(1.0, value / (n * np.trace(inv[0]))))
 
     def _min_runs(self, p):
         return p

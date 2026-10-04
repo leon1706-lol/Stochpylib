@@ -10,6 +10,7 @@ import itertools
 import math
 
 import numpy as np
+from scipy import special
 
 from stochpylib.experimental_design._common import (
     _as_2d,
@@ -423,13 +424,48 @@ def _hermite(z, p):
     return out / norms.reshape((-1,) + (1,) * z.ndim)
 
 
+def _laguerre(z, p, alpha):
+    """Orthonormal generalized Laguerre polynomials for the ``Gamma(alpha + 1, 1)`` density."""
+    out = np.empty((p + 1,) + z.shape)
+    out[0] = 1.0
+    if p >= 1:
+        out[1] = 1.0 + alpha - z
+    for n in range(1, p):
+        out[n + 1] = ((2 * n + 1 + alpha - z) * out[n] - (n + alpha) * out[n - 1]) / (n + 1)
+    n = np.arange(p + 1)
+    log_h = special.gammaln(n + alpha + 1.0) - special.gammaln(n + 1.0) - special.gammaln(alpha + 1.0)
+    return out / np.exp(0.5 * log_h).reshape((-1,) + (1,) * z.ndim)
+
+
+def _jacobi(z, p, alpha, beta):
+    """Orthonormal Jacobi polynomials for the density proportional to ``(1-z)^alpha (1+z)^beta`` on
+    ``[-1, 1]`` (``Beta(beta + 1, alpha + 1)`` after the map ``z = 2x - 1``)."""
+    n = np.arange(p + 1)
+    out = np.stack([special.eval_jacobi(int(k), alpha, beta, z) for k in n])
+    log_h = (special.gammaln(n + alpha + 1.0) + special.gammaln(n + beta + 1.0)
+             - np.log(2.0 * n + alpha + beta + 1.0) - special.gammaln(n + alpha + beta + 1.0)
+             - special.gammaln(n + 1.0) - special.betaln(alpha + 1.0, beta + 1.0))
+    return out / np.exp(0.5 * log_h).reshape((-1,) + (1,) * z.ndim)
+
+
+def _poly_family(kind, spec, z, p):
+    if kind == "legendre":
+        return _legendre(z, p)
+    if kind == "hermite":
+        return _hermite(z, p)
+    if kind == "laguerre":
+        return _laguerre(z, p, spec[1] - 1.0)
+    return _jacobi(z, p, spec[2] - 1.0, spec[1] - 1.0)
+
+
 class PolynomialChaos(MetaModel):
     """Polynomial chaos expansion ``y ~ sum_a c_a Psi_a(x)`` in an orthonormal basis.
 
     Input marginals come from ``distributions`` (stochpylib distribution objects, one per
-    input) or ``bounds`` (independent uniforms). A ``Uniform`` input gets orthonormal
-    Legendre polynomials, a ``Normal`` input normalized Hermite polynomials (the Wiener-Askey
-    scheme); any other distribution is mapped to a standard normal through
+    input) or ``bounds`` (independent uniforms). The Wiener-Askey scheme picks each input's own
+    orthonormal family: ``Uniform`` -> Legendre, ``Normal`` -> Hermite, ``Gamma`` / ``Exponential`` ->
+    generalized Laguerre, ``Beta`` -> Jacobi (so a polynomial model has an exact finite expansion).
+    Any other distribution is mapped to a standard normal through
     ``Phi^-1(F(x))`` and expanded in Hermite polynomials. Without either, ``fit`` uses
     uniforms on the training range. ``truncation="total"`` keeps ``|a|_1 <= degree``;
     ``"hyperbolic"`` keeps ``sum a_i^q <= degree^q``.
@@ -453,7 +489,7 @@ class PolynomialChaos(MetaModel):
         self.q = float(q)
 
     def _marginals(self, k, X=None):
-        from stochpylib.distributions import Normal, Uniform
+        from stochpylib.distributions import Beta, Exponential, Gamma, Normal, Uniform
 
         if self.distributions is not None:
             dists = list(self.distributions)
@@ -465,6 +501,12 @@ class PolynomialChaos(MetaModel):
                     out.append(("legendre", ("uniform", d.a, d.b)))
                 elif isinstance(d, Normal):
                     out.append(("hermite", ("normal", d.mu, d.sigma)))
+                elif isinstance(d, Gamma):
+                    out.append(("laguerre", ("gamma", d.shape, d.scale)))
+                elif isinstance(d, Exponential):
+                    out.append(("laguerre", ("gamma", 1.0, 1.0 / d.rate)))
+                elif isinstance(d, Beta):
+                    out.append(("jacobi", ("beta", d.a, d.b)))
                 else:
                     out.append(("hermite", ("transform", d)))
             return out
@@ -485,6 +527,10 @@ class PolynomialChaos(MetaModel):
             return 2.0 * (x - spec[1]) / (spec[2] - spec[1]) - 1.0
         if kind == "normal":
             return (x - spec[1]) / spec[2]
+        if kind == "gamma":
+            return x / spec[2]
+        if kind == "beta":
+            return 2.0 * x - 1.0
         u = np.clip(np.asarray(spec[1].cdf(x), dtype=float), 1e-15, 1 - 1e-15)
         return _norm_ppf(u)
 
@@ -497,6 +543,10 @@ class PolynomialChaos(MetaModel):
             return spec[1] + (z + 1.0) / 2.0 * (spec[2] - spec[1])
         if kind == "normal":
             return spec[1] + spec[2] * z
+        if kind == "gamma":
+            return z * spec[2]
+        if kind == "beta":
+            return (z + 1.0) / 2.0
         u = np.clip(_norm_cdf(z), 1e-15, 1 - 1e-15)
         return np.asarray(spec[1].ppf(u), dtype=float)
 
@@ -520,8 +570,8 @@ class PolynomialChaos(MetaModel):
         return out
 
     def _basis(self, Z):
-        per_dim = [(_legendre if kind == "legendre" else _hermite)(Z[:, i], self.degree)
-                   for i, (kind, _) in enumerate(self._marg)]
+        per_dim = [_poly_family(kind, spec, Z[:, i], self.degree)
+                   for i, (kind, spec) in enumerate(self._marg)]
         Psi = np.ones((len(Z), len(self.multi_indices_)))
         for i in range(Z.shape[1]):
             Psi *= per_dim[i][self.multi_indices_[:, i]].T
@@ -570,13 +620,22 @@ class PolynomialChaos(MetaModel):
         self._prepare(k)
         if method == "quadrature":
             nodes, weights = [], []
-            for kind, _ in self._marg:
+            n_q = self.degree + 1
+            for kind, spec in self._marg:
                 if kind == "legendre":
-                    g = GaussLegendre(self.degree + 1)
+                    g = GaussLegendre(n_q)
                     nodes.append(g.nodes_)
                     weights.append(g.weights_ / 2.0)
+                elif kind == "laguerre":
+                    x, w = special.roots_genlaguerre(n_q, spec[1] - 1.0)
+                    nodes.append(x)
+                    weights.append(w / np.exp(special.gammaln(spec[1])))
+                elif kind == "jacobi":
+                    x, w = special.roots_jacobi(n_q, spec[2] - 1.0, spec[1] - 1.0)
+                    nodes.append(x)
+                    weights.append(w / w.sum())
                 else:
-                    g = GaussHermite(self.degree + 1, kind="probabilists")
+                    g = GaussHermite(n_q, kind="probabilists")
                     nodes.append(g.nodes_)
                     weights.append(g.weights_)
             Z = np.array(list(itertools.product(*nodes)))
@@ -600,6 +659,9 @@ class PolynomialChaos(MetaModel):
 
         cols = []
         for i, (kind, spec) in enumerate(self._marg):
+            if kind in ("laguerre", "jacobi"):
+                cols.append(np.asarray(self.distributions[i].ppf(U[:, i]), dtype=float))
+                continue
             z = 2.0 * U[:, i] - 1.0 if kind == "legendre" else _norm_ppf(U[:, i])
             cols.append(self._unstandardize(z, spec))
         X = np.column_stack(cols)
@@ -645,8 +707,11 @@ class KrigingSurrogate(MetaModel):
     ``beta = (F'K^-1 F)^-1 F'K^-1 y``, and the predictive variance carries the trend's
     estimation uncertainty, ``k(x,x) - k'K^-1 k + u'(F'K^-1 F)^-1 u``. The covariance is a
     :mod:`stochpylib.gaussian_processes` kernel -- by default an ARD Matern-5/2 -- whose
-    hyperparameters (``optimize=True``) are fitted by
-    :func:`~stochpylib.gaussian_processes.optimize_hyperparams` on the OLS-detrended data.
+    hyperparameters (``optimize=True``) maximise the *concentrated* likelihood: the trend
+    ``beta_hat(theta)`` (GLS) and the process variance ``sigma2_hat(theta)`` are profiled out
+    inside the objective (Jones, Schonlau & Welch 1998), so trend and covariance are fitted jointly
+    (``loglik_`` is the maximised value). A kernel with several ``variance`` parameters keeps them as
+    ordinary hyperparameters instead of profiling.
     """
 
     kind = "kriging"
@@ -689,11 +754,9 @@ class KrigingSurrogate(MetaModel):
         kernel = (copy.deepcopy(self.kernel) if self.kernel is not None
                   else MaternKernel(nu=2.5, length_scale=0.5 * np.ones(d)))
         F = self._trend_matrix(Z)
+        self.loglik_ = None
         if self.optimize:
-            resid = ys - F @ np.linalg.lstsq(F, ys, rcond=None)[0] if F.shape[1] else ys
-            gp = GPRegression(kernel, noise=self.noise).fit(Z, resid)
-            optimize_hyperparams(gp)
-            kernel = gp.kernel
+            kernel, self.loglik_ = self._optimize_concentrated(kernel, Z, ys, F)
         K = kernel(Z) + self.noise * np.eye(n)
         L, jitter = cholesky_with_jitter(K)
         solve = lambda B: np.linalg.solve(L.T, np.linalg.solve(L, B))
@@ -710,6 +773,69 @@ class KrigingSurrogate(MetaModel):
         self.kernel_ = kernel
         self.beta_ = beta
         self.jitter_ = jitter
+
+    def _concentrated(self, kernel, Z, ys, F, profile):
+        """``(-log-likelihood, sigma2_hat)`` with beta (GLS) and, if ``profile``, sigma2 concentrated out."""
+        n = len(Z)
+        K = kernel(Z) + self.noise * np.eye(n)
+        try:
+            L = np.linalg.cholesky(K)
+        except np.linalg.LinAlgError:
+            return 1e12, 1.0
+        solve = lambda B: np.linalg.solve(L.T, np.linalg.solve(L, B))
+        if F.shape[1]:
+            KiF = solve(F)
+            A = F.T @ KiF
+            try:
+                r = ys - F @ np.linalg.solve(A, KiF.T @ ys)
+            except np.linalg.LinAlgError:
+                return 1e12, 1.0
+        else:
+            r = ys
+        q = float(r @ solve(r))
+        logdet = 2.0 * float(np.sum(np.log(np.diag(L))))
+        if profile:
+            sigma2 = max(q / n, 1e-300)
+            return 0.5 * (n * np.log(sigma2) + logdet + n), sigma2
+        return 0.5 * (logdet + q + n * np.log(2.0 * np.pi)), 1.0
+
+    def _optimize_concentrated(self, kernel, Z, ys, F):
+        from stochpylib.optimization import LBFGS
+
+        params = {k: np.atleast_1d(v).astype(float) for k, v in kernel.get_params().items()}
+        var_names = [k for k in params if k.split("__")[-1] == "variance"]
+        profile = len(var_names) == 1
+        names = [(k, v.size) for k, v in params.items()
+                 if np.all(v > 0) and k.split("__")[-1] not in ("nu",) and not (profile and k == var_names[0])]
+        theta0 = np.concatenate([np.log(params[k]) for k, _ in names])
+        lo, hi = np.log(1e-3), np.log(1e3)
+
+        def unpack(theta):
+            theta = np.clip(theta, lo, hi)
+            out, pos = {}, 0
+            for k, size in names:
+                out[k] = np.exp(theta[pos:pos + size]) if size > 1 else float(np.exp(theta[pos]))
+                pos += size
+            if profile:
+                out[var_names[0]] = 1.0
+            return out
+
+        def objective(theta):
+            kernel.set_params(unpack(theta))
+            return self._concentrated(kernel, Z, ys, F, profile)[0]
+
+        best_theta, best_val = theta0, objective(theta0)
+        for shift in (0.0, -1.0, 1.0):
+            res = LBFGS(max_iter=200).minimize(objective, np.clip(theta0 + shift, lo, hi))
+            if res.fun_ < best_val:
+                best_theta, best_val = np.clip(res.x_, lo, hi), res.fun_
+        final = unpack(best_theta)
+        kernel.set_params(final)
+        val, sigma2 = self._concentrated(kernel, Z, ys, F, profile)
+        if profile:
+            final[var_names[0]] = sigma2
+            kernel.set_params(final)
+        return kernel, -val
 
     def _predict(self, X, return_std):
         Z = self._scale(X)

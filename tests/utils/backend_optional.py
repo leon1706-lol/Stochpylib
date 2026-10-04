@@ -17,6 +17,7 @@ import os
 import numpy as np
 import pytest
 
+from stochpylib import distributions as dist_mod
 from stochpylib.distributions import Gamma, Normal, Poisson
 from stochpylib.utils import GPUBackend, JIT_compile, pandas_interface, torch_interface
 from stochpylib.utils.compat import jax_interface
@@ -93,9 +94,106 @@ class TestTorchBackend:
         assert np.allclose(a, b, atol=1e-6)
 
 
+class TestTorchDistributionMaps:
+    def setup_method(self):
+        _require_or_skip("torch")
+
+    @pytest.mark.parametrize("dist,x", [
+        (dist_mod.Chi2(3.0), 1.2), (dist_mod.F(3.0, 5.0), 1.1), (dist_mod.Weibull(2.0, 3.0), 1.0),
+        (dist_mod.Gumbel(0.1, 2.0), 0.4), (dist_mod.Pareto(2.0, 1.5), 2.0),
+        (dist_mod.Kumaraswamy(2.0, 3.0), 0.4), (dist_mod.VonMises(0.3, 2.0), 0.5),
+        (dist_mod.NegBinomial(3, 0.4), 2), (dist_mod.LogNormal(0.1, 0.5), 1.3),
+    ])
+    def test_mapped_log_prob_matches_library(self, dist, x):
+        import torch
+        td = torch_interface(dist)
+        lp = float(td.log_prob(torch.tensor(x, dtype=torch.float64)))
+        pdf = dist.pmf(x) if getattr(dist, "is_discrete", False) else dist.pdf(x)
+        assert abs(lp - float(np.log(pdf))) < 1e-7
+
+    def test_multivariate_maps(self):
+        import torch
+        mv = dist_mod.MultivariateNormal(np.zeros(2), np.array([[1.0, 0.3], [0.3, 2.0]]))
+        v = np.array([0.3, 0.1])
+        assert abs(float(torch_interface(mv).log_prob(torch.tensor(v, dtype=torch.float64)))
+                   - float(np.log(mv.pdf(v)))) < 1e-8
+        dr = dist_mod.Dirichlet(np.array([2.0, 3.0, 4.0]))
+        w = np.array([0.2, 0.3, 0.5])
+        assert abs(float(torch_interface(dr).log_prob(torch.tensor(w, dtype=torch.float64)))
+                   - float(np.log(dr.pdf(w)))) < 1e-8
+
+    def test_unmapped_distribution_gets_a_numpy_backed_wrapper_and_subclasses_map(self):
+        import torch
+        ray = dist_mod.Rayleigh(1.3)
+        t = torch_interface(ray)
+        assert abs(float(t.log_prob(torch.tensor(0.7, dtype=torch.float64)))
+                   - float(np.log(ray.pdf(0.7)))) < 1e-8
+        assert tuple(t.sample(torch.Size([5])).shape) == (5,)
+
+        class MyNormal(Normal):
+            pass
+
+        lp = float(torch_interface(MyNormal(0.0, 1.0)).log_prob(
+            torch.tensor(0.5, dtype=torch.float64)))
+        assert abs(lp - float(np.log(Normal(0.0, 1.0).pdf(0.5)))) < 1e-8
+
+
 class TestJaxBackend:
     def setup_method(self):
         _require_or_skip("jax")
+
+    def test_x64_is_scoped_and_the_global_setting_is_restored(self):
+        import jax
+        before = bool(jax.config.jax_enable_x64)
+        arr = jax_interface(np.array([1.0, 2.0]))
+        assert str(arr.dtype) == "float64"
+        gb = GPUBackend("jax")
+        x = gb.asarray(np.array([1.0, 2.0]))
+        assert str(gb.exp(x).dtype) == "float64"
+        assert bool(jax.config.jax_enable_x64) == before
+
+    def test_jit_compile_runs_in_float64_and_user_errors_propagate(self):
+        import jax
+
+        @JIT_compile(backend="jax")
+        def f(x):
+            return (x * x).sum()
+
+        assert f(np.array([1.0, 2.0, 3.0])) == 14.0 and f.backend_ == "jax"
+        assert not jax.config.jax_enable_x64
+
+        @JIT_compile(backend="jax")
+        def g(x):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            g(np.ones(2))
+
+    @pytest.mark.parametrize("dist,x", [
+        (dist_mod.Student_t(5.0), 0.3), (dist_mod.Laplace(0.0, 1.5), 0.2),
+        (dist_mod.Cauchy(0.5, 2.0), 1.0), (dist_mod.Binomial(10, 0.3), 4),
+        (dist_mod.Chi2(3.0), 1.2), (dist_mod.Gumbel(0.1, 2.0), 0.4),
+        (dist_mod.Pareto(2.0, 1.5), 2.0), (dist_mod.Geometric(0.3), 2),
+        (dist_mod.NegBinomial(3, 0.4), 2), (dist_mod.LogNormal(0.1, 0.5), 1.3),
+        (dist_mod.Weibull(2.0, 3.0), 1.0),
+    ])
+    def test_mapped_log_prob_matches_library(self, dist, x):
+        shim = jax_interface(dist)
+        pdf = dist.pmf(x) if getattr(dist, "is_discrete", False) else dist.pdf(x)
+        assert abs(float(shim.log_prob(x)) - float(np.log(pdf))) < 1e-7
+
+    def test_multivariate_and_unmapped_distributions(self):
+        mv = dist_mod.MultivariateNormal(np.zeros(2), np.eye(2))
+        v = np.array([0.3, 0.1])
+        assert abs(float(jax_interface(mv).log_prob(v)) - float(np.log(mv.pdf(v)))) < 1e-8
+        ray = dist_mod.Rayleigh(1.3)
+        assert abs(float(jax_interface(ray).log_prob(0.7)) - float(np.log(ray.pdf(0.7)))) < 1e-8
+
+        class MyNormal(Normal):
+            pass
+
+        assert abs(float(jax_interface(MyNormal(0.0, 1.0)).log_prob(0.5))
+                   - float(np.log(Normal(0.0, 1.0).pdf(0.5)))) < 1e-8
 
     def test_distribution_log_prob_matches_library_logpdf(self):
         n = Normal(0.0, 1.0)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stochpylib"
-version = "0.20.0"
+version = "0.20.5"
 description = "A Python library for probability, distributions, stochastic processes, and statistical computing"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
@@ -44,3 +45,4 @@ include = ["stochpylib*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["tests.py", "e2e.py"]
+markers = ["slow: long-running statistical tests; deselect with -m \"not slow\" for a fast local loop"]

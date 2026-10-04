@@ -165,6 +165,15 @@ def _des():
     assert abs(res.rho - 0.5) < 0.1 and res.L > 0
 
 
+@exercise("NetworkSimulation")
+def _network_sim():
+    rout = np.array([[0.0, 0.5], [0.0, 0.0]])
+    res = mod.NetworkSimulation([{"service_rate": 2.0}, {"service_rate": 1.5, "servers": 1}], rout,
+                                [0.6, 0.0], simulate_duration=3000, warmup=200,
+                                random_state=1).run()
+    assert len(res["stations"]) == 2 and res["system"].extras["throughput"] > 0
+
+
 @exercise("EventDrivenSim")
 def _eds():
     res = mod.EventDrivenSim(simulate_duration=2000, warmup=100, random_state=1).run()

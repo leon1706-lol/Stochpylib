@@ -97,37 +97,19 @@ State-of-the-art sampling algorithms, natively on numpy/scipy — no wrapper dep
     `jax_interface`-derived autodiff, an exact alternative to the finite-difference
     fallback above.
 
-## Known limitations
+## New in V0.20.5
 
-- **Planar normalizing flows (`NormalizingFlows`) are hard to train tightly from scratch.**
-  `u` is only constrained (for invertibility) through its dot product with `w`; the
-  orthogonal component is otherwise unpenalized, and even plain small-step gradient ascent
-  on the raw ELBO can drift there and diverge. Weight decay, per-sample and per-step
-  gradient clipping, a hard cap on `||u||`, an invertibility safety margin (denominator
-  bounded away from 0), and keep-best snapshotting (the returned flow is the best smoothed
-  window seen during training, not just the last iterate) keep training numerically stable,
-  but convergence to a *tight* fit is not guaranteed for a fixed iteration budget — this
-  is a documented characteristic of planar flows, not unique to this implementation.
-  `NeutraHMC` sidesteps the consequence (see above); users calling `NormalizingFlows`
-  directly for its own samples/`log_prob` should check `elbo_history_` and increase
-  `n_iter`/`n_mc` or reduce `n_layers` if the fit looks poor.
-- Only the flow's *forward* direction is analytically evaluated; planar flows are not
-  easily invertible, so `log_prob`/density values are available only for points produced
-  by `sample(..., return_log_prob=True)`, not for arbitrary query points.
-- `RiemannianHMC`/`MMALA`'s default SoftAbs metric costs an eigendecomposition (and
-  `RiemannianHMC`'s generalized leapfrog a further `n_fixed_point` linear solves) per
-  step — `O(dim**3)`, intended for modest dimension (roughly `dim <= 20`).
-- `ESS`'s Geyer-paired estimator can, for genuinely independent draws, occasionally report
-  values well above the number of draws (a known quirk of this estimator family, shared by
-  Stan/ArviZ) — capped at `n * log10(n)` rather than reported as a tighter but less
-  standard bound.
-- The spec lists `ReplicaExchange`/`ParallelTempering` and `ReversibleJumpMCMC`/
-  `TransdimensionalMCMC` as separate names without further definition; implemented here as
-  a general population-MCMC engine plus its tempered-ladder specialization, and as Green's
-  reversible jump versus Carlin & Chib's product-space alternative, respectively.
-- `GelmanRubin`/`PSRF` need at least 2 chains; `raftery_lewis` takes a single univariate
-  chain (multivariate diagnostics go through `TraceAnalysis`, one parameter at a time).
-- No plotting: diagnostics return arrays/dataclasses to plot with any library.
+- **Parallel `HamiltonianMonteCarlo` / `NoUTurnSampler` / `NeutraHMC`** (`n_jobs=`, thread or process) bit-identical to serial runs, with `divergences_per_chain_` and `(n_chains, n_samples)` tree depths.
+- **`NormalizingFlows.inverse()` / `log_prob()`** at arbitrary points (bracketed Newton per planar layer), `n_restarts`, `converged_`; `ADVI.log_prob` fixed; `to_figure()` on traces and flows.
+- **Gradients are native**: `LogDensity(gradient="auto"|"fd"|"autodiff")` differentiates numpy log-densities exactly (`gradient_method_`), and `MCMCSampler(hessian=...)` feeds the Riemannian samplers (`metric="diagonal_softabs"` is `O(dim)`).
+- **`GelmanRubin`/`PSRF`** accept one chain (split-chain), `raftery_lewis` accepts `(n, d)`, and `geweke` returns per-chain results.
+
+## Notes
+
+- Planar flows are hard to train tightly from scratch; use `n_restarts`, check `elbo_history_` and `converged_`, and prefer `NeutraHMC`, which only needs a usable reparameterisation.
+- `RiemannianHMC`/`MMALA`'s dense SoftAbs metric costs an eigendecomposition per step (`O(dim^3)`); use `metric="diagonal_softabs"` in high dimension.
+- `ESS`'s Geyer-paired estimator can exceed the number of draws for independent chains (a quirk shared with Stan/ArviZ); it is capped at `n * log10(n)`.
+- `ReplicaExchange`/`ParallelTempering` and `ReversibleJumpMCMC`/`TransdimensionalMCMC` are specified as separate names without further definition: the former is a population-MCMC engine plus its tempered ladder, the latter Green's reversible jump versus Carlin & Chib's product space.
 
 Spec: vault `Modules/advanced_mcmc.md` (private). Tests:
 `tests/advanced_mcmc/tests.py` (oracles) and `tests/advanced_mcmc/e2e.py` (API sweep).

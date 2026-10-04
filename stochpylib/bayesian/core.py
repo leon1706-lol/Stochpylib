@@ -453,7 +453,8 @@ def _rule_gamma_update(prior_dist, data, known):
 
 
 def _rule_gamma_predictive(post_dist, known):
-    return None  # compound gamma has no library class
+    from stochpylib.bayesian._common import _CompoundGamma
+    return _CompoundGamma(known["shape"], post_dist.shape, 1.0 / post_dist.scale)
 
 
 def _rule_gamma_evidence(prior_dist, data, known):
@@ -662,7 +663,9 @@ def posterior(prior, likelihood, method="auto", *, grid=None, n_grid=201, n_samp
 
     ``method``: ``"auto"`` (conjugate if the pair matches, else grid for dim<=2, else
     mcmc), ``"conjugate"``, ``"grid"``, ``"laplace"``, ``"vi"``, ``"importance"``,
-    ``"smc"``, or ``"mcmc"`` (``sampler`` in ``"slice"``/``"nuts"``/``"mh"``).
+    ``"smc"``, ``"sparse_grid"`` (Smolyak Gauss-Hermite quadrature around the Laplace mode,
+    ``level=4``, up to 10 parameters) or ``"mcmc"`` (``sampler`` in ``"slice"``/``"nuts"``/``"mh"``).
+    ``"grid"`` handles up to 3 parameters.
     """
     pr = globals()["prior"](prior) if not isinstance(prior, Prior) else prior
     lik = likelihood
@@ -694,6 +697,9 @@ def posterior(prior, likelihood, method="auto", *, grid=None, n_grid=201, n_samp
 
     if method == "grid":
         return _posterior_grid(pr, lik, grid, n_grid, dim)
+
+    if method == "sparse_grid":
+        return _posterior_sparse_grid(pr, lik, theta0, kw.get("level", 4))
 
     if method == "laplace":
         from stochpylib.bayesian.computation import LaplacePosterior
@@ -727,6 +733,23 @@ def _grid_from_prior(pr, grid, n_grid, axis_dim):
     d = pr.dist[axis_dim] if isinstance(pr.dist, list) else pr.dist
     lo, hi = float(d.ppf(1e-5)), float(d.ppf(1 - 1e-5))
     return np.linspace(lo, hi, n_grid)
+
+
+def _laplace_centred_axes(pr, lik, prior_axes, n):
+    """Per-axis grids spanning the Laplace mean +- 7 sd (clipped to the prior's own range): the prior-wide
+    default grid is far coarser than an informative posterior. Falls back to ``prior_axes`` if the
+    Laplace fit is unavailable."""
+    from stochpylib.bayesian.computation import LaplacePosterior
+
+    try:
+        lap = LaplacePosterior((pr, lik), np.zeros(len(prior_axes))).to_posterior()
+        mu, sd = np.asarray(lap.mean_, dtype=float), np.sqrt(np.diag(np.asarray(lap.cov_, dtype=float)))
+    except Exception:
+        return prior_axes
+    if not (np.all(np.isfinite(mu)) and np.all(np.isfinite(sd)) and np.all(sd > 0)):
+        return prior_axes
+    return [np.linspace(max(a[0], m - 7.0 * s_), min(a[-1], m + 7.0 * s_), n)
+            for a, m, s_ in zip(prior_axes, mu, sd)]
 
 
 def _posterior_grid(pr, lik, grid, n_grid, dim):
@@ -768,7 +791,96 @@ def _posterior_grid(pr, lik, grid, n_grid, dim):
         mode = np.array([gx[iy, ix], gy[iy, ix]])
         return Posterior("grid", 2, grid_=(gx, gy), density_=dens, mean_=mean,
                           cov_=[[c00, c01], [c01, c11]], mode_=mode, log_evidence_=logZ)
-    raise ValueError("method='grid' only supports dim <= 2")
+    if dim == 3:
+        n3 = n_grid if grid is not None else min(n_grid, 41)
+        axes = [_grid_from_prior(pr, grid[k] if grid is not None else None, n3, k) for k in range(3)]
+        if grid is None:
+            axes = _laplace_centred_axes(pr, lik, axes, n3)
+        if np.prod([len(a) for a in axes], dtype=float) > 2e7:
+            raise ValueError("the 3-D grid has more than 2e7 points; pass a coarser grid or n_grid")
+        gx = np.meshgrid(*axes, indexing="ij")
+        pts = np.stack([g.ravel() for g in gx], axis=1)
+        log_post = np.array([pr.logpdf(th) + lik.loglik(th) for th in pts]).reshape(gx[0].shape)
+        m = log_post.max()
+        w = np.exp(log_post - m)
+        steps = [a[1] - a[0] if len(a) > 1 else 1.0 for a in axes]
+        cell = float(np.prod(steps))
+        Z = w.sum() * cell
+        dens = w / Z
+        mean = np.array([np.sum(g * dens) * cell for g in gx])
+        cov = np.empty((3, 3))
+        for i in range(3):
+            for j in range(i, 3):
+                cov[i, j] = cov[j, i] = np.sum((gx[i] - mean[i]) * (gx[j] - mean[j]) * dens) * cell
+        mode = np.array([g[np.unravel_index(np.argmax(dens), dens.shape)] for g in gx])
+        return Posterior("grid", 3, grid_=tuple(gx), density_=dens, mean_=mean, cov_=cov,
+                          mode_=mode, log_evidence_=float(np.log(Z) + m))
+    raise ValueError("method='grid' only supports dim <= 3 (use method='sparse_grid' beyond)")
+
+
+def _smolyak_gauss_hermite(dim, level):
+    """Smolyak combination-technique nodes/weights for ``E_{N(0,I)}`` with nested-size
+    Gauss-Hermite rules ``m(i) = 2 i - 1`` (probabilists' weights, summing to 1)."""
+    from math import comb
+    from itertools import product
+    from stochpylib.numerical_methods import GaussHermite
+
+    rules = {}
+
+    def rule(i):
+        if i not in rules:
+            gh = GaussHermite(2 * i - 1, kind="probabilists")
+            rules[i] = (np.asarray(gh.nodes_), np.asarray(gh.weights_))
+        return rules[i]
+
+    q = dim + level
+    nodes, weights = {}, {}
+    for idx in product(range(1, level + 2), repeat=dim):
+        total = sum(idx)
+        if not (q - dim + 1 <= total <= q):
+            continue
+        coef = (-1) ** (q - total) * comb(dim - 1, q - total)
+        grids = [rule(i)[0] for i in idx]
+        wts = [rule(i)[1] for i in idx]
+        mesh = np.meshgrid(*grids, indexing="ij")
+        wmesh = np.meshgrid(*wts, indexing="ij")
+        pts = np.stack([g.ravel() for g in mesh], axis=1)
+        wv = coef * np.prod([w.ravel() for w in wmesh], axis=0)
+        for pt, wi in zip(np.round(pts, 12), wv):
+            key = tuple(pt)
+            weights[key] = weights.get(key, 0.0) + wi
+            nodes[key] = pt
+    keys = list(weights)
+    return np.array([nodes[k] for k in keys]), np.array([weights[k] for k in keys])
+
+
+def _posterior_sparse_grid(pr, lik, theta0, level):
+    """Evidence and moments by Smolyak Gauss-Hermite quadrature around the Laplace Gaussian
+    (``E_q[p~/q]`` with ``q`` the Laplace approximation), for ``dim`` up to 10."""
+    from stochpylib.bayesian.computation import LaplacePosterior
+
+    dim = pr.dim if pr.dim else lik.dim
+    if dim is None or dim > 10:
+        raise ValueError("method='sparse_grid' supports dim <= 10")
+    lap = LaplacePosterior((pr, lik), np.zeros(dim) if theta0 is None else theta0)
+    L = np.linalg.cholesky(lap.cov_ + 1e-12 * np.eye(dim))
+    Z, w = _smolyak_gauss_hermite(dim, level)
+    theta = lap.mean_ + Z @ L.T
+    logdet = 2.0 * np.sum(np.log(np.diag(L)))
+    log_q = -0.5 * np.sum(Z ** 2, axis=1) - 0.5 * dim * np.log(2 * np.pi) - 0.5 * logdet
+    log_p = np.array([pr.logpdf(t) + lik.loglik(t) for t in theta])
+    ratio = log_p - log_q
+    shift = float(np.max(ratio))
+    terms = w * np.exp(ratio - shift)
+    total = terms.sum()
+    log_z = float(np.log(total) + shift)
+    pw = terms / total
+    mean = pw @ theta
+    diff = theta - mean
+    cov = (diff * pw[:, None]).T @ diff
+    return Posterior("sparse_grid", dim, samples_=theta, weights_=pw, mean_=mean, cov_=cov,
+                      mode_=lap.mean_, log_evidence_=log_z,
+                      extras={"level": level, "n_nodes": len(theta)})
 
 
 def _posterior_smc(pr, lik, n_particles, random_state):
@@ -862,7 +974,10 @@ def evidence(prior, likelihood, method="auto", *, grid=None, n_samples=4000,
              random_state=None, **kw):
     """Log marginal likelihood ``log p(data)``. ``method``: ``"auto"`` (conjugate > grid
     (dim<=2) > laplace), ``"conjugate"``, ``"grid"``, ``"laplace"``, ``"importance"``,
-    ``"smc"``."""
+    ``"smc"``, ``"vi"`` (the ELBO of a full-covariance Gaussian: a *lower bound*), ``"iwae"`` (the
+    importance-weighted bound from the same Gaussian with ``kw["k"]`` = 1000 draws; tighter and
+    consistent) or ``"mcmc"`` (bridge sampling over ``n_samples`` posterior draws from
+    ``sampler=``, default ``"slice"``)."""
     pr = globals()["prior"](prior) if not isinstance(prior, Prior) else prior
     lik = likelihood
     dim = pr.dim if pr.dim else lik.dim
@@ -875,6 +990,9 @@ def evidence(prior, likelihood, method="auto", *, grid=None, n_samples=4000,
         else:
             method = "laplace"
 
+    if method == "sparse_grid":
+        return _posterior_sparse_grid(pr, lik, kw.get("theta0"), kw.get("level", 4)).log_evidence_
+
     if method == "conjugate":
         if not _is_conjugate_pair(pr, lik):
             raise ValueError("prior/likelihood pair is not a recognized conjugate family")
@@ -882,8 +1000,8 @@ def evidence(prior, likelihood, method="auto", *, grid=None, n_samples=4000,
         return cf.log_evidence(pr.dist, lik.data, **lik.known)
 
     if method == "grid":
-        if dim is None or dim > 2:
-            raise ValueError("method='grid' only supports dim <= 2")
+        if dim is None or dim > 3:
+            raise ValueError("method='grid' only supports dim <= 3")
         return _posterior_grid(pr, lik, grid, kw.get("n_grid", 201), dim).log_evidence_
 
     if method == "laplace":
@@ -899,5 +1017,21 @@ def evidence(prior, likelihood, method="auto", *, grid=None, n_samples=4000,
 
     if method == "smc":
         return _posterior_smc(pr, lik, n_samples, random_state).log_evidence_
+
+    if method in ("vi", "iwae"):
+        from stochpylib.bayesian.computation import MFVariational, _iwae_log_evidence
+        vi = MFVariational((pr, lik), dim, rank="full", random_state=random_state,
+                           n_iter=kw.get("n_iter", 2000))
+        if method == "vi":
+            return vi.log_evidence_
+        post = lambda th: pr.logpdf(th) + lik.loglik(th)
+        return _iwae_log_evidence(post, vi.mean_, vi.cov_, kw.get("k", 1000), random_state)
+
+    if method == "mcmc":
+        from stochpylib.bayesian.computation import _bridge_log_evidence
+        post = _posterior_mcmc(pr, lik, dim, kw.get("sampler", "slice"), n_samples,
+                               kw.get("n_warmup"), kw.get("theta0"), random_state)
+        return _bridge_log_evidence(lambda th: pr.logpdf(th) + lik.loglik(th), post.samples_,
+                                    random_state=random_state)
 
     raise ValueError(f"unknown method: {method!r}")

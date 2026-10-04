@@ -58,7 +58,7 @@ def _nw_long_run(u, lags=None):
     return max(s, 1e-300)
 
 
-# --- Dickey-Fuller null distribution (cached Monte Carlo) --------------------
+# Dickey-Fuller null distribution (cached Monte Carlo)
 
 
 _DF_CACHE = {}

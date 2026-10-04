@@ -33,6 +33,7 @@ from stochpylib.queueing.birth_death import (
 from stochpylib.queueing.simulation import (
     DiscreteEventSim,
     EventDrivenSim,
+    NetworkSimulation,
     QueueSimulation,
     SimStats,
 )
@@ -54,7 +55,7 @@ __all__ = [
     "GI1Queue", "GIGQueue", "MG1PriorityQueue",
     "BirthDeathQueue", "erlang_b_formula", "erlang_c_formula",
     "engset_formula", "ErlangBFormula", "ErlangCFormula", "EngsetFormula",
-    "DiscreteEventSim", "EventDrivenSim", "SimStats", "QueueSimulation",
+    "DiscreteEventSim", "EventDrivenSim", "SimStats", "QueueSimulation", "NetworkSimulation",
     "JacksonNetwork", "GordonNewell", "BCMP", "OpenNetwork",
     "ClosedNetwork", "ProductFormNetwork",
 ]

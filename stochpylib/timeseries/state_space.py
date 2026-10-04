@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from stochpylib import _autodiff
 from stochpylib.timeseries._result import ForecastResult
 from stochpylib._rng import as_generator as _rng
 
@@ -216,10 +217,15 @@ def _numeric_jacobian(f, x, eps=1e-6):
     return J
 
 
+def _jac_auto(f, x):
+    J = _autodiff.try_jacobian(lambda z: np.atleast_1d(f(z)), x)
+    return J if J is not None else _numeric_jacobian(f, x)
+
+
 class ExtendedKalmanFilter(StateSpaceModel):
     """EKF for nonlinear x' = f(x), y = h(x) with additive Gaussian noise.
 
-    Jacobians default to central finite differences.
+    Jacobians default to native autodiff (central finite differences for untraceable functions).
     """
 
     def __init__(self, f, h, Q, R, x0, P0, jf=None, jh=None):
@@ -233,8 +239,8 @@ class ExtendedKalmanFilter(StateSpaceModel):
         self.k, self.m = k, m
         self.Q, self.R = Q, R
         self.x0, self.P0 = x0, _mat(P0, k, k, "P0")
-        self.jf_fn = jf or (lambda x: _numeric_jacobian(f, x))
-        self.jh_fn = jh or (lambda x: _numeric_jacobian(h, x))
+        self.jf_fn = jf or (lambda x: _jac_auto(f, x))
+        self.jh_fn = jh or (lambda x: _jac_auto(h, x))
 
     def _validate_obs(self, observations):
         obs = np.asarray(observations, dtype=float)

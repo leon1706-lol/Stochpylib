@@ -9,6 +9,8 @@ distributions, levy_processes) as cross-module oracles. All randomness is seeded
 statistical/Monte-Carlo assertions use >= 3 standard errors.
 """
 
+import math
+
 import numpy as np
 import pytest
 from numpy.polynomial import chebyshev as np_chebmod
@@ -22,6 +24,8 @@ from scipy.linalg import logm as sp_logm
 from scipy.linalg import schur as sp_schur
 
 from stochpylib import numerical_methods as nm
+from stochpylib.numerical_methods import linear_algebra as nm_la
+from stochpylib.numerical_methods._result import ODESolution
 from stochpylib.distributions import Normal
 from stochpylib.financial_stochastics import BlackScholes
 from stochpylib.financial_stochastics.option_pricing import BinomialTree
@@ -349,9 +353,9 @@ def test_matrix_logarithm_matches_scipy_and_inverts_expm():
     assert np.max(np.abs(logexpB - B)) < 1e-8
 
 
-def test_matrix_logarithm_raises_on_negative_real_eigenvalue():
+def test_matrix_logarithm_raises_on_negative_real_eigenvalue_when_complex_is_disallowed():
     with pytest.raises(ValueError):
-        nm.MatrixLogarithm(np.array([[-1.0, 0.0], [0.0, -2.0]])).compute()
+        nm.MatrixLogarithm(np.array([[-1.0, 0.0], [0.0, -2.0]])).compute(allow_complex=False)
 
 
 def test_cholesky_matches_numpy_and_jitter_path():
@@ -1051,3 +1055,327 @@ def test_thomas_solver_matches_numpy():
     rhs = np.random.default_rng(0).standard_normal(5)
     A = np.diag(diag) + np.diag(lower, -1) + np.diag(upper, 1)
     assert np.allclose(_thomas(lower, diag, upper, rhs), np.linalg.solve(A, rhs))
+
+
+def _robertson(t, y):
+    return [-0.04 * y[0] + 1e4 * y[1] * y[2], 0.04 * y[0] - 1e4 * y[1] * y[2] - 3e7 * y[1] ** 2,
+            3e7 * y[1] ** 2]
+
+
+@pytest.mark.parametrize("order", [2, 3, 5])
+def test_bdf_adaptive_matches_radau_on_robertson_with_few_steps(order):
+    ref = sci_integrate.solve_ivp(_robertson, (0, 40), [1, 0, 0], method="Radau", rtol=1e-10,
+                                  atol=1e-12).y[:, -1]
+    sol = nm.BDF(order=order, rtol=1e-6, atol=1e-10).solve(_robertson, (0, 40), [1, 0, 0])
+    assert sol.success and sol.n_steps < 400
+    assert np.max(np.abs(sol.y[-1] - ref) / np.maximum(np.abs(ref), 1e-8)) < 1e-3
+    assert abs(sol.y[-1].sum() - 1.0) < 1e-6
+
+
+def test_bdf_adaptive_solves_stiff_van_der_pol_and_scales_with_tolerance():
+    mu = 1000.0
+    vdp = lambda t, y: [y[1], mu * (1 - y[0] ** 2) * y[1] - y[0]]
+    ref = sci_integrate.solve_ivp(vdp, (0, 100), [2, 0], method="Radau", rtol=1e-9, atol=1e-11).y[:, -1]
+    sol = nm.BDF(order=3, rtol=1e-6, atol=1e-9).solve(vdp, (0, 100), [2, 0])
+    assert sol.success and sol.n_steps < 300
+    assert np.allclose(sol.y[-1], ref, rtol=1e-3, atol=1e-5)
+    f = lambda t, y: [-100.0 * (y[0] - np.cos(t))]
+    exact = sci_integrate.solve_ivp(f, (0, 2), [0.0], method="Radau", rtol=1e-12, atol=1e-14).y[0, -1]
+    errs = [abs(nm.BDF(order=3, rtol=r, atol=1e-12).solve(f, (0, 2), [0.0]).y[-1, 0] - exact)
+            for r in (1e-4, 1e-7)]
+    assert errs[0] / errs[1] > 30
+
+
+def test_bdf_reports_failure_instead_of_silently_returning():
+    sing = nm.BDF(order=1, jac=lambda t, y: np.array([[10.0]])).solve(
+        lambda t, y: [10.0 * y[0]], (0, 1), [1.0], h=0.1)
+    assert not sing.success and "singular" in sing.message
+    bad = nm.BDF(order=2, jac=lambda t, y: np.array([[np.nan]])).solve(
+        lambda t, y: [-y[0]], (0, 1), [1.0])
+    assert not bad.success and bad.message
+    fixed = nm.BDF(order=2).solve(lambda t, y: [-50 * y[0]], (0, 1), [1.0], h=0.01)
+    assert fixed.success and fixed.message == ""
+
+
+def test_dormand_prince_dense_output_is_fifth_order_and_survives_t_eval():
+    f = lambda t, y: [-y[0] + np.sin(3 * t)]
+    ref = sci_integrate.solve_ivp(f, (0, 6), [1.0], rtol=1e-12, atol=1e-14, dense_output=True)
+    tq = np.linspace(0, 6, 301)
+    sol = nm.DormandPrince(rtol=1e-6, atol=1e-9).solve(f, (0, 6), [1.0])
+    err = np.max(np.abs(sol(tq) - ref.sol(tq)[0]))
+    herm = ODESolution(t=sol.t, y=sol.y, dy=sol.dy)
+    err_herm = np.max(np.abs(herm(tq) - ref.sol(tq)[0]))
+    assert err < err_herm / 5
+    assert np.allclose(sol(sol.t), sol.y1d, atol=1e-14)
+    regrid = nm.DormandPrince(rtol=1e-6, atol=1e-9).solve(f, (0, 6), [1.0], t_eval=np.linspace(0, 6, 13))
+    assert np.max(np.abs(regrid(tq) - ref.sol(tq)[0])) == pytest.approx(err, rel=1e-9)
+    assert regrid.y.shape == (13, 1)
+
+
+def _gbm_two_noises(rng, n_paths, n_fine=256):
+    a, b1, b2, T = 0.3, 0.4, 0.3, 1.0
+    fine = rng.standard_normal((n_paths, n_fine, 2)) * np.sqrt(T / n_fine)
+    W = fine.sum(axis=1)
+    exact = np.exp((a - 0.5 * (b1 ** 2 + b2 ** 2)) * T + b1 * W[:, 0] + b2 * W[:, 1])
+    drift = lambda t, x: a * x
+    diff = lambda t, x: np.stack([b1 * x, b2 * x], axis=2)
+    return fine, exact, drift, diff
+
+
+def test_milstein_commutative_noise_has_strong_order_one_and_euler_has_half():
+    rng = np.random.default_rng(3)
+    n_paths, ns = 4000, [4, 8, 16, 32]
+    fine, exact, drift, diff = _gbm_two_noises(rng, n_paths)
+    mil, eul = [], []
+    for n in ns:
+        m = nm.Milstein_SDE(drift, diff, noise="commutative", n_brownian=2).solve(
+            (0, 1), [1.0], n_steps=n, n_paths=n_paths, brownian=fine)
+        e = nm.Euler_Maruyama_SDE(drift, diff, noise="general", n_brownian=2).solve(
+            (0, 1), [1.0], n_steps=n, n_paths=n_paths,
+            brownian=fine.reshape(n_paths, n, 256 // n, 2).sum(axis=2))
+        mil.append(np.mean(np.abs(m.terminal[:, 0] - exact)))
+        eul.append(np.mean(np.abs(e.terminal[:, 0] - exact)))
+    assert -1.15 < np.polyfit(np.log(ns), np.log(mil), 1)[0] < -0.85
+    assert -0.65 < np.polyfit(np.log(ns), np.log(eul), 1)[0] < -0.35
+    assert mil[-1] < eul[-1] / 3
+
+
+def _levy_area_sde():
+    zero = lambda t, x: np.zeros_like(x)
+    diff = lambda t, x: np.stack([np.stack([np.ones(len(x)), np.zeros(len(x))], axis=1),
+                                  np.stack([np.zeros(len(x)), x[:, 0]], axis=1)], axis=1)
+    return zero, diff
+
+
+@pytest.mark.filterwarnings("ignore:noise is not commutative:RuntimeWarning")
+def test_milstein_general_noise_needs_the_levy_area_for_strong_order_one():
+    rng = np.random.default_rng(5)
+    n_paths, n_fine, ns = 2000, 1024, [4, 8, 16, 32]
+    fine = rng.standard_normal((n_paths, n_fine, 2)) * np.sqrt(1.0 / n_fine)
+    ref = np.sum((np.cumsum(fine[:, :, 0], axis=1) - 0.5 * fine[:, :, 0]) * fine[:, :, 1], axis=1)
+    zero, diff = _levy_area_sde()
+    gen, com = [], []
+    for n in ns:
+        g = nm.Milstein_SDE(zero, diff, noise="general", n_brownian=2).solve(
+            (0, 1), [0.0, 0.0], n_steps=n, n_paths=n_paths, brownian=fine).terminal[:, 1]
+        c = nm.Milstein_SDE(zero, diff, noise="commutative", n_brownian=2).solve(
+            (0, 1), [0.0, 0.0], n_steps=n, n_paths=n_paths, brownian=fine).terminal[:, 1]
+        gen.append(np.mean(np.abs(g - ref)))
+        com.append(np.mean(np.abs(c - ref)))
+    assert max(gen) < 0.01
+    assert -0.65 < np.polyfit(np.log(ns), np.log(com), 1)[0] < -0.35
+    assert com[0] > 10 * gen[0]
+
+
+def test_milstein_general_noise_simulated_levy_areas_have_the_right_moments_and_warning():
+    zero, diff = _levy_area_sde()
+    sim = nm.Milstein_SDE(zero, diff, noise="general", n_brownian=2).solve(
+        (0, 1), [0.0, 0.0], n_steps=64, n_paths=3000, random_state=3)
+    x2 = sim.terminal[:, 1]
+    assert abs(x2.mean()) < 4 * math.sqrt(0.5 / 3000)
+    assert abs(x2.var() - 0.5) < 0.06
+    with pytest.warns(RuntimeWarning, match="commutative"):
+        nm.Milstein_SDE(zero, diff, noise="commutative", n_brownian=2).solve(
+            (0, 1), [0.0, 1.0], n_steps=4, n_paths=3, random_state=1)
+    with pytest.raises(ValueError):
+        nm.Milstein_SDE(zero, diff, noise="cubic")
+    with pytest.raises(ValueError):
+        nm.Milstein_SDE(zero, diff, noise="general", n_brownian=2).solve(
+            (0, 1), [0.0, 0.0], n_steps=5, n_paths=3, brownian=np.zeros((3, 8, 2)))
+
+
+def _fem_manufactured_errors(degree, ns, **assemble):
+    ex = lambda pt: np.sin(np.pi * pt[0]) * np.sin(np.pi * pt[1])
+    f = lambda X: 2 * np.pi ** 2 * np.sin(np.pi * X[0]) * np.sin(np.pi * X[1])
+    errs = []
+    for n in ns:
+        fe = nm.FiniteElement(nm.Mesh.rectangle(0, 1, 0, 1, n, n), degree=degree)
+        fe.assemble(f=f, dirichlet=0.0, **assemble).solve()
+        errs.append(fe.l2_error(ex))
+    return errs
+
+
+def test_fem_2d_p1_converges_at_rate_two_and_p2_at_rate_three():
+    e1 = _fem_manufactured_errors(1, (4, 8, 16))
+    e2 = _fem_manufactured_errors(2, (4, 8, 16))
+    assert all(abs(np.log2(e1[i] / e1[i + 1]) - 2.0) < 0.2 for i in range(2))
+    assert all(np.log2(e2[i] / e2[i + 1]) > 2.8 for i in range(2))
+    assert e2[0] < e1[0] / 10
+
+
+def test_fem_2d_variable_coefficients_partial_dirichlet_and_evaluate():
+    u = lambda pt: pt[0] * (1 - pt[0]) * pt[1] * (1 - pt[1])
+
+    def f(X):
+        x, y = X
+        ux, uxx, uyy = (1 - 2 * x) * y * (1 - y), -2 * y * (1 - y), -2 * x * (1 - x)
+        return -(ux + (1 + x) * (uxx + uyy)) + (y + 1) * x * (1 - x) * y * (1 - y)
+
+    errs = []
+    for n in (4, 8, 16):
+        fe = nm.FiniteElement(nm.Mesh.rectangle(0, 1, 0, 1, n, n), degree=2)
+        fe.assemble(p=lambda X: 1 + X[0], q=lambda X: X[1] + 1, f=f, dirichlet=0.0).solve()
+        errs.append(fe.l2_error(u))
+    assert all(np.log2(errs[i] / errs[i + 1]) > 2.8 for i in range(2))
+    mesh = nm.Mesh.rectangle(0, 1, 0, 1, 4, 4)
+    node = int(mesh.boundary_nodes[0])
+    part = nm.FiniteElement(mesh, 1).assemble(f=1.0, dirichlet={node: 1.0}).solve()
+    assert np.all(np.isfinite(part.u_)) and part.u_[node] == 1.0
+    p2 = nm.FiniteElement(mesh, 2).assemble(
+        f=lambda X: 2 * np.pi ** 2 * np.sin(np.pi * X[0]) * np.sin(np.pi * X[1]), dirichlet=0.0).solve()
+    assert np.allclose(p2.evaluate(p2.nodes_[:mesh.n_nodes]), p2.u_[:mesh.n_nodes], atol=1e-12)
+    assert p2.evaluate([0.5, 0.5]) == pytest.approx(1.0, abs=2e-2)
+    assert np.isnan(p2.evaluate([[2.0, 2.0]])[0])
+    with pytest.raises(ValueError):
+        nm.FiniteElement(mesh, degree=3)
+
+
+def test_fenics_interface_solves_variable_coefficient_2d_p2_natively():
+    mesh = nm.Mesh.rectangle(0, 1, 0, 1, 6, 6)
+    fen = nm.FEniCS_Interface(mesh, degree=2).dirichlet_bc(0.0).set_equation(
+        diffusion=lambda X: 1 + X[0], reaction=1.0, source=1.0).solve()
+    assert fen.u_.shape == (mesh.n_nodes + len(np.unique(np.sort(
+        np.concatenate([mesh.cells[:, [0, 1]], mesh.cells[:, [1, 2]], mesh.cells[:, [2, 0]]]), axis=1),
+        axis=0)),)
+    assert fen.u_.max() > 0 and fen.u_.min() >= -1e-12
+
+
+def test_fenics_to_fenics_2d_hands_the_actual_nodes_and_cells_to_dolfinx():
+    import sys
+    import types
+
+    calls = {}
+    dolfinx = types.ModuleType("dolfinx")
+    mesh_mod = types.ModuleType("dolfinx.mesh")
+
+    def create_mesh(comm, cells, x, element):
+        calls["args"] = (cells, x, element)
+        return "SENTINEL"
+
+    mesh_mod.create_mesh = create_mesh
+    dolfinx.mesh = mesh_mod
+    basix = types.ModuleType("basix")
+    basix_ufl = types.ModuleType("basix.ufl")
+    basix_ufl.element = lambda *a, **k: ("element", a, k)
+    basix.ufl = basix_ufl
+    mpi4py = types.ModuleType("mpi4py")
+    mpi_mod = types.ModuleType("mpi4py.MPI")
+    mpi_mod.COMM_WORLD = "COMM"
+    mpi4py.MPI = mpi_mod
+    names = ("dolfinx", "dolfinx.mesh", "mpi4py", "mpi4py.MPI", "basix", "basix.ufl")
+    saved = {k: sys.modules.get(k) for k in names}
+    for k, v in zip(names, (dolfinx, mesh_mod, mpi4py, mpi_mod, basix, basix_ufl)):
+        sys.modules[k] = v
+    try:
+        mesh = nm.Mesh.rectangle(0, 2, 0, 1, 3, 2)
+        out = nm.FEniCS_Interface(mesh, degree=2).to_fenics()
+        assert out["backend"] == "dolfinx" and out["mesh"] == "SENTINEL" and out["degree"] == 2
+        cells, x, element = calls["args"]
+        assert np.array_equal(cells, mesh.cells) and np.array_equal(x, mesh.nodes)
+        assert element[1][:3] == ("Lagrange", "triangle", 1)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def _circle(n, radius=1.0):
+    th = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    return radius * np.column_stack([np.cos(th), np.sin(th)])
+
+
+_BEM_EVAL = np.array([[0.3, 0.2], [-0.5, 0.1], [0.1, -0.6]])
+
+
+def test_boundary_element_neumann_and_mixed_problems_recover_the_harmonic_solution():
+    pts = _circle(160)
+    u = lambda P: P[:, 0] ** 2 - P[:, 1] ** 2
+    q = lambda P: 2 * (P[:, 0] ** 2 - P[:, 1] ** 2)
+    neu = nm.BoundaryElement(pts).solve(neumann=q)
+    got = neu.evaluate(_BEM_EVAL)
+    assert np.max(np.abs(np.diff(got - u(_BEM_EVAL)))) < 1e-3
+    mixed = nm.BoundaryElement(pts).solve(dirichlet=u, neumann=q, dirichlet_on=lambda P: P[:, 0] >= 0)
+    assert np.max(np.abs(mixed.evaluate(_BEM_EVAL) - u(_BEM_EVAL))) < 2e-3
+    with pytest.raises(ValueError):
+        nm.BoundaryElement(pts).solve()
+    with pytest.raises(ValueError):
+        nm.BoundaryElement(pts).solve(dirichlet=u, dirichlet_on=lambda P: P[:, 0] >= 0)
+
+
+def test_boundary_element_clockwise_input_is_reoriented():
+    pts = _circle(120)
+    u = lambda P: np.exp(P[:, 0]) * np.cos(P[:, 1])
+    ccw = nm.BoundaryElement(pts).solve(u)
+    cw = nm.BoundaryElement(pts[::-1]).solve(u)
+    assert np.allclose(cw.evaluate(_BEM_EVAL), ccw.evaluate(_BEM_EVAL), atol=1e-12)
+    assert np.max(np.abs(ccw.evaluate(_BEM_EVAL) - u(_BEM_EVAL))) < 2e-3
+
+
+def test_boundary_element_helmholtz_interior_problem_and_laplace_limit():
+    k = 2.0
+    pts = _circle(200)
+    dirichlet = nm.BoundaryElement(pts, equation="helmholtz", wavenumber=k).solve(
+        lambda P: np.sin(k * P[:, 0]))
+    val = dirichlet.evaluate(_BEM_EVAL)
+    assert np.iscomplexobj(val)
+    assert np.max(np.abs(val.real - np.sin(k * _BEM_EVAL[:, 0]))) < 5e-3 and np.max(np.abs(val.imag)) < 5e-3
+    neumann = nm.BoundaryElement(pts, equation="helmholtz", wavenumber=k).solve(
+        neumann=lambda P: k * np.cos(k * P[:, 0]) * P[:, 0])
+    assert np.max(np.abs(neumann.evaluate(_BEM_EVAL).real - np.sin(k * _BEM_EVAL[:, 0]))) < 5e-3
+    u = lambda P: P[:, 0] ** 2 - P[:, 1] ** 2
+    lap = nm.BoundaryElement(pts, equation="helmholtz", wavenumber=1e-4).solve(u)
+    assert np.max(np.abs(lap.evaluate(_BEM_EVAL).real - u(_BEM_EVAL))) < 2e-3
+    with pytest.raises(ValueError):
+        nm.BoundaryElement(pts, equation="helmholtz")
+    with pytest.raises(ValueError):
+        nm.BoundaryElement(pts, equation="wave")
+
+
+def test_matrix_logarithm_complex_principal_branch_for_negative_eigenvalues():
+    rng = np.random.default_rng(1)
+    mats = [np.array([[-2.0, 1.0], [0.0, -3.0]]), rng.standard_normal((5, 5)) - 2 * np.eye(5),
+            -np.eye(3) + np.diag([1.0, 0.5], 1), np.array([[0.0, -1.0], [1.0, 0.0]])]
+    for A in mats:
+        L = nm.MatrixLogarithm(A).compute().logm_
+        assert np.max(np.abs(L - sp_logm(A))) < 1e-8
+        assert np.max(np.abs(sp_expm(L) - A)) < 1e-8
+    assert nm.MatrixLogarithm(np.array([[2.0, 0.5], [0.5, 1.0]])).compute().logm_.dtype == float
+    with pytest.raises(ValueError, match="allow_complex"):
+        nm.MatrixLogarithm(mats[0]).compute(allow_complex=False)
+    with pytest.raises(ValueError, match="zero eigenvalue"):
+        nm.MatrixLogarithm(np.diag([1.0, 0.0])).compute()
+
+
+@pytest.mark.parametrize("output", ["real", "complex"])
+@pytest.mark.parametrize("n", [6, 12])
+def test_schur_converges_on_cyclic_permutation_matrices(output, n):
+    P = np.roll(np.eye(n), 1, axis=0)
+    s = nm.Schur(P).compute(output)
+    assert s.converged_
+    assert np.linalg.norm(s.reconstruct() - P) < 1e-9
+    roots = np.exp(2j * np.pi * np.arange(n) / n)
+    ev = np.asarray(s.eigenvalues(), dtype=complex)
+    assert np.max(np.abs(ev[:, None] - roots[None, :]).min(axis=1)) < 1e-8
+
+
+def test_schur_deflates_interior_blocks_and_reports_the_iteration_cap():
+    rng = np.random.default_rng(0)
+    B = rng.standard_normal((30, 30))
+    B[2:, :2] = 0.0
+    for output in ("real", "complex"):
+        s = nm.Schur(B).compute(output)
+        ev = np.asarray(s.eigenvalues(), dtype=complex)
+        ref = np.linalg.eigvals(B)
+        assert s.converged_ and np.linalg.norm(s.reconstruct() - B) < 1e-9 * np.linalg.norm(B)
+        assert np.max(np.abs(ev[:, None] - ref[None, :]).min(axis=1)) < 1e-8
+    _, _, converged = nm_la._real_schur(np.roll(np.eye(6), 1, axis=0), max_iter=0)
+    assert converged is False
+    with pytest.warns(RuntimeWarning, match="iteration cap"):
+        monkey = nm_la._real_schur
+        nm_la._real_schur = lambda A: monkey(A, max_iter=0)
+        try:
+            nm.Schur(np.roll(np.eye(6), 1, axis=0)).compute("real")
+        finally:
+            nm_la._real_schur = monkey

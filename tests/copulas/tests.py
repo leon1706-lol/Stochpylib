@@ -225,6 +225,7 @@ def test_archimedean_density_matches_finite_difference(name, maker, _):
 
 @pytest.mark.parametrize("name,maker,_", _ARCH,
                          ids=[a[0] for a in _ARCH])
+@pytest.mark.slow
 def test_archimedean_sampler_margins_and_tau(name, maker, _):
     c = maker()
     c.dimension = 2
@@ -366,17 +367,23 @@ def test_dvine_refit_on_own_samples_is_stable():
     assert np.max(np.abs(t1 - t2)) < 0.12
 
 
+@pytest.mark.slow
+
+
 def test_vine_structure_select_returns_finite_aic():
     best = VineStructureSelect(VINE_DATA, types=("CVine", "DVine"))
     assert type(best).__name__ in ("CVine", "DVine")
     assert np.isfinite(best.aic(VINE_DATA))
 
 
+@pytest.mark.slow
+
+
 def test_vinecopula_facade():
     vc = cp.VineCopula(type="DVine").fit(VINE_DATA)
     assert vc.sample(200, random_state=0).shape == (200, 5)
-    with pytest.raises(NotImplementedError):
-        vc.cdf([[.5, .5]])
+    p = vc.cdf([[.5] * 5], n_samples=5000, random_state=1)
+    assert p.shape == (1,) and 0.0 <= p[0] <= 1.0 and vc.cdf_se_.shape == (1,)
 
 
 def test_pair_rotation_h_functions_match_fd_of_rotated_cdf():
@@ -428,6 +435,9 @@ def test_vine_loglik_accepts_copula_scale_data():
     assert abs(vine.loglik(u, raw=True) - ll_u) < 0.1 * abs(ll_u) + 5.0
 
 
+@pytest.mark.slow
+
+
 def test_copulafit_ranks_true_family_first():
     data = ClaytonCopula(theta=3.0).sample(3000, random_state=5)
     fit = cp.CopulaFit().fit(data)
@@ -476,3 +486,106 @@ def test_doctests_pass():
     import stochpylib.copulas.empirical as _emp
     assert doctest.testmod(_utils).failed == 0
     assert doctest.testmod(_emp).failed == 0
+
+
+@pytest.mark.parametrize("cls,theta", [(FrankCopula, 4.0), (JoeCopula, 2.5), (JoeCopula, 8.0),
+                                       (AliMikhailHaqCopula, 0.7)])
+def test_marshall_olkin_samplers_give_uniform_margins_and_the_right_tau_in_four_dimensions(cls, theta):
+    c = cls(theta=theta, dimension=4)
+    x = c.sample(4000, random_state=3)
+    assert x.shape == (4000, 4) and np.all((x > 0) & (x < 1))
+    for j in range(4):
+        assert stats.kstest(x[:, j], "uniform").pvalue > 0.01
+    taus = [stats.kendalltau(x[:, i], x[:, j])[0] for i in range(4) for j in range(i + 1, 4)]
+    se = 1.0 / np.sqrt(4000) * 1.5
+    assert abs(np.mean(taus) - c.tau_of_theta(theta)) < 5 * se
+
+
+def test_sibuya_mixing_law_matches_its_pmf_and_laplace_transform():
+    j = JoeCopula(theta=2.0, dimension=2)
+    v = j._mixing_sampler(np.random.default_rng(0), 200_000)
+    alpha = 0.5
+    se1 = np.sqrt(alpha * (1 - alpha) / len(v))
+    assert abs(np.mean(v == 1) - alpha) < 4 * se1
+    lam = 0.7
+    e = np.exp(-lam * v)
+    assert abs(e.mean() - (1 - (1 - np.exp(-lam)) ** alpha)) < 4 * e.std() / np.sqrt(len(v))
+
+
+def test_frank_negative_theta_remains_bivariate_only():
+    f = FrankCopula(theta=-5.0, dimension=2)
+    x = f.sample(1500, random_state=2)
+    assert stats.kendalltau(x[:, 0], x[:, 1])[0] == pytest.approx(f.tau_of_theta(-5.0), abs=0.06)
+    with pytest.raises(ValueError):
+        FrankCopula(theta=-5.0, dimension=3).sample(10)
+
+
+def test_plackett_spearman_rho_matches_monte_carlo_and_the_independence_limit():
+    assert PlackettCopula(theta=1.0).spearman_rho() == 0.0
+    for th in (0.25, 4.0, 20.0):
+        pl = PlackettCopula(theta=th)
+        s = pl.sample(100_000, random_state=1)
+        rho = stats.spearmanr(s[:, 0], s[:, 1])[0]
+        assert abs(rho - pl.spearman_rho()) < 4 * (1.0 / np.sqrt(100_000))
+    assert PlackettCopula(theta=4.0).spearman_rho() > PlackettCopula(theta=2.0).spearman_rho()
+
+
+def test_bb7_tail_dependence_is_exact_and_matches_the_diagonal_limit():
+    c = BB7Copula(theta=2.0, delta=1.5)
+    td = c.tail_dependence()
+    assert td["upper"] == pytest.approx(2.0 - 2.0 ** 0.5, abs=1e-15)
+    assert td["lower"] == pytest.approx(2.0 ** (-1.0 / 1.5), abs=1e-15)
+    u = 1e-6
+    assert float(c.cdf([[u, u]])[0]) / u == pytest.approx(td["lower"], abs=1e-3)
+    # joint survival P(U > 1 - u, V > 1 - u) = 2u - 1 + C(1 - u, 1 - u)
+    assert (2 * u - 1 + float(c.cdf([[1 - u, 1 - u]])[0])) / u == pytest.approx(td["upper"], abs=1e-3)
+
+
+def test_beta_copula_sampler_is_exact_for_the_bernstein_distribution():
+    bc = BetaCopula(n_bins=1).fit(_dep_data())
+    s1 = bc.sample(20_000, random_state=3)
+    assert stats.kstest(s1[:, 0], "uniform").pvalue > 0.01
+    assert stats.kstest(s1[:, 1], "uniform").pvalue > 0.01
+    bc5 = BetaCopula(n_bins=5).fit(_dep_data())
+    s = bc5.sample(200_000, random_state=4)
+    for a in (0.2, 0.5, 0.8):
+        for b in (0.3, 0.6, 0.9):
+            p_emp = np.mean((s[:, 0] <= a) & (s[:, 1] <= b))
+            se = np.sqrt(p_emp * (1 - p_emp) / len(s))
+            assert abs(p_emp - float(bc5.cdf([[a, b]])[0])) < 4 * se
+
+
+@pytest.mark.slow
+
+
+def test_regular_vine_counts_and_exhaustive_search_dominates_the_greedy_tree():
+    from stochpylib.copulas.vine import _enumerate_regular_vines
+    assert [len(_enumerate_regular_vines(d)) for d in (3, 4, 5)] == [3, 24, 480]
+    rng = np.random.default_rng(0)
+    R = np.array([[1, .8, .3, .1], [.8, 1, .5, .2], [.3, .5, 1, .6], [.1, .2, .6, 1.0]])
+    z = rng.multivariate_normal(np.zeros(4), R, 250)
+    mst = RVine().fit(z)
+    exh = RVine(structure="exhaustive", criterion="tau").fit(z)
+    assert exh.n_structures_ == 24
+    assert sum(e._tau for e in exh._all_edges) >= sum(e._tau for e in mst._all_edges) - 1e-12
+    by_aic = RVine(structure="exhaustive", criterion="aic").fit(z)
+    assert by_aic.aic(z) <= mst.aic(z) + 1e-8
+    assert by_aic.sample(50, random_state=1).shape == (50, 4)
+    with pytest.raises(ValueError):
+        RVine(structure="exhaustive", criterion="aic").fit(rng.standard_normal((60, 5)))
+    with pytest.raises(ValueError):
+        RVine(structure="bogus")
+
+
+def test_vine_cdf_is_a_monte_carlo_estimate_close_to_the_gaussian_copula_and_to_the_product():
+    rng = np.random.default_rng(1)
+    R = np.array([[1, .6, .3], [.6, 1, .4], [.3, .4, 1.0]])
+    z = rng.multivariate_normal(np.zeros(3), R, 500)
+    vc = cp.VineCopula(type="RVine").fit(z)
+    pts = np.array([[0.5, 0.5, 0.5], [0.3, 0.6, 0.8]])
+    est = vc.cdf(pts, n_samples=40_000, random_state=2)
+    ref = GaussianCopula().fit(z).cdf(pts)
+    assert np.all(np.abs(est - ref) < 4 * vc.cdf_se_ + 0.03)
+    ind = cp.VineCopula(type="DVine").fit(rng.random((400, 3)))
+    est_i = ind.cdf([[0.5, 0.6, 0.7]], n_samples=40_000, random_state=3)
+    assert abs(est_i[0] - 0.21) < 4 * ind.cdf_se_[0] + 0.03

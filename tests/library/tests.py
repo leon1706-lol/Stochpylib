@@ -89,7 +89,7 @@ _EXTRAS = {
     "copulas": {"BaseCopula"},
     "survival": {"SurvivalFitter"},
     "queueing": {"BaseQueue", "QueueResult", "erlang_b_formula", "erlang_c_formula",
-                 "engset_formula"},
+                 "engset_formula", "NetworkSimulation"},
     "information_theory": set(),
     "probability": set(),
     "levy_processes": set(),
@@ -110,9 +110,10 @@ _EXTRAS = {
     "optimization": {"Objective", "Optimizer", "PopulationOptimizer",
                      "ConstrainedOptimizer", "OptimizeResult"},
     "experimental_design": {"Design", "DesignGenerator", "OptimalDesign"},
-    "spatial_statistics": {"SpatialWeights", "SpatialFunction", "SARModel", "CARModel"},
-    "utils": {"FitResult", "OutlierResult", "from_pickle"},
-    "viz": {"Figure", "Axes"},
+    "spatial_statistics": {"SpatialWeights", "SpatialFunction", "SARModel", "CARModel", "ObservationWindow",
+                           "SpaceTimeVariogram", "SpaceTimeKriging"},
+    "utils": {"FitResult", "OutlierResult", "from_pickle", "grad", "jacobian", "hessian", "value_and_grad"},
+    "viz": {"Figure", "Axes", "plot_surface", "plot_scatter3d"},
 }
 
 DISTRIBUTION_METHODS_DOC = (".pdf()/.pmf()", ".cdf()", ".ppf()", ".rvs()",
@@ -149,8 +150,7 @@ def test_total_spec_name_count():
     assert total == 794
 
 
-# Multivariate: pdf instead of pmf; scalar-argument mgf/cf are inapplicable (vector-valued
-# transforms).
+# Multivariate: pdf instead of pmf; mgf/cf take a vector (or matrix) argument.
 _MULTIVARIATE = {"Multinomial", "Dirichlet", "InverseWishart",
                  "MultivariateNormal", "MultivariatePareto", "MultivariateT",
                  "Wishart"}
@@ -164,7 +164,7 @@ def test_every_distribution_class_exposes_common_interface():
         cls = getattr(distributions, name)
         required = set(_METHOD_NAMES) | {"pmf"}
         if name in _MULTIVARIATE:
-            required -= {"pmf", "mgf", "cf"}
+            required -= {"pmf"}
             required |= {"pdf"}
         for meth in sorted(required):
             assert hasattr(cls, meth), f"{name}.{meth} missing"
@@ -869,3 +869,114 @@ def test_utils_integrates_with_distributions_montecarlo_and_timeseries():
 
     pooled = utils.ParallelSimulation(n_jobs=2, chunk_size=1000).estimate(sim, 4000, random_state=3)
     assert isinstance(pooled, montecarlo.MCResult)
+
+
+def test_no_banner_or_label_comments_in_library():
+    """AGENTS.md section 3: no ``# ---- foo ----`` / ``# ==== foo`` section banners anywhere in the package."""
+    import pathlib
+    import re
+
+    banner = re.compile(r"^\s*#\s*(-{3,}|={3,}|\*{3,}|#{3,})|#.*\s(-{4,}|={4,})\s*$")
+    pkg_dir = pathlib.Path(stochpylib.__file__).parent
+    offenders = []
+    for path in pkg_dir.rglob("*.py"):
+        for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if banner.search(line):
+                offenders.append(f"{path.relative_to(pkg_dir)}:{no}: {line.strip()}")
+    assert not offenders, "\n".join(offenders)
+
+
+def _imports_of(path, top_level_only=False):
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    out = []
+    for node in (tree.body if top_level_only else ast.walk(tree)):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            out.append((node.module, [a.name for a in node.names]))
+        elif isinstance(node, ast.Import):
+            out.extend((a.name, []) for a in node.names)
+    return out
+
+
+def test_autodiff_engine_imports_only_numpy_and_scipy_special():
+    import pathlib
+
+    path = pathlib.Path(stochpylib.__file__).parent / "_autodiff.py"
+    for module, names in _imports_of(path):
+        root = module.split(".")[0]
+        if root == "scipy":
+            assert module == "scipy.special" or (module == "scipy" and names == ["special"]), module
+        else:
+            assert root in ("numpy", "functools", "itertools", "math", "numbers", "operator",
+                            "typing", "warnings"), module
+
+
+def test_private_infrastructure_never_imports_public_modules():
+    """The shared infrastructure (_rng, _parallel, _autodiff, _neighbors) sits below every public module: no
+    module-level import of one (``_parallel`` imports ``montecarlo`` lazily, inside a function, on purpose)."""
+    import pathlib
+
+    pkg_dir = pathlib.Path(stochpylib.__file__).parent
+    for name in ("_rng.py", "_parallel.py", "_autodiff.py", "_neighbors.py"):
+        for module, names in _imports_of(pkg_dir / name, top_level_only=True):
+            if module.split(".")[0] != "stochpylib":
+                continue
+            parts = module.split(".")
+            sub = parts[1] if len(parts) > 1 else None
+            if sub is None:
+                assert all(n.startswith("_") for n in names), (name, module, names)
+            else:
+                assert sub.startswith("_"), f"{name} imports public module {module}"
+
+
+def test_library_code_never_imports_scipy_spatial():
+    import ast
+    import pathlib
+
+    pkg_dir = pathlib.Path(stochpylib.__file__).parent
+    for path in pkg_dir.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("scipy.spatial"), path
+                assert not (node.module == "scipy" and any(a.name == "spatial" for a in node.names)), path
+            if isinstance(node, ast.Import):
+                assert not any(a.name.startswith("scipy.spatial") for a in node.names), path
+
+
+def test_autodiff_gradients_flow_through_mcmc_optimization_and_bayesian():
+    """One target, three consumers: the sampler's LogDensity, the optimizer's Objective and the Bayesian Laplace
+    posterior all differentiate it natively (``gradient_method == "autodiff"``) and agree with closed forms."""
+    from stochpylib.advanced_mcmc import LogDensity, NoUTurnSampler
+    from stochpylib.bayesian import likelihood, posterior
+    from stochpylib.distributions import Normal
+    from stochpylib.optimization import BFGS
+    from stochpylib.utils import grad
+
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal((4, 4))
+    P = A @ A.T + 4 * np.eye(4)
+    mu = np.array([1.0, -1.0, 0.5, 2.0])
+    logp = lambda x: -0.5 * (x - mu) @ P @ (x - mu)
+    x0 = np.zeros(4)
+
+    ld = LogDensity(logp)
+    assert np.allclose(ld.grad(x0), -P @ (x0 - mu), atol=1e-9) and ld.gradient_method_ == "autodiff"
+    assert np.allclose(grad(logp, x0), -P @ (x0 - mu), atol=1e-9)
+
+    opt = BFGS()
+    opt.minimize(lambda x: -logp(x), x0=x0)
+    res = opt.to_result()
+    assert np.allclose(res.x, mu, atol=1e-6) and res.extras["gradient_method"] == "autodiff"
+
+    nuts = NoUTurnSampler(logp, n_samples=500, n_warmup=300, n_chains=2)
+    nuts.sample(x0, random_state=1)
+    draws = np.asarray(nuts.chains_).reshape(-1, 4)
+    cov = np.linalg.inv(P)
+    assert np.all(np.abs(draws.mean(0) - mu) < 5 * np.sqrt(np.diag(cov) / 200))
+
+    y = rng.normal(1.0, 1.0, 50)
+    post = posterior(Normal(0, 10), likelihood("normal", y, sigma=1.0), method="laplace")
+    assert float(np.asarray(post.mean_).ravel()[0]) == pytest.approx(
+        50 * y.mean() / (50 + 1 / 100), rel=1e-5)

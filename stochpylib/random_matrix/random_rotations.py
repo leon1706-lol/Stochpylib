@@ -105,6 +105,51 @@ class HaarMeasure:
         return np.sort(np.angle(np.linalg.eigvals(self.sample(random_state))))
 
     @staticmethod
+    def _so_intensity(m, theta):
+        """Weyl one-point intensity of the continuous eigenangles of ``SO(m)`` on ``(-pi, pi]`` (the
+        eigenvalue ``1`` forced by odd ``m`` excluded): ``S(0) + S(2 theta)`` for even ``m`` and
+        ``S(0) - S(2 theta)`` for odd ``m`` with ``S(t) = sin((m' t)/2) / (2 pi sin(t/2))``."""
+        theta = np.abs(np.asarray(theta, dtype=float))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if m % 2 == 0:
+                k = m - 1
+                val = k / (2 * np.pi) + np.where(np.sin(theta) == 0, k / (2 * np.pi),
+                                                 np.sin(k * theta) / (2 * np.pi * np.sin(theta)))
+            else:
+                k = m - 1
+                val = k / (2 * np.pi) - np.where(np.sin(theta) == 0, k / (2 * np.pi),
+                                                 np.sin(k * theta) / (2 * np.pi * np.sin(theta)))
+        return val
+
+    def eigenangle_density(self, theta, det=None):
+        """Expected number of eigenangles per unit angle at ``theta`` in ``(-pi, pi]`` (the intensity
+        of the eigenangle point process, atoms at ``+-1`` excluded), from the Weyl integration formula:
+        ``n / (2 pi)`` for ``U(n)``; for ``SO(m)`` the kernels ``S_{m-1}(0) +- S_{m-1}(2 theta)`` (even/odd
+        ``m``); for ``USp(2n)`` ``(2n+1)/(2 pi) - sin((2n+1) theta) / (2 pi sin theta)``. For ``O(n)``
+        pass ``det=+1`` (``SO(n)``) or ``det=-1`` (the other coset: ``-SO(n)`` for odd ``n``, the pair law
+        of ``SO(n-2)`` for even ``n``); ``det=None`` averages both cosets."""
+        theta = np.asarray(theta, dtype=float)
+        n = self.n
+        if self.group == "U":
+            return np.full_like(theta, n / (2.0 * np.pi))
+        if self.group == "Sp":
+            k = 2 * n + 1
+            th = np.abs(theta)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.where(np.sin(th) == 0, float(k), np.sin(k * th) / np.sin(th))
+            return k / (2 * np.pi) - ratio / (2 * np.pi)
+        plus = self._so_intensity(n, theta)
+        if n % 2 == 1:
+            minus = self._so_intensity(n, theta - np.pi * np.sign(theta + 1e-300))
+        else:
+            minus = self._so_intensity(n - 2, theta) if n > 2 else np.zeros_like(theta)
+        if det == 1:
+            return plus
+        if det == -1:
+            return minus
+        return 0.5 * (plus + minus)
+
+    @staticmethod
     def symplectic_form(n):
         """The standard symplectic form ``J`` of size ``2n`` preserved by ``Sp(n)`` draws."""
         return _symplectic_form(n)

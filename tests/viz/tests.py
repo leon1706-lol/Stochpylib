@@ -10,6 +10,7 @@ and render deterministically. All randomness is seeded; statistical assertions a
 >= 3 standard errors.
 """
 
+import math
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -22,8 +23,8 @@ from stochpylib.viz import (
     plot_biplot, plot_brownian, plot_cdf, plot_copula, plot_correlation, plot_dendrogram,
     plot_eigenvalues, plot_gp, plot_hazard, plot_heatmap, plot_histogram, plot_kde,
     plot_markov_chain, plot_pacf, plot_pdf, plot_periodogram, plot_pmf, plot_ppplot,
-    plot_process, plot_qqplot, plot_scatter_matrix, plot_spectrogram, plot_survival,
-    plot_survival_km, plot_trajectory, plot_variogram, plot_wavelet, posterior_plot,
+    plot_process, plot_qqplot, plot_scatter3d, plot_scatter_matrix, plot_spectrogram, plot_surface,
+    plot_survival, plot_survival_km, plot_trajectory, plot_variogram, plot_wavelet, posterior_plot,
     residual_plot, trace_plot,
 )
 from stochpylib.viz._colors import colormap, palette, to_hex
@@ -1039,7 +1040,7 @@ class TestCrossModule:
 
 class TestHygiene:
     def test_public_surface_is_unique(self):
-        assert len(viz.__all__) == len(set(viz.__all__)) == 37
+        assert len(viz.__all__) == len(set(viz.__all__)) == 39
 
     def test_spec_names_are_subset_of_all(self):
         import json
@@ -1121,3 +1122,263 @@ class TestHygiene:
         svg = fig.to_svg()
         assert svg.startswith("<svg")
         assert "</svg>" in svg
+
+
+_MONTGOMERY_Y = np.array([45, 71, 48, 65, 68, 60, 80, 65, 43, 100, 45, 104, 75, 86, 70, 96], dtype=float)
+
+
+class TestThreeDimensional:
+    def test_view_basis_is_orthonormal_and_matches_the_axis_aligned_views(self):
+        from stochpylib.viz._figure import view_basis
+
+        for azim, elev in ((-60, 30), (0, 0), (45, 60), (170, -20)):
+            R = np.array(view_basis(azim, elev))
+            assert np.max(np.abs(R @ R.T - np.eye(3))) < 1e-12
+            assert np.linalg.det(R) == pytest.approx(1.0, abs=1e-12)
+        r, up, c = view_basis(0, 0)
+        assert np.allclose(r, [0, 1, 0]) and np.allclose(up, [0, 0, 1]) and np.allclose(c, [1, 0, 0])
+        r, up, c = view_basis(90, 0)
+        assert np.allclose(r, [-1, 0, 0]) and np.allclose(c, [0, 1, 0])
+        r, up, c = view_basis(0, 90)
+        assert np.allclose(c, [0, 0, 1]) and np.allclose(up, [-1, 0, 0])
+
+    def test_projection_formula_is_exact(self):
+        from stochpylib.viz._figure import project_3d
+
+        pts = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [0.5, 1.0, 1.5]])
+        bounds = np.array([[0, 1], [0, 2], [0, 3]], dtype=float)
+        u, v, n = project_3d(pts, azim=-60.0, elev=30.0, bounds=bounds)
+        a, e = np.radians(-60.0), np.radians(30.0)
+        for k in range(3):
+            x, y, z = 2 * pts[k] / np.array([1, 2, 3]) - 1
+            assert u[k] == pytest.approx(-x * np.sin(a) + y * np.cos(a), abs=1e-12)
+            assert v[k] == pytest.approx(-x * np.sin(e) * np.cos(a) - y * np.sin(e) * np.sin(a) + z * np.cos(e),
+                                         abs=1e-12)
+            assert n[k] == pytest.approx(x * np.cos(e) * np.cos(a) + y * np.cos(e) * np.sin(a) + z * np.sin(e),
+                                         abs=1e-12)
+
+    def test_surface_quads_are_painted_far_to_near(self):
+        from stochpylib.viz._figure import Surface3D, view_basis
+        from stochpylib.viz._svg import _surface_quads
+
+        x = np.linspace(-1, 1, 6)
+        X, Y = np.meshgrid(x, x)
+        for azim, elev in ((-60, 30), (0, 0), (120, 45)):
+            a = Surface3D(X, Y, np.sin(X) * np.cos(Y), azim=azim, elev=elev)
+            depth = [q[0] for q in _surface_quads(a)]
+            assert len(depth) == 25 and all(d1 <= d2 + 1e-12 for d1, d2 in zip(depth, depth[1:]))
+        a = Surface3D(X, Y, X * 0.0 + Y * 0.0, azim=0, elev=0)
+        assert _surface_quads(a)[-1][2][0][1] >= 4
+
+    def test_plot_surface_svg_and_data(self):
+        f = lambda X, Y: np.exp(-(X ** 2 + Y ** 2))
+        fig = plot_surface(f, np.linspace(-2, 2, 12), np.linspace(-2, 2, 9), title="bump")
+        root = _parse(fig)
+        polys = [el for el in root.iter() if el.tag.endswith("polygon")]
+        assert len(polys) == 11 * 8
+        assert fig.data["Z"].shape == (9, 12) and fig.ax.projection == "3d"
+        assert fig.ax.colorbar["vmax"] == pytest.approx(fig.data["Z"].max())
+        assert not any(el.tag.endswith("text") and el.text and el.text.strip() in ("-2", "0", "2")
+                       for el in root.iter())
+        wire = plot_surface(np.arange(12.0).reshape(3, 4), wireframe=True)
+        assert all(p.get("fill") == "none" for p in _parse(wire).iter() if p.tag.endswith("polygon"))
+        with pytest.raises(ValueError):
+            plot_surface(np.arange(5.0))
+
+    def test_plot_scatter3d_orders_points_by_depth_and_validates(self):
+        fig = plot_scatter3d([0, 1, 2], [0, 1, 2], [0, 1, 2], azim=0, elev=0, size=5.0)
+        circles = [el for el in _parse(fig).iter() if el.tag.endswith("circle")]
+        assert len(circles) == 3
+        xs = [float(c.get("cx")) for c in circles]
+        assert xs == sorted(xs) or xs == sorted(xs, reverse=True)
+        with pytest.raises(ValueError):
+            plot_scatter3d([0, 1], [0, 1], [0])
+
+    def test_three_dimensional_panels_compose_with_two_dimensional_ones(self):
+        fig = Figure(nrows=1, ncols=2, width=900)
+        plot_surface(lambda X, Y: X * Y, ax=fig.axes[0])
+        plot_pdf(__import__("stochpylib.distributions", fromlist=["Normal"]).Normal(0, 1), ax=fig.axes[1])
+        assert [a.projection for a in fig.axes] == ["3d", "2d"]
+        _parse(fig)
+
+
+class TestTooltipsAndHtml:
+    def test_tooltips_are_off_by_default_and_on_request(self):
+        from stochpylib.distributions import Normal
+
+        base = plot_pdf(Normal(0, 1)).to_svg()
+        assert "<title>" not in base
+        tipped = plot_pdf(Normal(0, 1), tooltips=True)
+        root = _parse(tipped)
+        titles = [el.text for el in root.iter() if el.tag.endswith("title")]
+        assert len(titles) == 200 and titles[0].startswith("(")
+        assert plot_pdf(Normal(0, 1)).to_svg() == base
+
+    def test_per_point_tooltips_on_scatter_bars_heatmap_and_step(self):
+        ax = Figure().ax
+        ax.scatter([0, 1], [0, 1], tooltip=["first", "second"])
+        ax.bar([0, 1], [2, 3], tooltip=True)
+        ax.heatmap(np.arange(4.0).reshape(2, 2), tooltip=True)
+        ax.step([0, 1, 2], [0, 1, 0], tooltip=["a", "b", "c"])
+        titles = [el.text for el in _parse(ax.figure).iter() if el.tag.endswith("title")]
+        assert titles[:2] == ["first", "second"]
+        assert "0: 2" in titles[2] or any(t.endswith(": 2") for t in titles)
+        assert any("row 1, col 1" in t for t in titles) and {"a", "b", "c"} <= set(titles)
+
+    def test_every_plot_function_accepts_the_tooltips_keyword(self):
+        import inspect
+
+        for name in viz.__all__:
+            if name in ("Figure", "Axes"):
+                continue
+            sig = inspect.signature(getattr(viz, name))
+            assert "tooltips" in sig.parameters, name
+            assert sig.parameters["tooltips"].default is False
+
+    def test_html_contains_the_svg_and_a_script_that_parses(self, tmp_path):
+        from html.parser import HTMLParser
+
+        fig = plot_histogram(_RNG.standard_normal(200), bins=8, tooltips=True)
+        page = fig.to_html(path=tmp_path / "fig.html")
+        assert (tmp_path / "fig.html").read_text(encoding="utf-8") == page
+
+        class Collect(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+
+            def handle_starttag(self, tag, attrs):
+                self.tags.append(tag)
+
+        c = Collect()
+        c.feed(page)
+        assert {"html", "svg", "script", "title"} <= set(c.tags)
+        assert "wheel" in page and "dblclick" in page and "src=" not in page
+        static = fig.to_html(interactive=False)
+        assert "<script" not in static and "<svg" in static
+
+
+class TestTextMetrics:
+    def test_helvetica_glyph_widths_are_exact(self):
+        from stochpylib.viz._svg import _GLYPH_W, _text_width
+
+        assert len(_GLYPH_W) == 95
+        assert _text_width("Hello", 10) == pytest.approx((722 + 556 + 222 + 222 + 556) / 100.0)
+        assert _text_width("é", 10) == pytest.approx(5.56) and _text_width("", 10) == 0.0
+
+    def test_left_margin_grows_with_the_widest_y_tick_label(self):
+        from stochpylib.viz._svg import _left_margin
+
+        small, big = Figure().ax, Figure().ax
+        small.line([0, 1], [0, 1])
+        big.line([0, 1], [0, 1])
+        big.set(yticklabels=([0.0, 1.0], ["a very wide category", "another wide category"]))
+        assert _left_margin(small) == 60 and _left_margin(big) > 60
+        assert 'x="' in big.figure.to_svg()
+
+    def test_x_tick_labels_never_overlap(self):
+        from stochpylib.viz._svg import _text_width
+
+        ax = Figure(width=420).ax
+        names = [f"category-{i:02d}-long" for i in range(14)]
+        ax.bar(np.arange(14), np.arange(14.0) + 1)
+        ax.set(xticklabels=(list(range(14)), names))
+        root = _parse(ax.figure)
+        labels = [(float(t.get("x")), t.text) for t in root.iter()
+                  if t.tag.endswith("text") and t.get("text-anchor") == "middle" and t.get("font-size") == "10"]
+        assert 1 < len(labels) < 14
+        labels.sort()
+        for (x1, s1), (x2, s2) in zip(labels, labels[1:]):
+            assert x1 + _text_width(s1, 10) / 2 <= x2 - _text_width(s2, 10) / 2
+
+    def test_legend_box_is_at_least_as_wide_as_its_longest_label(self):
+        from stochpylib.viz._svg import _text_width
+
+        ax = Figure().ax
+        long_label = "a rather long legend label that used to overflow"
+        ax.line([0, 1], [0, 1], label=long_label)
+        ax.line([0, 1], [1, 0], label="s")
+        ax.set(legend="best")
+        rects = [r for r in _parse(ax.figure).iter() if r.tag.endswith("rect") and r.get("stroke") == "#CCCCCC"]
+        assert float(rects[0].get("width")) >= _text_width(long_label, 9) + 24
+
+    def test_long_titles_are_shrunk_or_wrapped_to_fit(self):
+        from stochpylib.viz._svg import _fit_text, _text_width
+
+        lines = _fit_text("A moderately long title for the plot", 150, 12)
+        assert all(_text_width(t, s) <= 150 + 1e-9 for t, s in lines)
+        wrapped = _fit_text("an extremely long title " * 6, 150, 12)
+        assert len(wrapped) == 2 and all(_text_width(t, s) <= 150 + 1e-9 for t, s in wrapped)
+        assert _fit_text("short", 150, 12) == [("short", 12)]
+        ax = Figure(width=300).ax
+        ax.line([0, 1], [0, 1])
+        ax.set(title="very long axes title " * 5)
+        assert _parse(ax.figure) is not None
+
+
+class TestUnitsAndFixes:
+    def test_cwt_default_scales_do_not_depend_on_fs(self):
+        from stochpylib.timeseries import CWTTransform
+
+        x = np.sin(np.arange(256) / 5.0)
+        for fs in (1.0, 10.0, 0.25):
+            scales, _ = CWTTransform(x, fs=fs)
+            assert scales[0] == pytest.approx(2.0) and scales[-1] == pytest.approx(256 / 8.0)
+
+    def test_wavelet_scalogram_peaks_at_the_signal_period_when_fs_is_not_one(self):
+        fs, period = 10.0, 2.0
+        t = np.arange(0, 60, 1 / fs)
+        x = np.sin(2 * np.pi * t / period)
+        scales = np.geomspace(5.0, 60.0, 80)
+        fig = plot_wavelet(x, scales=scales, fs=fs)
+        peak = fig.data["periods"][np.argmax(fig.data["power"].mean(axis=1))]
+        assert peak == pytest.approx(period, rel=0.1)
+        assert fig.ax.ylabel == "scale [samples / fs]"
+        assert np.allclose(fig.data["scales_time"], scales / fs)
+        per = plot_wavelet(x, scales=scales, fs=fs, period=True)
+        assert per.ax.ylabel.startswith("period") and np.allclose(per.data["periods"], fig.data["periods"])
+        _parse(per)
+
+    def test_normalised_complex_spectra_fill_the_unit_disc(self):
+        G = np.random.default_rng(3).standard_normal((200, 200))
+        raw = plot_eigenvalues(G).data["eigenvalues"]
+        norm = plot_eigenvalues(G, normalize=True).data["eigenvalues"]
+        assert np.abs(raw).max() > 10.0 and np.abs(norm).max() < 1.1
+        assert np.abs(norm).max() == pytest.approx(np.abs(raw).max() / (math.sqrt(200) * G.std()), rel=1e-9)
+
+    def test_spacing_panel_uses_the_ensembles_dyson_index(self):
+        from stochpylib.random_matrix import GOE, GUE
+        from stochpylib.random_matrix.statistics import EigenvalueSpacing
+
+        gue = plot_eigenvalues(GUE(200), kind="spacing", random_state=1).data
+        goe = plot_eigenvalues(GOE(200), kind="spacing", random_state=1).data
+        assert np.allclose(gue["theoretical"], EigenvalueSpacing.surmise(gue["centers"], 2))
+        assert np.allclose(goe["theoretical"], EigenvalueSpacing.surmise(goe["centers"], 1))
+        forced = plot_eigenvalues(GOE(200), kind="spacing", random_state=1, beta=4).data
+        assert np.allclose(forced["theoretical"], EigenvalueSpacing.surmise(forced["centers"], 4))
+        with pytest.raises(ValueError):
+            plot_eigenvalues(GOE(50), kind="spacing", beta=3)
+
+    def test_half_normal_plot_shows_absolute_effects(self):
+        from stochpylib.experimental_design import FullFactorial, NormalPlot
+
+        design = FullFactorial(2, 4).generate()
+        half = NormalPlot(half=True).fit(design, _MONTGOMERY_Y)
+        fig = plot_qqplot(half)
+        assert np.all(fig.data["sample"] >= 0.0)
+        assert np.allclose(fig.data["sample"], np.abs([v for _, v in half.sorted_effects_]))
+        assert np.all(np.diff(fig.data["sample"]) >= -1e-12)
+        assert fig.ax.ylabel == "|effect|" and "Half-normal" in fig.ax.title
+        assert sum(1 for a in fig.ax.artists if type(a).__name__ == "RefLine") == 2
+        full = plot_qqplot(NormalPlot().fit(design, _MONTGOMERY_Y))
+        assert full.data["sample"].min() < 0.0 and full.ax.ylabel == "effect"
+
+    def test_variogram_model_curve_is_vectorised_and_still_accepts_scalar_only_callables(self):
+        from stochpylib.spatial_statistics import Semivariogram
+
+        v = Semivariogram("spherical", 0.1, 1.0, 3.0)
+        fig = plot_variogram(v)
+        assert np.allclose(fig.data["model_gamma"], [v(h) for h in fig.data["model_h"]])
+        scalar_only = lambda h: float(v(float(h))) if np.ndim(h) == 0 else (_ for _ in ()).throw(TypeError)
+        fig2 = plot_variogram(None, model=scalar_only)
+        assert np.allclose(fig2.data["model_gamma"], [v(h) for h in fig2.data["model_h"]])

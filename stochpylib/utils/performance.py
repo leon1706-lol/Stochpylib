@@ -199,8 +199,20 @@ class ParallelSimulation:
         return f"ParallelSimulation(n_jobs={self.n_jobs}, backend={self.backend!r})"
 
 
+def _jax_scoped(method):
+    """Run a ``GPUBackend`` method under a scoped float64 context when the backend is jax."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if self.name != "jax":
+            return method(self, *args, **kwargs)
+        with _backends.jax_x64():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class GPUBackend:
-    """Array backend abstraction over numpy / cupy / torch / jax.
+    """Array backend abstraction over numpy / cupy / torch / jax. The jax backend runs every
+    array operation in a scoped float64 context (the process-wide jax setting is untouched).
 
     ``device="auto"`` picks cupy (if importable with a visible CUDA device),
     then torch (if ``torch.cuda.is_available()``), else numpy -- it never
@@ -233,6 +245,7 @@ class GPUBackend:
     def available():
         return _backends.available_backends()
 
+    @_jax_scoped
     def asarray(self, x):
         if self.name == "numpy":
             return np.asarray(x, dtype=float)
@@ -268,31 +281,40 @@ class GPUBackend:
             return _backends.jax_numpy()
         raise ValueError(f"unknown device {self.name!r}")
 
+    @_jax_scoped
     def exp(self, x):
         return self._xp().exp(x)
 
+    @_jax_scoped
     def log(self, x):
         return self._xp().log(x)
 
+    @_jax_scoped
     def sqrt(self, x):
         return self._xp().sqrt(x)
 
+    @_jax_scoped
     def maximum(self, a, b):
         return self._xp().maximum(a, b)
 
+    @_jax_scoped
     def where(self, cond, a, b):
         return self._xp().where(cond, a, b)
 
+    @_jax_scoped
     def cumsum(self, x, axis=None):
         xp = self._xp()
         return xp.cumsum(x, dim=axis) if self.name == "torch" else xp.cumsum(x, axis=axis)
 
+    @_jax_scoped
     def sum(self, x, axis=None):
         return self._xp().sum(x, axis=axis) if self.name != "torch" else self._xp().sum(x, dim=axis)
 
+    @_jax_scoped
     def mean(self, x, axis=None):
         return self._xp().mean(x, axis=axis) if self.name != "torch" else self._xp().mean(x, dim=axis)
 
+    @_jax_scoped
     def std(self, x, ddof=0, axis=None):
         if self.name == "torch":
             torch = self._xp()
@@ -302,9 +324,11 @@ class GPUBackend:
                 else torch.std(x, correction=correction)
         return self._xp().std(x, axis=axis, ddof=ddof)
 
+    @_jax_scoped
     def matmul(self, a, b):
         return self._xp().matmul(a, b)
 
+    @_jax_scoped
     def standard_normal(self, shape, random_state=None):
         if self.native_rng and self.name != "numpy":
             if self.name == "torch":
@@ -316,7 +340,7 @@ class GPUBackend:
                                    dtype=torch.float64)
             if self.name == "jax":
                 key = _backends.jax_key(random_state)
-                jax = _backends.jax_enable_x64()
+                jax = _backends.jax_module()
                 return jax.random.normal(key, shape)
             if self.name == "cupy":
                 cupy = _backends.import_backend("cupy")
@@ -326,6 +350,7 @@ class GPUBackend:
         z = _rng.as_generator(random_state).standard_normal(shape)
         return self.asarray(z)
 
+    @_jax_scoped
     def simulate_gbm(self, S0, mu, sigma, T, n_steps, n_paths, random_state=None):
         """Geometric Brownian motion paths, shape ``(n_paths, n_steps + 1)``,
         returned as a plain numpy array regardless of ``self.name``."""
@@ -362,7 +387,9 @@ def JIT_compile(fn=None, *, backend="auto", cache=False, fallback=True, **option
     ``backend``: ``"auto"`` (numba if usable, else python) | ``"numba"`` |
     ``"jax"`` | ``"none"``. On first-call compilation failure with
     ``fallback=True`` (the default), warns once and permanently falls back to
-    the plain Python function (``wrapper.backend_`` records what actually ran).
+    the plain Python function (``wrapper.backend_`` records what actually ran and
+    ``wrapper.fallback_reason_`` why). Only errors raised by the backend's own compiler/tracer
+    trigger the fallback; an exception from the user's function body propagates.
     """
     def deco(func):
         return _JITWrapper(func, backend, cache, fallback, options)
@@ -385,6 +412,7 @@ class _JITWrapper:
         self._options = options
         self._compiled = None
         self.backend_ = None
+        self.fallback_reason_ = None
 
     def _compile(self):
         chosen = self._backend_choice
@@ -399,7 +427,7 @@ class _JITWrapper:
                 numba = _backends.import_backend("numba")
                 self._compiled = numba.njit(cache=self._cache, **self._options)(self.py_func)
             elif chosen == "jax":
-                jax = _backends.jax_enable_x64()
+                jax = _backends.jax_module()
                 self._compiled = jax.jit(self.py_func, **self._options)
             else:
                 raise ValueError(f"unknown backend {chosen!r}")
@@ -413,18 +441,39 @@ class _JITWrapper:
             self._compiled = self.py_func
 
     def __call__(self, *args, **kwargs):
-        if self._compiled is None:
+        first_call = self._compiled is None
+        if first_call:
             self._compile()
+        if self.backend_ == "python" or not self._fallback:
+            return self._run(*args, **kwargs)
         try:
-            return self._compiled(*args, **kwargs)
-        except Exception:
-            if self.backend_ == "python" or not self._fallback:
+            return self._run(*args, **kwargs)
+        except Exception as exc:
+            if not (first_call and self._is_compile_error(exc)):
                 raise
-            warnings.warn(f"JIT_compile: {self.backend_} call failed; "
-                          "falling back to plain Python", RuntimeWarning, stacklevel=2)
+            self.fallback_reason_ = f"{type(exc).__name__}: {exc}"
+            warnings.warn(f"JIT_compile: {self.backend_} compilation failed "
+                          f"({self.fallback_reason_}); falling back to plain Python",
+                          RuntimeWarning, stacklevel=2)
             self.backend_ = "python"
             self._compiled = self.py_func
             return self.py_func(*args, **kwargs)
+
+    def _run(self, *args, **kwargs):
+        if self.backend_ == "jax":
+            with _backends.jax_x64():
+                return self._compiled(*args, **kwargs)
+        return self._compiled(*args, **kwargs)
+
+    def _is_compile_error(self, exc):
+        """Whether ``exc`` came from the backend's tracing/typing machinery rather than from the
+        user's function body (which must propagate unchanged)."""
+        module = type(exc).__module__ or ""
+        if self.backend_ == "numba":
+            return module.startswith("numba")
+        if self.backend_ == "jax":
+            return module.startswith("jax") or module.startswith("jaxlib")
+        return False
 
 
 class VectorizedOps:

@@ -9,7 +9,9 @@ copulas, random_matrix, ...) rather than re-deriving anything, then returns a
 is installed (optional, lazily imported, never a runtime dependency of this library).
 
 ``Figure`` and ``Axes`` are documented extras beyond the 35 spec names (the scene graph
-every plot function returns/composes into).
+every plot function returns/composes into); ``plot_surface`` / ``plot_scatter3d`` add native 3-D plots.
+Every ``plot_*`` accepts ``tooltips=True`` (hover text on points, SVG ``<title>``) and
+``Figure.to_html()`` writes a self-contained interactive page (zoom, pan, tooltips).
 """
 
 from stochpylib.viz._figure import Axes, Figure
@@ -33,6 +35,7 @@ from stochpylib.viz.special import (
     plot_brownian, plot_eigenvalues, plot_gp, plot_markov_chain, plot_survival_km,
     plot_variogram,
 )
+from stochpylib.viz.threed import plot_scatter3d, plot_surface
 
 __all__ = [
     "Axes",
@@ -62,10 +65,12 @@ __all__ = [
     "plot_ppplot",
     "plot_process",
     "plot_qqplot",
+    "plot_scatter3d",
     "plot_scatter_matrix",
     "plot_spectrogram",
     "plot_survival",
     "plot_survival_km",
+    "plot_surface",
     "plot_trajectory",
     "plot_variogram",
     "plot_wavelet",

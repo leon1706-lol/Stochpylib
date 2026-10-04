@@ -110,36 +110,19 @@ mi.statistic, mi.pvalue
   shape, not the overall intensity), so it is derived afterward from the fitted `kappa` and
   the observed count: `mu_hat = (n / |W|) / kappa_hat`.
 
-## Known limitations
+## New in V0.20.5
 
-- **`VariogramFitting` bounds `range` at 3x the maximum observed lag and `partial_sill`
-  (or, for `"linear"`/`"power"`, the slope) at 5x the maximum observed gamma level.**
-  Weakly-structured (near-nugget) data leaves an unidentifiable flat ridge in that space;
-  without a cap the optimizer can report an arbitrarily large, physically meaningless
-  range (Probleme.md #119). A fit sitting at either bound signals "not resolved by this
-  data", not a real practical range.
-- **Box windows only** — no polygonal/irregular observation windows.
-- **`RipleyK`/`PairCorrelation`'s `correction="ripley"` (exact isotropic edge correction)
-  and directional `ExperimentalVariogram` binning are 2-D only.** The isotropic correction
-  is evaluated by angular quadrature (180 points) rather than the closed-form corner
-  geometry — accurate to ~1/180 of the circle, not bit-exact.
-- **`CoKriging` supports one secondary variable** under the Markov Model 1 assumption (see
-  Conventions); it is not the general multivariable linear model of coregionalization.
-- **Dense global kriging/random-field systems are O(n^3).** Use `n_neighbors=` (local
-  kriging) or `sample_grid`'s circulant embedding for larger problems.
-- **No space-time kriging or random fields** — every model here is purely spatial.
-- **`DisjunctiveKriging`'s Gaussian anamorphosis is estimated from data ranks.** For
-  strongly spatially correlated data the effective sample size is well below `n`, so the
-  anamorphosis (and properties like "reduces exactly to simple kriging under an identity
-  map") converge slowly with `n`; verified in tests with a domain large relative to the
-  variogram range.
-- **`InhomogeneousPoisson`/`ThomasProcess`/`MaternCluster`/`LogGaussianCox` fit by numerical
-  MLE or minimum contrast**, not a closed form — results depend on the optimizer's local
-  search (multi-start, deterministically seeded) and on the empirical `RipleyK` used as the
-  fitting target.
-- **`SARModel`'s log-det uses the real part of `W`'s (possibly complex) eigenvalues** for a
-  general asymmetric weights matrix — exact for the common symmetric/row-standardized case,
-  a practical approximation otherwise. `CARModel` requires a symmetric `W`.
+- **`ObservationWindow`** (boxes in any dimension, polygons with holes in 2-D): containment, uniform sampling, boundary distance, set covariance and exact isotropic circle fractions; every point-process function, sampler and `NNDistanceTest` accepts it.
+- **Exact edge corrections**: `RipleyK`/`PairCorrelation` use the exact 2-D box circle fraction (arc union), sphere quadrature in 3-D and the correct sphere-area normalisation; `ThomasProcess.K`/`pcf` hold in any dimension.
+- **`CoKriging(model="lmc").fit_multi(primary, secondaries)`**: a linear model of coregionalization fitted by Goulard-Voltz with PSD projection; **`SpaceTimeVariogram`** (separable, product-sum, metric) and **`SpaceTimeKriging`** (global or local).
+- **`fit(method="palm")`** (edge-aware Palm likelihood) for Thomas/Matern/LGCP, `SARModel` with complex eigenvalues, `CARModel(adjacency=A)`, `Kriging(max_dist=)`, `ExperimentalVariogram(bandwidth=)`, and conditional-permutation local p-values.
+
+## Notes
+
+- `VariogramFitting` bounds `range` at 3x the maximum observed lag and the partial sill at 5x the maximum observed gamma: a fit sitting at a bound means "not resolved by this data", not a real practical range.
+- Global kriging systems are `O(n^3)`; use `n_neighbors=` / `max_dist=` (local kriging) or `sample_grid`'s circulant embedding for large problems.
+- `DisjunctiveKriging`'s anamorphosis is estimated from data ranks, so it converges slowly for strongly correlated data (verified on a domain large relative to the range).
+- A truly asymmetric weights matrix is not a CAR model; pass the symmetric adjacency (`CARModel(adjacency=A)`) for row-standardised weights.
 
 Spec: vault `Modules/spatial_statistics.md` (private). Tests:
 `tests/spatial_statistics/tests.py` (oracles: `scipy.special.kv`/`scipy.stats.poisson`,

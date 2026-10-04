@@ -101,30 +101,111 @@ class MG1Queue(BaseQueue):
 
 
 class GIGQueue(BaseQueue):
-    """GI/G/1 approximate queue (Kingman / Allen-Cunneen).
+    """GI/G/1 queue with three solution methods.
 
-    Uses the heavy-traffic approximation with separate arrival and service
-    coefficients of variation.  Accuracy degrades as rho → 1 from below for
-    highly variable inputs; documented approximation.
+    ``method="kingman"`` (default): the heavy-traffic formula
+    ``Wq = rho/(1-rho) (ca^2 + cs^2)/2 / mu``, accurate only as ``rho -> 1``.
+    ``method="klb"``: Kraemer & Langenbach-Belz's correction factor ``g(rho, ca^2, cs^2)`` on the
+    Kingman waiting time, far better at moderate load.
+    ``method="lindley"``: the stationary waiting-time distribution from Lindley's recursion
+    ``W' = max(0, W + S - A)`` iterated to its fixed point on a ``grid_size`` grid (FFT
+    convolution of the discretised ``S - A``), exact up to the discretisation. ``interarrival=``
+    and ``service=`` take library distributions (their means must match the rates); otherwise
+    Gamma laws with the stated coefficients of variation are used. ``extras["waiting_cdf"]`` holds
+    the grid and the cdf of ``W``.
     """
 
     def fit(self, arrival_rate, service_rate,
-            arrival_cv=1.0, service_cv=1.0, **kw):
+            arrival_cv=1.0, service_cv=1.0, method="kingman",
+            interarrival=None, service=None, grid_size=2 ** 13, **kw):
         _validate_rates(arrival_rate, service_rate)
         lam, mu = float(arrival_rate), float(service_rate)
         rho = lam / mu
         ca = float(arrival_cv)
         cs = float(service_cv)
-        wq_kingman = rho / (1 - rho) * \
-            (ca ** 2 + cs ** 2) / 2.0 / mu
-        ac_factor = 0.5 * (ca ** 2 + cs ** 2)
-        wq = wq_kingman * ac_factor / max(ac_factor, 1e-12)
+        if method == "lindley":
+            return self._lindley(lam, mu, ca, cs, interarrival, service, int(grid_size))
+        if method not in ("kingman", "klb"):
+            raise ValueError("method must be 'kingman', 'klb' or 'lindley'")
         wq = rho / (1.0 - rho) * (ca ** 2 + cs ** 2) / (2.0 * mu)
+        if method == "klb":
+            ca2, cs2 = ca ** 2, cs ** 2
+            if ca2 <= 1.0:
+                g = np.exp(-2.0 * (1.0 - rho) * (1.0 - ca2) ** 2 / (3.0 * rho * (ca2 + cs2)))
+            else:
+                g = np.exp(-(1.0 - rho) * (ca2 - 1.0) / (ca2 + 4.0 * cs2))
+            wq *= g
         lq = lam * wq
         w = wq + 1.0 / mu
         big_l = rho + lq
-        return QueueResult(big_l, lq, w, wq, rho,
-                           kingman=True, ca=ca, cs=cs)
+        return QueueResult(big_l, lq, w, wq, rho, method=method, ca=ca, cs=cs)
+
+    @staticmethod
+    def _gamma_like(rate, cv):
+        from stochpylib.distributions import Gamma
+        shape = 1.0 / cv ** 2
+        return Gamma(shape, 1.0 / (rate * shape))
+
+    def _lindley(self, lam, mu, ca, cs, interarrival, service, n):
+        A = interarrival if interarrival is not None else self._gamma_like(lam, ca)
+        S = service if service is not None else self._gamma_like(mu, cs)
+        if abs(1.0 / float(A.mean()) - lam) > 1e-6 * lam or abs(1.0 / float(S.mean()) - mu) > 1e-6 * mu:
+            raise ValueError("interarrival/service means must match arrival_rate/service_rate")
+        rho = lam / mu
+        # grid wide enough for the waiting-time tail: ~ heavy-traffic scale 1/(1-rho) service times
+        sd_u = np.sqrt(float(S.var()) + float(A.var()))
+        span = (60.0 / (1.0 - rho)) * max(1.0 / mu, sd_u) + 20.0 * sd_u
+        h = span / (n // 2)
+
+        def pmf(dist, upper):
+            edges = np.arange(0, int(upper / h) + 2) * h
+            cdf = np.asarray(dist.cdf(edges), dtype=float)
+            p = np.diff(cdf)
+            return p
+
+        pS = pmf(S, span)
+        pA = pmf(A, span)
+        # U = S - A on integer multiples of h (cell-centred masses cancel in the difference)
+        pU = np.convolve(pS, pA[::-1])
+        offset = len(pA) - 1
+        m = n // 2
+        size = 1
+        while size < m + len(pU):
+            size *= 2
+        # start from the heavy-traffic form (atom 1 - rho, exponential tail), close to the fixed point
+        wq0 = float(GIGQueue().fit(lam, mu, arrival_cv=float(np.sqrt(A.var())) * lam,
+                                   service_cv=float(np.sqrt(S.var())) * mu, method="klb").Wq)
+        grid0 = (np.arange(m) + 0.5) * h
+        W = rho * np.diff(np.concatenate([[0.0], 1.0 - np.exp(-grid0 * rho / max(wq0, 1e-12))]))
+        W[0] += 1.0 - rho
+        W /= W.sum()
+        fU = np.fft.rfft(pU, size)
+        for _ in range(200_000):
+            conv = np.fft.irfft(np.fft.rfft(W, size) * fU, size)
+            new = np.zeros(m)
+            lo_idx = np.arange(len(conv)) - offset
+            neg = float(np.sum(np.clip(conv[lo_idx < 0], 0.0, None)))
+            pos = lo_idx >= 0
+            idx = lo_idx[pos]
+            keep = idx < m
+            new[idx[keep]] = np.clip(conv[pos][keep], 0.0, None)
+            new[0] += neg
+            tot = new.sum()
+            if tot > 0:
+                new /= tot
+            if np.max(np.abs(new - W)) < 1e-11:
+                W = new
+                break
+            W = new
+        grid = np.arange(m) * h
+        wq = float(np.sum(grid * W))
+        lq = lam * wq
+        # node k carries the mass of the cell around k h, so the cdf at k h takes half of it (trapezoid);
+        # node 0 holds the atom 1 - rho and is left whole
+        cdf = np.cumsum(W)
+        cdf[1:] -= 0.5 * W[1:]
+        return QueueResult(rho + lq, lq, wq + 1.0 / mu, wq, rho, method="lindley",
+                           waiting_cdf=(grid, cdf), grid_step=h)
 
 
 class GI1Queue(BaseQueue):

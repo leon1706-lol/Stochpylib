@@ -7,6 +7,7 @@ a FEniCS-flavoured adapter with a native fallback, boundary elements, and spectr
 import xml.etree.ElementTree as ET
 
 import numpy as np
+from scipy import special
 
 from stochpylib.numerical_methods._common import _conjugate_gradient, _thomas
 from stochpylib.numerical_methods.integration import GaussLegendre
@@ -305,16 +306,47 @@ class FiniteDifference:
         return "FiniteDifference()"
 
 
+# Dunavant degree-4, 6-point triangle rule (barycentric points, weights summing to 1)
+_TRI_A1, _TRI_A2 = 0.445948490915965, 0.091576213509771
+_TRI_W1, _TRI_W2 = 0.223381589678011, 0.109951743655322
+_TRI_BARY = np.array([[_TRI_A1, _TRI_A1, 1 - 2 * _TRI_A1], [_TRI_A1, 1 - 2 * _TRI_A1, _TRI_A1],
+                      [1 - 2 * _TRI_A1, _TRI_A1, _TRI_A1], [_TRI_A2, _TRI_A2, 1 - 2 * _TRI_A2],
+                      [_TRI_A2, 1 - 2 * _TRI_A2, _TRI_A2], [1 - 2 * _TRI_A2, _TRI_A2, _TRI_A2]])
+_TRI_WEIGHTS = np.array([_TRI_W1] * 3 + [_TRI_W2] * 3)
+
+
+def _p2_shape(lam):
+    """P2 shape values ``(m, 6)`` and barycentric gradients of them w.r.t. ``lam``, ordered
+    vertices 0-2 then edge midpoints (0-1, 1-2, 2-0)."""
+    l1, l2, l3 = lam[:, 0], lam[:, 1], lam[:, 2]
+    N = np.column_stack([l1 * (2 * l1 - 1), l2 * (2 * l2 - 1), l3 * (2 * l3 - 1),
+                         4 * l1 * l2, 4 * l2 * l3, 4 * l3 * l1])
+    dN = np.zeros((len(lam), 6, 3))
+    dN[:, 0, 0] = 4 * l1 - 1
+    dN[:, 1, 1] = 4 * l2 - 1
+    dN[:, 2, 2] = 4 * l3 - 1
+    dN[:, 3, 0], dN[:, 3, 1] = 4 * l2, 4 * l1
+    dN[:, 4, 1], dN[:, 4, 2] = 4 * l3, 4 * l2
+    dN[:, 5, 2], dN[:, 5, 0] = 4 * l1, 4 * l3
+    return N, dN
+
+
 class FiniteElement:
-    """Galerkin finite elements: 1-D P1/P2 for ``-(p u')' + q u = f``, 2-D P1 for
-    ``-Laplacian(u) = f`` on a triangular mesh.
+    """Galerkin finite elements for ``-div(p grad u) + q u = f``: 1-D P1/P2 and 2-D P1/P2 on a
+    triangular mesh.
+
+    ``p``, ``q``, ``f`` are constants or callables of the point (``x`` in 1-D, ``(x, y)`` in 2-D).
+    2-D P2 uses 6-node triangles (vertices plus edge midpoints, one DOF per mesh edge) and a degree-4
+    6-point quadrature, so the L2 error converges at O(h^3). ``dirichlet`` is a scalar, a callable of the
+    point, or a ``{node: value}`` dict (nodes missing from the dict get ``0``); ``neumann`` is the 1-D
+    end flux.
     """
 
     def __init__(self, mesh, degree=1):
         self.mesh = mesh
         self.degree = int(degree)
-        if mesh.dim == 2 and self.degree != 1:
-            raise ValueError("2-D FiniteElement supports degree=1 only")
+        if self.degree not in (1, 2):
+            raise ValueError("degree must be 1 or 2")
 
     def assemble(self, p=1.0, q=0.0, f=1.0, dirichlet=None, neumann=None):
         self.p, self.q, self.f = p, q, f
@@ -393,42 +425,104 @@ class FiniteElement:
         self._elem_nodes_idx = elem_nodes_idx
         self._nodes_x = nodes_x
 
+    @staticmethod
+    def _call_point(fn, pts):
+        """Evaluate a constant or point callable at ``pts (m, d)``, returning ``(m,)``."""
+        if not callable(fn):
+            return np.full(len(pts), float(fn))
+        try:
+            out = np.asarray(fn(pts.T), dtype=float)
+            if out.shape == (len(pts),):
+                return out
+        except Exception:
+            pass
+        return np.array([float(fn(pt)) for pt in pts])
+
     def _assemble_2d(self):
         mesh = self.mesh
         n = mesh.n_nodes
-        K = np.zeros((n, n))
-        M = np.zeros((n, n))
-        F = np.zeros(n)
-        for tri in mesh.cells:
+        deg = self.degree
+        cells = mesh.cells
+        if deg == 1:
+            n_dof = n
+            elem_dofs = cells
+            dof_xy = mesh.nodes
+        else:
+            edge_dof, mids = {}, []
+            elem_dofs = np.empty((len(cells), 6), dtype=int)
+            for e, tri in enumerate(cells):
+                elem_dofs[e, :3] = tri
+                for k, (a, b) in enumerate(((0, 1), (1, 2), (2, 0))):
+                    key = (min(tri[a], tri[b]), max(tri[a], tri[b]))
+                    if key not in edge_dof:
+                        edge_dof[key] = n + len(mids)
+                        mids.append(0.5 * (mesh.nodes[key[0]] + mesh.nodes[key[1]]))
+                    elem_dofs[e, 3 + k] = edge_dof[key]
+            n_dof = n + len(mids)
+            dof_xy = np.vstack([mesh.nodes, np.array(mids)])
+        K = np.zeros((n_dof, n_dof))
+        M = np.zeros((n_dof, n_dof))
+        F = np.zeros(n_dof)
+        lam = _TRI_BARY
+        if deg == 1:
+            N_q, dN_q = lam, np.broadcast_to(np.eye(3), (len(lam), 3, 3))
+        else:
+            N_q, dN_q = _p2_shape(lam)
+        for e, tri in enumerate(cells):
             pts = mesh.nodes[tri]
-            x1, y1 = pts[0]
-            x2, y2 = pts[1]
-            x3, y3 = pts[2]
-            area2 = (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)
-            area = abs(area2) / 2.0
-            b = np.array([y2 - y3, y3 - y1, y1 - y2])
-            c = np.array([x3 - x2, x1 - x3, x2 - x1])
-            Ke = (np.outer(b, b) + np.outer(c, c)) / (4 * area)
-            centroid = pts.mean(axis=0)
-            fval = self._ffun(centroid)
-            Fe = np.full(3, fval * area / 3.0)
-            Me = (area / 12.0) * (np.ones((3, 3)) + np.eye(3))
-            for a in range(3):
-                F[tri[a]] += Fe[a]
-                for bb in range(3):
-                    K[tri[a], tri[bb]] += Ke[a, bb]
-                    M[tri[a], tri[bb]] += Me[a, bb]
+            d1, d2 = pts[1] - pts[0], pts[2] - pts[0]
+            det = d1[0] * d2[1] - d1[1] * d2[0]
+            area = abs(det) / 2.0
+            grad_lam = np.array([[pts[1, 1] - pts[2, 1], pts[2, 0] - pts[1, 0]],
+                                 [pts[2, 1] - pts[0, 1], pts[0, 0] - pts[2, 0]],
+                                 [pts[0, 1] - pts[1, 1], pts[1, 0] - pts[0, 0]]]) / det
+            xq = lam @ pts
+            pw = self._call_point(self.p, xq)
+            qw = self._call_point(self.q, xq)
+            fw = self._call_point(self.f, xq)
+            wq = _TRI_WEIGHTS * area
+            dphi = np.einsum("qai,id->qad", dN_q, grad_lam)
+            Ke = np.einsum("q,qad,qbd->ab", wq * pw, dphi, dphi)
+            Me = np.einsum("q,qa,qb->ab", wq, N_q, N_q)
+            Fe = np.einsum("q,qa->a", wq * fw, N_q)
+            dofs = elem_dofs[e]
+            K[np.ix_(dofs, dofs)] += Ke + np.einsum("q,qa,qb->ab", wq * qw, N_q, N_q)
+            M[np.ix_(dofs, dofs)] += Me
+            F[dofs] += Fe
         self.stiffness_ = K
         self.mass_ = M
         self.load_ = F
-        self.nodes_ = mesh.nodes
+        self.nodes_ = dof_xy
+        self._elem_dofs = elem_dofs
+        bnodes = set(int(b) for b in mesh.boundary_nodes)
+        bdofs = set(bnodes)
+        if deg == 2:
+            for key, dof in edge_dof.items():
+                if key[0] in bnodes and key[1] in bnodes and self._is_boundary_edge(key):
+                    bdofs.add(dof)
         dirichlet_idx = {}
-        for node in mesh.boundary_nodes:
-            val = self.dirichlet(mesh.nodes[node]) if callable(self.dirichlet) else (
-                self.dirichlet.get(int(node), self.dirichlet) if isinstance(self.dirichlet, dict)
-                else self.dirichlet)
-            dirichlet_idx[int(node)] = val
+        for dof in sorted(bdofs):
+            dirichlet_idx[int(dof)] = self._dirichlet_value(dof, dof_xy[dof])
         self.dirichlet_idx_ = dirichlet_idx
+
+    def _is_boundary_edge(self, key):
+        counts = getattr(self, "_edge_counts", None)
+        if counts is None:
+            counts = {}
+            for tri in self.mesh.cells:
+                for a, b in ((0, 1), (1, 2), (2, 0)):
+                    k = (min(tri[a], tri[b]), max(tri[a], tri[b]))
+                    counts[k] = counts.get(k, 0) + 1
+            self._edge_counts = counts
+        return counts.get(key, 0) == 1
+
+    def _dirichlet_value(self, dof, xy):
+        d = self.dirichlet
+        if isinstance(d, dict):
+            return float(d.get(int(dof), 0.0))
+        if callable(d):
+            return float(d(xy))
+        return float(d)
 
     def solve(self):
         K = self.stiffness_.copy()
@@ -450,7 +544,7 @@ class FiniteElement:
         """
         mesh = self.mesh
         if mesh.dim != 1:
-            raise NotImplementedError("2-D evaluate: use nearest-node lookup on nodes_ / u_")
+            return self._evaluate_2d(x)
         nodes_x = self._nodes_x
         x_arr = np.atleast_1d(np.asarray(x, dtype=float))
         cell_idx = np.clip(np.searchsorted(nodes_x, x_arr, side="right") - 1, 0, len(nodes_x) - 2)
@@ -467,6 +561,28 @@ class FiniteElement:
             out[i] = N @ self.u_[idx]
         return out[0] if np.ndim(x) == 0 else out
 
+    def _evaluate_2d(self, x):
+        """Barycentric point location (vectorised over cells) and shape-function interpolation;
+        points outside the mesh return ``nan``."""
+        mesh = self.mesh
+        pts = np.atleast_2d(np.asarray(x, dtype=float))
+        out = np.full(len(pts), np.nan)
+        tri = mesh.nodes[mesh.cells]
+        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+        det = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+        for k, pt in enumerate(pts):
+            l2 = ((pt[0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (pt[1] - a[:, 1]) * (c[:, 0] - a[:, 0])) / det
+            l3 = ((b[:, 0] - a[:, 0]) * (pt[1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (pt[0] - a[:, 0])) / det
+            lam = np.column_stack([1 - l2 - l3, l2, l3])
+            ok = np.where(np.all(lam >= -1e-10, axis=1))[0]
+            if len(ok) == 0:
+                continue
+            e = ok[0]
+            lm = lam[e][None, :]
+            N = lm if self.degree == 1 else _p2_shape(lm)[0]
+            out[k] = float(N[0] @ self.u_[self._elem_dofs[e]])
+        return out[0] if np.ndim(x) == 1 else out
+
     def l2_error(self, exact):
         mesh = self.mesh
         if mesh.dim == 1:
@@ -475,17 +591,16 @@ class FiniteElement:
             u_h = self.evaluate(xs)
             u_ex = np.array([exact(xi) for xi in xs])
             return float(np.sqrt(np.trapezoid((u_h - u_ex) ** 2, xs)))
+        N_q = _TRI_BARY if self.degree == 1 else _p2_shape(_TRI_BARY)[0]
         total = 0.0
-        for tri in mesh.cells:
+        for e, tri in enumerate(mesh.cells):
             pts = mesh.nodes[tri]
-            centroid = pts.mean(axis=0)
-            x1, y1 = pts[0]
-            x2, y2 = pts[1]
-            x3, y3 = pts[2]
-            area = abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)) / 2.0
-            u_h = self.u_[tri].mean()
-            u_ex = exact(centroid)
-            total += (u_h - u_ex) ** 2 * area
+            area = abs((pts[1, 0] - pts[0, 0]) * (pts[2, 1] - pts[0, 1])
+                       - (pts[2, 0] - pts[0, 0]) * (pts[1, 1] - pts[0, 1])) / 2.0
+            xq = _TRI_BARY @ pts
+            u_h = N_q @ self.u_[self._elem_dofs[e]]
+            u_ex = np.array([float(exact(pt)) for pt in xq])
+            total += float(np.sum(_TRI_WEIGHTS * (u_h - u_ex) ** 2)) * area
         return float(np.sqrt(total))
 
     @property
@@ -497,9 +612,10 @@ class FiniteElement:
 
 
 class FEniCS_Interface:
-    """FEniCS-flavoured problem builder: solves natively via :class:`FiniteElement` by
-    default, and can lazily hand off mesh construction to a real dolfinx/dolfin install
-    if present (``.to_fenics()``), or export the mesh in DOLFIN-XML/XDMF for one.
+    """FEniCS-flavoured problem builder: solves natively via :class:`FiniteElement` (1-D/2-D, degree
+    1 or 2, with ``set_equation(diffusion, reaction, source)``) by default, and can lazily hand off
+    mesh construction to a real dolfinx/dolfin install if present (``.to_fenics()``), or export the
+    mesh in DOLFIN-XML/XDMF for one.
     """
 
     def __init__(self, mesh, family="Lagrange", degree=1):
@@ -533,11 +649,7 @@ class FEniCS_Interface:
 
     def solve(self):
         fe = FiniteElement(self.mesh, degree=self.degree)
-        if self.mesh.dim == 1:
-            fe.assemble(p=self._diffusion, q=self._reaction, f=self._source,
-                       dirichlet=self._dirichlet)
-        else:
-            fe.assemble(f=self._source, dirichlet=self._dirichlet)
+        fe.assemble(p=self._diffusion, q=self._reaction, f=self._source, dirichlet=self._dirichlet)
         fe.solve()
         self.u_ = fe.u_
         self.nodes_ = fe.nodes_
@@ -610,12 +722,8 @@ class FEniCS_Interface:
                 n = mesh.n_cells
                 dmesh = dolfinx.mesh.create_interval(MPI.COMM_WORLD, n, [a, b])
             else:
-                x0, y0 = mesh.nodes.min(axis=0)
-                x1, y1 = mesh.nodes.max(axis=0)
-                nx = ny = int(np.sqrt(mesh.n_cells / 2))
-                dmesh = dolfinx.mesh.create_rectangle(
-                    MPI.COMM_WORLD, [[x0, y0], [x1, y1]], [max(nx, 1), max(ny, 1)])
-            return {"mesh": dmesh, "backend": "dolfinx"}
+                dmesh = self._dolfinx_triangle_mesh(dolfinx, MPI.COMM_WORLD)
+            return {"mesh": dmesh, "backend": "dolfinx", "degree": self.degree}
         try:
             dolfin = importlib.import_module("dolfin")
         except ImportError:
@@ -630,6 +738,18 @@ class FEniCS_Interface:
             self.export_mesh(path, format="dolfin_xml")
             dmesh = dolfin.Mesh(path)
         return {"mesh": dmesh, "backend": "dolfin"}
+
+    def _dolfinx_triangle_mesh(self, dolfinx, comm):
+        """The actual nodes and cells (not a re-generated rectangle), so unstructured meshes survive."""
+        cells = np.ascontiguousarray(self.mesh.cells, dtype=np.int64)
+        x = np.ascontiguousarray(self.mesh.nodes, dtype=np.float64)
+        try:
+            import basix.ufl
+            element = basix.ufl.element("Lagrange", "triangle", 1, shape=(2,))
+        except ImportError:
+            import ufl
+            element = ufl.Mesh(ufl.VectorElement("Lagrange", "triangle", 1))
+        return dolfinx.mesh.create_mesh(comm, cells, x, element)
 
     def __repr__(self):
         return f"FEniCS_Interface(dim={self.mesh.dim}, family={self.family!r}, degree={self.degree})"
@@ -688,86 +808,126 @@ def _write_xdmf(mesh, path):
 
 
 class BoundaryElement:
-    """2-D interior Laplace problem via the direct boundary-element method (constant
-    elements, fundamental solution ``u* = -(1/2*pi) * ln r``).
+    """2-D interior boundary-element method with constant elements, for the Laplace equation
+    (``u* = -ln r / 2 pi``) or the Helmholtz equation ``Laplacian(u) + k^2 u = 0``
+    (``u* = (i/4) H0^(1)(k r)``).
+
+    ``boundary_points`` is the polygon of element end points; clockwise input is detected from the
+    signed area and reversed so the normals point outward. ``solve`` accepts Dirichlet data ``u``, Neumann
+    data ``du/dn`` or a mix: ``dirichlet`` / ``neumann`` are scalars, arrays or callables of the element
+    midpoints, and ``dirichlet_on`` (bool array or callable of midpoints) marks which elements carry
+    Dirichlet data (default: every element if ``neumann`` is ``None``, every element Neumann if
+    ``dirichlet`` is ``None``). A pure Neumann Laplace problem is singular up to a constant, so the
+    minimum-norm solution is returned. Helmholtz fields are complex.
     """
 
-    def __init__(self, boundary_points):
+    _N_GAUSS = 12
+
+    def __init__(self, boundary_points, equation="laplace", wavenumber=None):
         pts = np.asarray(boundary_points, dtype=float)
         if pts.ndim != 2 or pts.shape[1] != 2:
             raise ValueError("boundary_points must be (n, 2)")
+        if equation not in ("laplace", "helmholtz"):
+            raise ValueError("equation must be 'laplace' or 'helmholtz'")
+        if equation == "helmholtz" and (wavenumber is None or wavenumber <= 0):
+            raise ValueError("helmholtz needs a positive wavenumber")
+        signed_area = 0.5 * np.sum(pts[:, 0] * np.roll(pts[:, 1], -1) - np.roll(pts[:, 0], -1) * pts[:, 1])
+        if signed_area < 0:
+            pts = pts[::-1].copy()
         self.points = pts
-        n = len(pts)
+        self.equation = equation
+        self.wavenumber = None if wavenumber is None else float(wavenumber)
         self.midpoints_ = 0.5 * (pts + np.roll(pts, -1, axis=0))
         edge = np.roll(pts, -1, axis=0) - pts
         self.lengths_ = np.linalg.norm(edge, axis=1)
         normal = np.column_stack([edge[:, 1], -edge[:, 0]])
         self.normals_ = normal / self.lengths_[:, None]
 
+    def _kernel_matrices(self, sources):
+        """``(G, H)`` of shape ``(n_sources, n_elements)``: integrals of ``u*`` and ``du*/dn`` over every
+        element from every source point (no singular-element treatment)."""
+        n = len(self.midpoints_)
+        t, w = GaussLegendre(self._N_GAUSS).nodes_weights(0.0, 1.0)
+        p0 = self.points
+        p1 = np.roll(self.points, -1, axis=0)
+        on = p0[:, None, :] + t[None, :, None] * (p1 - p0)[:, None, :]
+        r_vec = on[None, :, :, :] - sources[:, None, None, :]
+        r = np.maximum(np.linalg.norm(r_vec, axis=3), 1e-14)
+        rn = np.einsum("sjqd,jd->sjq", r_vec, self.normals_)
+        L = self.lengths_[None, :]
+        if self.equation == "laplace":
+            G = -np.einsum("q,sjq->sj", w, np.log(r)) / (2 * np.pi) * L
+            H = -np.einsum("q,sjq->sj", w, rn / r ** 2) / (2 * np.pi) * L
+        else:
+            k = self.wavenumber
+            G = 0.25j * np.einsum("q,sjq->sj", w, special.hankel1(0, k * r)) * L
+            H = -0.25j * k * np.einsum("q,sjq->sj", w, special.hankel1(1, k * r) * rn / r) * L
+        return G, H
+
     def _assemble(self):
         n = len(self.midpoints_)
-        H = np.zeros((n, n))
-        G = np.zeros((n, n))
-        gl = GaussLegendre(8)
-        for i in range(n):
-            xi = self.midpoints_[i]
-            for j in range(n):
-                if i == j:
-                    H[i, j] = 0.5
-                    L = self.lengths_[j]
-                    G[i, j] = (L / (2 * np.pi)) * (1.0 - np.log(L / 2.0))
-                else:
-                    p0 = self.points[j]
-                    p1 = self.points[(j + 1) % n]
-                    L = self.lengths_[j]
-                    nvec = self.normals_[j]
-                    t, w = gl.nodes_weights(0.0, 1.0)
-                    pts_on = p0[None, :] + t[:, None] * (p1 - p0)[None, :]
-                    r_vec = pts_on - xi[None, :]
-                    r = np.linalg.norm(r_vec, axis=1)
-                    r = np.maximum(r, 1e-14)
-                    dudn = -(r_vec @ nvec) / (2 * np.pi * r ** 2)
-                    H[i, j] = float(np.sum(w * dudn)) * L
-                    G[i, j] = -float(np.sum(w * np.log(r) / (2 * np.pi))) * L
+        G, H = self._kernel_matrices(self.midpoints_)
+        L = self.lengths_
+        lap_self = (L / (2 * np.pi)) * (1.0 - np.log(L / 2.0))
+        if self.equation == "laplace":
+            G[np.arange(n), np.arange(n)] = lap_self
+        else:
+            k = self.wavenumber
+            t, w = GaussLegendre(24).nodes_weights(0.0, 1.0)
+            for i in range(n):
+                r = np.abs(t - 0.5) * L[i]
+                rr = np.maximum(r, 1e-14 * L[i])
+                z = k * rr
+                smooth = 0.25j * special.j0(z) - 0.25 * special.y0(z) + np.log(rr) / (2 * np.pi)
+                G[i, i] = lap_self[i] + np.sum(w * smooth) * L[i]
+        H[np.arange(n), np.arange(n)] = 0.5
         self.H_, self.G_ = H, G
         return H, G
 
-    def solve(self, dirichlet):
+    def _per_element(self, data, n, name):
+        if data is None:
+            return None
+        v = data(self.midpoints_) if callable(data) else np.asarray(data)
+        v = np.broadcast_to(v, (n,)).astype(complex if self.equation == "helmholtz" else float)
+        return v
+
+    def solve(self, dirichlet=None, neumann=None, dirichlet_on=None):
+        if dirichlet is None and neumann is None:
+            raise ValueError("provide dirichlet and/or neumann boundary data")
         H, G = self._assemble()
         n = len(self.midpoints_)
-        u = dirichlet(self.midpoints_) if callable(dirichlet) else np.asarray(dirichlet, dtype=float)
-        u = np.broadcast_to(u, (n,)).astype(float)
-        rhs = H @ u
-        q = np.linalg.solve(G, rhs)
-        self.flux_ = q
+        u_data = self._per_element(dirichlet, n, "dirichlet")
+        q_data = self._per_element(neumann, n, "neumann")
+        if dirichlet_on is None:
+            is_d = np.full(n, q_data is None)
+        else:
+            is_d = np.asarray(dirichlet_on(self.midpoints_) if callable(dirichlet_on) else dirichlet_on,
+                              dtype=bool)
+            is_d = np.broadcast_to(is_d, (n,))
+        if (is_d.any() and u_data is None) or ((~is_d).any() and q_data is None):
+            raise ValueError("boundary data missing for some elements")
+        A = np.where(is_d[None, :], -G, H)
+        known = np.zeros(n, dtype=A.dtype)
+        rhs = np.zeros(n, dtype=A.dtype)
+        if is_d.any():
+            rhs -= H[:, is_d] @ u_data[is_d]
+        if (~is_d).any():
+            rhs += G[:, ~is_d] @ q_data[~is_d]
+        x, *_ = np.linalg.lstsq(A, rhs, rcond=None) if (not is_d.any() and self.equation == "laplace") \
+            else (np.linalg.solve(A, rhs), None)
+        u = np.where(is_d, u_data if u_data is not None else 0.0, x)
+        q = np.where(is_d, x, q_data if q_data is not None else 0.0)
         self.u_boundary_ = u
+        self.flux_ = q
         return self
 
     def evaluate(self, points):
         points = np.atleast_2d(np.asarray(points, dtype=float))
-        n = len(self.midpoints_)
-        gl = GaussLegendre(8)
-        out = np.zeros(len(points))
-        for k, x in enumerate(points):
-            total = 0.0
-            for j in range(n):
-                p0 = self.points[j]
-                p1 = self.points[(j + 1) % n]
-                nvec = self.normals_[j]
-                t, w = gl.nodes_weights(0.0, 1.0)
-                pts_on = p0[None, :] + t[:, None] * (p1 - p0)[None, :]
-                r_vec = pts_on - x[None, :]
-                r = np.maximum(np.linalg.norm(r_vec, axis=1), 1e-14)
-                L = self.lengths_[j]
-                Gj = -float(np.sum(w * np.log(r) / (2 * np.pi))) * L
-                dudn = -(r_vec @ nvec) / (2 * np.pi * r ** 2)
-                Hj = float(np.sum(w * dudn)) * L
-                total += Gj * self.flux_[j] - Hj * self.u_boundary_[j]
-            out[k] = total
-        return out
+        G, H = self._kernel_matrices(points)
+        return G @ self.flux_ - H @ self.u_boundary_
 
     def __repr__(self):
-        return f"BoundaryElement(n_elements={len(self.midpoints_)})"
+        return f"BoundaryElement(n_elements={len(self.midpoints_)}, equation={self.equation!r})"
 
 
 class SpectralMethod:

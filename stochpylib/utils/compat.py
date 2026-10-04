@@ -186,8 +186,8 @@ def torch_interface(obj, device="cpu", dtype="float64", requires_grad=False):
     torch = _backends.import_backend("torch")
     torch_dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
 
-    from stochpylib.distributions._base import Distribution
-    if isinstance(obj, Distribution):
+    from stochpylib.distributions._base import Distribution, MultivariateDistribution
+    if isinstance(obj, (Distribution, MultivariateDistribution)):
         return _backends.torch_distribution(obj, device, torch_dtype)
 
     if callable(obj) and not isinstance(obj, (np.ndarray,)):
@@ -200,35 +200,53 @@ def torch_interface(obj, device="cpu", dtype="float64", requires_grad=False):
 
 class _JaxDistributionShim:
     """Small distribution-like shim over ``jax.scipy.stats`` (jax's own
-    reimplementation, not ``scipy.stats``) for the families it covers."""
+    reimplementation, not ``scipy.stats``) for the families it covers; any other
+    ``Distribution`` falls back to a numpy log-density (not differentiable by jax).
+    Subclasses of a mapped class use its mapping."""
 
     _LOGPDF_MAP = {
-        "Normal": lambda jsp, d, x: jsp.norm.logpdf(x, d.mu, d.sigma),
-        "Exponential": lambda jsp, d, x: jsp.expon.logpdf(x, scale=1.0 / d.rate),
-        "Gamma": lambda jsp, d, x: jsp.gamma.logpdf(x, d.shape, scale=d.scale),
-        "Beta": lambda jsp, d, x: jsp.beta.logpdf(x, d.a, d.b),
-        "Uniform": lambda jsp, d, x: jsp.uniform.logpdf(x, d.a, d.b - d.a),
-        "Poisson": lambda jsp, d, x: jsp.poisson.logpmf(x, d.lam),
-        "Bernoulli": lambda jsp, d, x: jsp.bernoulli.logpmf(x, d.p),
+        "Normal": lambda jsp, jnp, d, x: jsp.norm.logpdf(x, d.mu, d.sigma),
+        "Exponential": lambda jsp, jnp, d, x: jsp.expon.logpdf(x, scale=1.0 / d.rate),
+        "Gamma": lambda jsp, jnp, d, x: jsp.gamma.logpdf(x, d.shape, scale=d.scale),
+        "Beta": lambda jsp, jnp, d, x: jsp.beta.logpdf(x, d.a, d.b),
+        "Uniform": lambda jsp, jnp, d, x: jsp.uniform.logpdf(x, d.a, d.b - d.a),
+        "Poisson": lambda jsp, jnp, d, x: jsp.poisson.logpmf(x, d.lam),
+        "Bernoulli": lambda jsp, jnp, d, x: jsp.bernoulli.logpmf(x, d.p),
+        "Student_t": lambda jsp, jnp, d, x: jsp.t.logpdf(x, d.df),
+        "Laplace": lambda jsp, jnp, d, x: jsp.laplace.logpdf(x, d.loc, d.scale),
+        "Cauchy": lambda jsp, jnp, d, x: jsp.cauchy.logpdf(x, d.loc, d.scale),
+        "Binomial": lambda jsp, jnp, d, x: jsp.binom.logpmf(x, d.n, d.p),
+        "Chi2": lambda jsp, jnp, d, x: jsp.chi2.logpdf(x, d.df),
+        "Gumbel": lambda jsp, jnp, d, x: jsp.gumbel_r.logpdf(x, d.loc, d.scale),
+        "Pareto": lambda jsp, jnp, d, x: jsp.pareto.logpdf(x, d.alpha, 0.0, d.xm),
+        "Geometric": lambda jsp, jnp, d, x: jsp.geom.logpmf(x, d.p),
+        "NegBinomial": lambda jsp, jnp, d, x: jsp.nbinom.logpmf(x, d.r, d.p),
+        "LogNormal": lambda jsp, jnp, d, x: jsp.norm.logpdf(jnp.log(x), d.mu, d.sigma)
+        - jnp.log(x),
+        "Weibull": lambda jsp, jnp, d, x: jnp.log(d.shape / d.scale)
+        + (d.shape - 1.0) * jnp.log(x / d.scale) - (x / d.scale) ** d.shape,
+        "MultivariateNormal": lambda jsp, jnp, d, x: jsp.multivariate_normal.logpdf(
+            x, d.mean_vec, d.cov_matrix),
+        "Dirichlet": lambda jsp, jnp, d, x: jsp.dirichlet.logpdf(x, d.alpha),
     }
 
     def __init__(self, dist):
         self._dist = dist
-        name = type(dist).__name__
-        if name not in self._LOGPDF_MAP:
-            raise TypeError(f"jax_interface: no jax.scipy.stats mapping for {name!r}; "
-                            f"supported: {sorted(self._LOGPDF_MAP)}")
-        self._name = name
+        self._name = _backends._mapped_name(dist, self._LOGPDF_MAP)
 
     def log_prob(self, x):
-        jsp = _backends.jax_scipy_stats()
-        return self._LOGPDF_MAP[self._name](jsp, self._dist, x)
+        with _backends.jax_x64():
+            jnp = _backends.jax_numpy()
+            if self._name is None:
+                return jnp.asarray(_backends._numpy_logpdf(self._dist, np.asarray(x)))
+            jsp = _backends.jax_scipy_stats()
+            return self._LOGPDF_MAP[self._name](jsp, jnp, self._dist, x)
 
     def sample(self, shape, random_state=None):
-        jnp = _backends.jax_numpy()
         rvs = np.asarray(self._dist.rvs(int(np.prod(shape)), random_state=random_state),
                          dtype=float).reshape(shape)
-        return jnp.asarray(rvs)
+        with _backends.jax_x64():
+            return _backends.jax_numpy().asarray(rvs)
 
 
 def jax_interface(obj, dtype="float64"):
@@ -237,12 +255,13 @@ def jax_interface(obj, dtype="float64"):
     wrapper via ``jax.grad`` (numpy ``__call__``/``.grad``)."""
     jnp = _backends.jax_numpy()
 
-    from stochpylib.distributions._base import Distribution
-    if isinstance(obj, Distribution):
+    from stochpylib.distributions._base import Distribution, MultivariateDistribution
+    if isinstance(obj, (Distribution, MultivariateDistribution)):
         return _JaxDistributionShim(obj)
 
     if callable(obj) and not isinstance(obj, np.ndarray):
         return _backends.JaxAutodiffLogDensity(obj)
 
     arr = numpy_interface(obj) if not isinstance(obj, np.ndarray) else obj
-    return jnp.asarray(np.asarray(arr, dtype=float))
+    with _backends.jax_x64():
+        return jnp.asarray(np.asarray(arr, dtype=float))

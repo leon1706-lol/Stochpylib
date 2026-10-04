@@ -92,28 +92,17 @@ names across six submodules:
   solvers additionally accept a shared `brownian=` array so strong-convergence
   studies can compare schemes on the identical driving path.
 
-## Known limitations
+## New in V0.20.5
 
-- **`DormandPrince`'s dense output is cubic Hermite** (using the stored slopes at
-  accepted steps), not DP's own built-in 5th-order interpolant — 3rd/4th-order
-  accurate between grid points, which is what `t_eval` uses.
-- **`BDF` is fixed-step** (no local error control / step-size adaptation) — pick `h`
-  or `n_steps` conservatively for stiff problems; order 1 is backward Euler.
-- **`Milstein_SDE` supports diagonal (commutative) noise only** — general
-  correlated/multiplicative noise needs `Euler_Maruyama_SDE(noise="general")`
-  (strong order 0.5) instead.
-- **`FiniteElement`'s 2-D path is P1-only** on a triangular mesh; 1-D supports P1/P2.
-- **`BoundaryElement` solves the 2-D interior Laplace equation only** (constant
-  elements, direct BEM) — not a general elliptic/Helmholtz BEM.
-- **`FEniCS_Interface.to_fenics()` is best-effort** — it hands off mesh construction
-  to a real dolfinx/dolfin install when present (never a runtime dependency: a clear
-  `ImportError` otherwise) and has not been exercised against a real FEniCS install in
-  this repository's CI; `.solve()` (the native `FiniteElement` fallback) is the
-  supported, tested path for actually solving a problem.
-- **`MatrixLogarithm` requires no eigenvalue on `(-inf, 0]`** (principal branch only);
-  raises `ValueError` otherwise.
-- **`Schur`'s QR iteration caps at `30 * n` sweeps** before returning whatever it has
-  (no exception) — pathological matrices may not fully deflate in that budget.
+- **`BDF`** is adaptive in step size and order when neither `h` nor `n_steps` is given (`rtol`, `atol`, `h_min`, `max_steps`); failures return `success=False` with a message. **`DormandPrince`** dense output is the method's own 5th-order continuous extension, kept after `t_eval` re-gridding.
+- **`Milstein_SDE(noise="commutative"|"general")`**: strong order 1 for commutative noise and, with exact discrete Levy areas from a finer `brownian` path (or simulated Kloeden-Platen-Wright areas), for general noise.
+- **`FiniteElement`** supports 2-D P1/P2 with variable `p`, `q`, partial Dirichlet data, quadrature `l2_error` and `evaluate`; **`BoundaryElement`** solves Dirichlet/Neumann/mixed Laplace and Helmholtz problems and reorients clockwise input.
+- **`MatrixLogarithm`** returns the complex principal logarithm for negative eigenvalues (`allow_complex=True`); **`Schur`** deflates anywhere, uses exceptional shifts and reports `converged_`.
+
+## Notes
+
+- `FEniCS_Interface.to_fenics()` hands the actual mesh to a real dolfinx/dolfin install when present (never a runtime dependency; stub-tested); `.solve()` is the native, supported path.
+- `MatrixLogarithm` raises for a zero eigenvalue (the logarithm is undefined there).
 
 Spec: vault `Modules/numerical_methods.md` (private). Tests:
 `tests/numerical_methods/tests.py` (oracles) and `tests/numerical_methods/e2e.py`

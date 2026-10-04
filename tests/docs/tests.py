@@ -306,3 +306,69 @@ def test_ci_runs_one_smoke_job_per_module():
         listed = re.findall(r"-\s+(\S+)", block.group(2))
     assert sorted(listed) == sorted(stochpylib.__all__), (sorted(listed), sorted(stochpylib.__all__))
     assert re.search(r"fail-fast:\s*false", ci), "smoke matrix must not fail-fast"
+
+
+def test_probleme_badge_matches_entry_count():
+    text = _read(REPO / "development" / "Probleme.md")
+    entries = len(re.findall(r"^### \d+\.", text, re.MULTILINE))
+    badge = re.search(r"problems-(\d+)%20entries", text)
+    assert badge, "Probleme.md problem-count badge not found"
+    assert int(badge.group(1)) == entries, f"badge says {badge.group(1)}, file has {entries} entries"
+    assert re.search(rf'alt="{entries} problem entries"', text)
+
+
+def test_changelog_has_a_phase_for_the_current_version():
+    import stochpylib
+
+    text = _read(REPO / "development" / "CHANGELOG.md")
+    assert re.search(rf"^## Phase \d+ .*V?{re.escape(stochpylib.__version__)}", text, re.MULTILINE | re.IGNORECASE), (
+        f"CHANGELOG has no phase heading for version {stochpylib.__version__}")
+
+
+def test_every_package_and_development_folder_has_a_readme():
+    for base in (REPO / "stochpylib", REPO / "development"):
+        for d in [base] + [p for p in base.rglob("*") if p.is_dir()]:
+            if d.name == "__pycache__" or any(part.startswith(".") for part in d.parts):
+                continue
+            if not any(f.suffix == ".py" or f.suffix == ".md" for f in d.iterdir() if f.is_file()):
+                continue
+            assert (d / "README.md").exists(), f"{d.relative_to(REPO)} has no README.md"
+
+
+def test_known_limitations_sections_contain_no_deferral_language():
+    deferral = re.compile(r"(?i)not (yet )?implemented|out of scope|deferred|deliberately|TODO|no \w+ yet|"
+                          r"is not constructed")
+    docs = [README] + sorted((REPO / "stochpylib").glob("*/README.md"))
+    for doc in docs:
+        text = _read(doc)
+        m = re.search(r"^## Known [Ll]imitations\s*\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+        if not m:
+            continue
+        assert not deferral.search(m.group(1)), f"{doc.relative_to(REPO)}: deferral language in Known limitations"
+
+
+def test_ci_jobs_all_gate_the_stats_badge():
+    ci = _read(REPO / ".github" / "workflows" / "ci.yml")
+    jobs = re.findall(r"^  ([a-z][a-z0-9-]*):\s*$", ci.split("\njobs:\n", 1)[1], re.MULTILINE)
+    needs = re.search(r"update-stats-badge:.*?needs:\s*\[([^\]]*)\]", ci, re.DOTALL)
+    assert needs, "update-stats-badge has no needs: list"
+    gated = {n.strip() for n in needs.group(1).split(",")}
+    assert set(jobs) - {"update-stats-badge"} <= gated, sorted(set(jobs) - {"update-stats-badge"} - gated)
+
+
+def test_ci_python_matrix_matches_pyproject_classifiers():
+    ci = _read(REPO / ".github" / "workflows" / "ci.yml")
+    matrix = re.search(r'matrix:\s*python-version: \[([^\]]*)\]', ci, re.DOTALL)
+    assert matrix
+    versions = {v.strip().strip('"') for v in matrix.group(1).split(",")}
+    pyproject = _read(REPO / "pyproject.toml")
+    classifiers = set(re.findall(r"Programming Language :: Python :: (3\.\d+)", pyproject))
+    assert versions == classifiers, (versions, classifiers)
+    assert re.search(r'requires-python = ">=' + min(versions, key=lambda v: int(v.split(".")[1])), pyproject)
+
+
+def test_no_stale_test_or_check_counts_survive_in_the_docs():
+    for doc in (README, PKG_README, REPO / "tests" / "README.md", REPO / "development" / "infrastructure.md"):
+        text = _read(doc)
+        for stale in (r"\b2937 passed\b", r"\b2939\b", r"\b291 checks\b", r"\b291-check\b"):
+            assert not re.search(stale, text), f"{doc.name}: stale claim {stale}"

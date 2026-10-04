@@ -84,7 +84,7 @@ Each tagged release `vX.Y.Z` gets a GitHub Release whose notes summarize the cha
 
 ## Pull requests
 
-Keep PRs scoped to one module or one fix. CI runs the full suite across Python 3.10–3.13;
+Keep PRs scoped to one module or one fix. CI runs the full suite across Python 3.10–3.14;
 a red CI blocks merge. Squash-merge is fine; write commit messages that describe the *why*.
 
 ## License

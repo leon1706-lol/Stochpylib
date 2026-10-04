@@ -16,7 +16,7 @@ from scipy import optimize, special
 from stochpylib.robust_statistics._base import RobustEstimator
 from stochpylib.robust_statistics._common import (
     _as_1d, _kth_cross_diff, _kth_pairwise, _mad, _norm_ppf, _PSI, _psi_prime_of,
-    _psi_value, _psi_weight, _rng,
+    _psi_value, _psi_weight, _resolve_psi, _rng,
 )
 
 __all__ = [
@@ -299,7 +299,9 @@ _M_LOCATION_SCALES = {"mad", "huber"}
 
 
 class M_Estimator(RobustEstimator):
-    """Huber-type M-estimator of location via IRLS.
+    """M-estimator of location via IRLS with any built-in psi family or a user-supplied one:
+    ``psi`` is a name, a callable ``psi(u)`` (weight ``psi(u)/u`` and derivative from
+    autodiff), or a dict with ``psi`` and optionally ``weight``/``psi_prime``.
 
     ``scale``: ``"mad"`` (fixed at ``mad(x - median(x), center=0)``, the
     statsmodels RLM convention), ``"huber"`` (Huber's proposal 2, jointly
@@ -311,12 +313,12 @@ class M_Estimator(RobustEstimator):
     method = "M-estimator"
 
     def __init__(self, psi="huber", c=None, scale="mad", tol=1e-8, max_iter=100):
-        if psi not in _PSI:
-            raise ValueError(f"psi must be one of {sorted(_PSI)}")
+        user = _resolve_psi(psi)
         self.psi = psi
         self.scale = scale
         if c is None:
-            c = 1.5 if (psi == "huber" and scale == "huber") else _PSI[psi]["c"]
+            c = None if user is not None else (
+                1.5 if (psi == "huber" and scale == "huber") else _PSI[psi]["c"])
         self.c = c
         self.tol = float(tol)
         self.max_iter = int(max_iter)
@@ -365,13 +367,39 @@ class M_Estimator(RobustEstimator):
         return float(theta), float(se), {"scale_": float(s), "weights_": weights_final, "n_iter_": n_iter}
 
 
+def _tie_averaged_scores(values, scores_by_rank):
+    """Score of each element of ``values`` when tied values share the mean of the scores of the
+    ranks they occupy (mid-rank scoring); ``scores_by_rank[k - 1]`` is the score of rank ``k``."""
+    _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+    csum = np.concatenate([[0.0], np.cumsum(scores_by_rank)])
+    starts = np.cumsum(counts) - counts
+    block_mean = (csum[starts + counts] - csum[starts]) / counts
+    return block_mean[inverse]
+
+
+def _bisect_decreasing(f, lo, hi, tol=1e-13, max_iter=200):
+    """Location of the sign change of a non-increasing (step) function with ``f(lo) >= 0 >=
+    f(hi)``: plain bisection on the value, so jumps are located to ``tol`` (relative)."""
+    for _ in range(max_iter):
+        mid = 0.5 * (lo + hi)
+        if hi - lo <= tol * max(1.0, abs(mid)):
+            break
+        if f(mid) > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 class R_Estimator(RobustEstimator):
     """Rank-based (R-) location estimator: root of the signed-rank (or
     two-sample rank) score equation.
 
     ``score``: ``"wilcoxon"`` (linear score -- equals ``HodgesLehmann``
     exactly), ``"sign"`` (equals the median), ``"normal"`` (van der Waerden
-    normal scores).
+    normal scores). The normal-scores roots are found by bisection on the (non-increasing,
+    piecewise-constant) score function with mid-rank scores for ties, so a sign change is
+    guaranteed and no fallback is needed.
     """
 
     method = "R-estimator"
@@ -402,18 +430,15 @@ class R_Estimator(RobustEstimator):
         if self.score == "sign":
             return float(np.median(x))
         n = len(x)
-        a_all = np.array([_norm_ppf(0.5 + 0.5 * k / (n + 1.0)) for k in range(1, n + 1)])
+        a_all = _norm_ppf(0.5 + 0.5 * np.arange(1, n + 1) / (n + 1.0))
 
         def S(theta):
             d = x - theta
-            r = np.argsort(np.argsort(np.abs(d)))
-            return float(np.sum(np.sign(d) * a_all[r]))
+            scores = _tie_averaged_scores(np.abs(d), a_all)
+            return float(np.sum(np.sign(d) * scores))
 
-        lo, hi = float(np.min(x)), float(np.max(x))
-        s_lo, s_hi = S(lo + 1e-9 * max(1.0, abs(lo))), S(hi - 1e-9 * max(1.0, abs(hi)))
-        if not (s_lo >= 0.0 >= s_hi):
-            return float(np.median(x))
-        return float(optimize.brentq(S, lo, hi, xtol=1e-10, maxiter=200))
+        span = float(np.max(x) - np.min(x)) or 1.0
+        return float(_bisect_decreasing(S, float(np.min(x)) - span, float(np.max(x)) + span))
 
     def _fit_one(self, x, n_boot=500, random_state=0):
         if self.score == "wilcoxon":
@@ -433,20 +458,17 @@ class R_Estimator(RobustEstimator):
             return float(np.median(x) - np.median(y))
         m, n = len(x), len(y)
         N = m + n
-        a_all = np.array([_norm_ppf(0.5 + 0.5 * k / (N + 1.0)) for k in range(1, N + 1)])
-        target = m * float(np.mean(a_all))
+        # van der Waerden scores of the pooled ranks, centred, mid-rank averaged over ties
+        rank_scores = _norm_ppf(np.arange(1, N + 1) / (N + 1.0))
 
         def T(theta):
             pooled = np.concatenate([x, y + theta])
-            ranks = np.argsort(np.argsort(pooled))
-            rx = ranks[:m]
-            return float(np.sum(a_all[rx])) - target
+            scores = _tie_averaged_scores(pooled, rank_scores)
+            return float(np.sum(scores[:m])) - m * float(np.mean(rank_scores))
 
-        lo, hi = float(np.min(x) - np.max(y)), float(np.max(x) - np.min(y))
-        t_lo, t_hi = T(lo + 1e-9), T(hi - 1e-9)
-        if t_lo * t_hi > 0:
-            return float(np.median(x) - np.median(y))
-        return float(optimize.brentq(T, lo, hi, xtol=1e-10, maxiter=200))
+        lo = float(np.min(x) - np.max(y)) - 1.0
+        hi = float(np.max(x) - np.min(y)) + 1.0
+        return float(_bisect_decreasing(T, lo, hi))
 
     def _fit_two(self, x, y, n_boot=300, random_state=0):
         if self.score == "wilcoxon":

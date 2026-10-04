@@ -162,10 +162,12 @@ class MultivariateHawkes:
     """Multivariate Hawkes process with exponential kernels.
 
     ``alpha_matrix[i, j]`` is the excitation of dimension i by an event on j;
-    ``beta_vec`` the per-dimension decay rates. ``simulate`` uses thinning on
-    the vector intensity; ``branching_matrix`` exposes ``alpha[i, j] / beta[j]``
-    (stability requires its spectral radius < 1). MLE estimation is
-    deliberately out of scope (documented limitation).
+    ``beta_vec`` the per-dimension decay rates. ``simulate`` uses Ogata thinning on the vector
+    intensity; ``branching_matrix`` exposes ``alpha[i, j] / beta[j]`` (stability requires its spectral
+    radius < 1). ``fit(times, dims, T=None)`` is the exact maximum-likelihood estimator
+    (O(n d) vectorised likelihood, L-BFGS-B on the log-parameters with a stability penalty): it sets
+    ``mu_``, ``alpha_``, ``beta_``, ``loglik_`` and delta-method ``standard_errors_`` (a dict of arrays);
+    ``ks_residuals()`` applies the time-rescaling theorem per dimension.
     """
 
     def __init__(self, mu, alpha_matrix, beta_vec):
@@ -186,7 +188,9 @@ class MultivariateHawkes:
         return self.alpha_matrix / self.beta_vec[None, :]
 
     def simulate(self, T, random_state=None):
-        """Thinning simulation; returns ``(times, dims)`` sorted by time."""
+        """Thinning simulation; returns ``(times, dims)`` sorted by time. Each candidate point drawn at
+        the current total intensity (an upper bound until the next event) is accepted with probability
+        ``lambda(t) / lambda_max``."""
         rng = _rng(random_state)
         d = self.mu.size
         times, dims = [], []
@@ -203,17 +207,120 @@ class MultivariateHawkes:
 
         t = 0.0
         while t < T:
-            rate = self.mu + excitation(t)
-            rate_max = float(rate.sum())
+            rate_max = float((self.mu + excitation(t)).sum())
             t += rng.exponential(1.0 / rate_max)
             if t > T:
                 break
             rate = self.mu + excitation(t)
+            if rng.random() * rate_max > rate.sum():
+                continue
             j = int(rng.choice(d, p=rate / rate.sum()))
             times.append(t)
             dims.append(j)
             event_times_by_dim[j].append(t)
         return np.array(times), np.array(dims, dtype=int)
+
+    @staticmethod
+    def _decayed_sums(times, dims, beta, d, query_times):
+        """``R[n, j] = sum_{k: dims_k = j, t_k < q_n} exp(-beta_j (q_n - t_k))`` for every query time,
+        from a cumulative log-sum-exp over each dimension's event times (no overflow)."""
+        R = np.zeros((len(query_times), d))
+        for j in range(d):
+            sj = times[dims == j]
+            if sj.size == 0:
+                continue
+            logcum = np.logaddexp.accumulate(beta[j] * sj)
+            cnt = np.searchsorted(sj, query_times, side="left")
+            ok = cnt > 0
+            R[ok, j] = np.exp(logcum[cnt[ok] - 1] - beta[j] * query_times[ok])
+        return R
+
+    @classmethod
+    def _log_likelihood(cls, mu, alpha, beta, times, dims, T):
+        d = len(mu)
+        R = cls._decayed_sums(times, dims, beta, d, times)
+        lam = mu[dims] + np.einsum("nj,nj->n", alpha[dims], R)
+        if np.any(lam <= 0):
+            return -np.inf
+        ll = float(np.sum(np.log(lam))) - float(mu.sum()) * T
+        for j in range(d):
+            sj = times[dims == j]
+            ll -= float(alpha[:, j].sum()) / beta[j] * float(np.sum(1.0 - np.exp(-beta[j] * (T - sj))))
+        return ll
+
+    def fit(self, times, dims, T=None, x0=None):
+        """Exact MLE from event ``times`` and integer ``dims``; ``T`` is the observation horizon
+        (default: last event + 1). Returns ``self``."""
+        times = np.asarray(times, dtype=float)
+        dims = np.asarray(dims, dtype=int)
+        order = np.argsort(times, kind="mergesort")
+        times, dims = times[order], dims[order]
+        d = self.mu.size
+        if dims.min() < 0 or dims.max() >= d:
+            raise ValueError("dims must be integers in [0, len(mu))")
+        T = float(T) if T is not None else float(times[-1] + 1.0)
+
+        def unpack(x):
+            return np.exp(x[:d]), np.exp(x[d:d + d * d]).reshape(d, d), np.exp(x[d + d * d:])
+
+        def objective(x):
+            mu, alpha, beta = unpack(x)
+            rho = float(np.max(np.abs(np.linalg.eigvals(alpha / beta[None, :]))))
+            ll = self._log_likelihood(mu, alpha, beta, times, dims, T)
+            if not np.isfinite(ll):
+                return 1e12
+            return -ll + 1e6 * max(0.0, rho - 0.999) ** 2
+
+        rates = np.array([np.sum(dims == j) for j in range(d)]) / T
+        if x0 is None:
+            x0 = np.concatenate([np.log(np.maximum(0.5 * rates, 1e-3)),
+                                 np.log(np.full(d * d, 0.2) * np.mean(1.0 / np.maximum(np.diff(times), 1e-6))),
+                                 np.log(np.full(d, 2.0) * np.maximum(rates.mean(), 1e-2) * 5.0)])
+        res = optimize.minimize(objective, x0, method="L-BFGS-B", options={"maxiter": 500})
+        self.mu_, self.alpha_, self.beta_ = unpack(res.x)
+        self.loglik_ = self._log_likelihood(self.mu_, self.alpha_, self.beta_, times, dims, T)
+        self._times, self._dims, self._T = times, dims, T
+        h = 1e-4
+        n_par = len(res.x)
+        H = np.empty((n_par, n_par))
+        for i in range(n_par):
+            for j in range(i, n_par):
+                ei, ej = np.zeros(n_par), np.zeros(n_par)
+                ei[i], ej[j] = h, h
+                H[i, j] = H[j, i] = (objective(res.x + ei + ej) - objective(res.x + ei - ej)
+                                     - objective(res.x - ei + ej) + objective(res.x - ei - ej)) / (4 * h * h)
+        try:
+            cov_x = np.linalg.inv(H)
+        except np.linalg.LinAlgError:
+            cov_x = np.linalg.pinv(H)
+        scale = np.exp(res.x)
+        cov = cov_x * np.outer(scale, scale)
+        se = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+        self.variance_matrix_ = cov
+        self.standard_errors_ = {"mu": se[:d], "alpha": se[d:d + d * d].reshape(d, d), "beta": se[d + d * d:]}
+        self.converged_ = bool(res.success)
+        return self
+
+    def ks_residuals(self):
+        """Time-rescaling KS test pooled over dimensions: the compensator increments between
+        consecutive events of each dimension are i.i.d. Exp(1) under the fitted model. Returns
+        ``(statistic, p_value)``."""
+        from stochpylib.statistics.hypothesis import ks_test
+
+        if not hasattr(self, "mu_"):
+            raise ValueError("fit() first")
+        times, dims, d = self._times, self._dims, len(self.mu_)
+        pooled = []
+        for i in range(d):
+            ti = times[dims == i]
+            if ti.size < 2:
+                continue
+            R = self._decayed_sums(times, dims, self.beta_, d, ti)
+            counts = np.array([np.searchsorted(times[dims == j], ti, side="left") for j in range(d)]).T
+            comp = self.mu_[i] * ti + np.sum(self.alpha_[i] / self.beta_ * (counts - R), axis=1)
+            pooled.append(np.diff(np.concatenate([[0.0], comp])))
+        res = ks_test(np.concatenate(pooled), "Exponential", args=(1.0,))
+        return float(res.statistic), float(res.pvalue)
 
 
 class CoxProcess:

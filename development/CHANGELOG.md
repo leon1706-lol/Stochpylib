@@ -199,3 +199,23 @@ development history; see [`README.md`](../README.md) for current usage docs and
 ## Phase 38 — V0.20.1 test-infrastructure fixes
 - **Three test-only bugs** fixed (Probleme #129-131): torch-backend tests assuming torch is installed, JIT backend test checking before first call, and jax-interface test not hiding jax.
 - **One flaky test** fixed with MCSE-based threshold (Probleme #132).
+
+## Phase 39 — V0.20.2–V0.20.4 CI fixes, docs condensation, comment cutting
+- **CI follow-ups** to the V0.20.1 test fixes (Probleme #129-132): remaining optional-backend test hardening on the `utils-optional` job.
+- **Docs condensed and made live:** README/CHANGELOG/Probleme rewritten in condensed form; `development/scripts/update_stats.py` and the `update-stats-badge` CI job keep `development/stats.json` (the README's live test/name badges) in sync.
+- **Comment convention:** AGENTS.md §3 now defines how library comments are written, and ~100 library files were pruned to it (code-only change).
+
+
+## Phase 40 — V0.20.5 close every known limitation
+- **Native autodiff.** `stochpylib._autodiff` (forward-mode jets with exact second derivatives, `AutodiffError` safety net) is public as `utils.grad/jacobian/hessian/value_and_grad`; `gradient="auto"` now powers `LogDensity`, `Objective`, BDF/root solvers, survival, state-space and statistics Hessians, with finite differences as the fallback. A native `_neighbors.py` replaces `scipy.spatial`.
+- **Gaussian processes.** EP rewritten after Rasmussen & Williams (Probleme #20), VI/Laplace corrected, FITC/VFE likelihoods fixed with automatic inducing points, `mean_function=`, and a MAP latent-layer `DeepGP`.
+- **Statistics, nonparametric, robust, utils.** Exact two-sample KS and MW/Wilcoxon with ties, Shapiro-Wilk by Monte Carlo beyond 5000, GLM step-halving, multi-start FA/MDS; exact AD/CvM p-values, adaptive logspline, windowed local regressors; finite-sample MCD/MVE/OGK, FAST-MCD/LTS, `O(n log n)` Sn and exact selection, callable psi; bootstrap-corrected goodness-of-fit, MICE with typed models, scoped jax float64 and broader torch/jax mappings.
+- **Optimisation, MCMC, Bayesian.** IPOP/BIPOP and restarts, learning-rate schedules, phase-I interior point and SQP; parallel HMC/NUTS/NeutraHMC, invertible planar flows, SoftAbs bundles, single-chain R-hat; compound-gamma predictive, vector-site EP, min-fill and Gaussian networks, 3-level/Poisson hierarchies, sparse-grid and bridge/IWAE evidence.
+- **Distributions and copulas.** Multivariate `mgf/cf`, marginal skew/kurtosis and KS tests, the Weron stable sampler; exact Frank/Joe/AMH in any dimension, exhaustive R-vines, vine CDFs, exact Beta/Plackett/BB7 behaviour.
+- **Survival, queueing, information theory.** Fine-Gray with the published weights and sandwich/bootstrap variance, ridge Aalen, autodiff parametric fitters; KLB and exact Lindley GI/G/1, load-dependent MVA, richer `DiscreteEventSim` and `NetworkSimulation`; kNN entropy, KSG transfer entropy, Blahut-Arimoto capacities.
+- **Lévy, finance, Monte Carlo.** CGMY for all `Y`, Hawkes MLE, exact-CIR Bates; Black-Karasinski PDE, hybrid rough Bergomi, out-of-sample/dual-bound LSM, predictor-corrector LMM; true Niederreiter nets with `t_value`, Sobol to 1111 dimensions, filtered historical VaR.
+- **Random matrices and numerics.** Tracy-Widom tails, complex/spiked/beta-Laguerre largest eigenvalues, general Jacobi, the rectangular complex hard edge, Haar eigenangle densities; adaptive BDF, 5th-order dense output, Milstein with Lévy areas, 2-D P1/P2 FE, Helmholtz/Neumann BEM, complex `logm`, robust Schur.
+- **Design, spatial, viz.** Plackett-Burman to 100, any-`k` Box-Behnken, Graeco-Latin 10/14/18, exact minimum-aberration search, exchange algorithms with efficiency bounds, Askey PCE, concentrated-likelihood kriging; `ObservationWindow`, exact edge corrections, LMC cokriging, space-time kriging, Palm likelihood; tooltips and interactive HTML, 3-D plots, measured text layout.
+- **Changed defaults** (old behaviour stays reachable): `BDF` adaptive when neither `h` nor `n_steps` is given; Bates `scheme="exact"`; LMM `scheme="pc"`; Niederreiter `construction="niederreiter"`; EP/VI algorithms; `gradient="auto"`; Fine-Gray sandwich variance; `risk_analysis` reports `std_error`; unknown `MixtureModel` families raise; CWT default scales are in samples; Lindley default `grid_size` 2^13.
+- **Housekeeping.** Python 3.14 joins the CI matrix, a `slow` marker enables `pytest -m "not slow"`, new guards cover banners, layering, `scipy.spatial`, docs and CI; ~69 bugs fixed (Probleme #133-201, #20 rewritten). The only remaining limitation is real-GPU validation of `cupy`; the PyPI release awaits the v0.20.5 tag.
+- **Version 0.20.5.**

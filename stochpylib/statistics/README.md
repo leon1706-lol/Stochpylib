@@ -78,32 +78,16 @@ module in the same scope.
   module's class, since `cmd_show` walks `stochpylib.__all__` in order and
   `statistics` is the only module exporting those names.
 
-## Known limitations
+## New in V0.20.5
 
-- `shapiro_wilk` is accurate for `3 <= n <= 5000` (Royston's polynomial
-  approximations are not calibrated outside that range) and raises above it.
-- `mann_whitney`/`wilcoxon`'s exact null distributions require no ties (or
-  zeros, for Wilcoxon) in the data and are computed via dynamic programming
-  over Python big integers — fast for the library's documented `n <= 50`
-  range, but not intended for much larger exact computations.
-- `ks_test`'s two-sample p-value uses the classical asymptotic (`N ->
-  infinity`) Kolmogorov formula (matching R's `ks.test` and this module's
-  own one-sample case exactly) rather than `scipy.stats.ks_2samp`'s more
-  refined finite-sample `kstwo` correction, which has no `scipy.special`
-  equivalent; the two converge for large samples and always agree on the
-  statistic itself.
-- `glm`'s IRLS is not guaranteed to converge for family/link combinations
-  outside each family's natural domain (e.g. `family="poisson",
-  link="identity"`) — `statsmodels` documents the same caveat for those
-  pairings. Use each family's canonical (or another domain-respecting) link
-  for guaranteed convergence.
-- `factor_analysis(method="ml")`'s BFGS optimizer, like `statsmodels`' own,
-  is not guaranteed to converge to the global optimum on ill-conditioned
-  correlation matrices (near-Heywood cases, communalities close to 1).
-- `MDS(method="smacof", metric=False)`'s non-metric fit (isotonic
-  regression inside stress majorization) can converge to a local optimum;
-  run with several `random_state` seeds and keep the lowest-stress result
-  for a production fit.
+- **Exact two-sample KS** (`ks_test(method="auto")`, n up to 10 000) and exact Mann-Whitney / Wilcoxon null distributions with ties and any n (float DP); `wilcoxon` honours `zero_method`.
+- **`shapiro_wilk`** beyond n = 5000 by Monte Carlo (`method="mc"`, `n_mc`, `random_state`).
+- **`glm`** step-halving (`converged_`, `n_iter_`), **`factor_analysis(n_starts=5)`** multi-start, and **`MDS(n_init=4)`** with a working non-metric fit.
+
+## Notes
+
+- A GLM whose maximum likelihood lies on the boundary of the parameter space has no interior MLE; the IRLS reports non-convergence rather than a spurious solution.
+- Maximum-likelihood factor analysis and non-metric MDS are multi-start local optimisers; `extras` report every start so a global optimum can be audited.
 
 Spec: vault `Modules/statistics.md` (private). Tests:
 `tests/statistics/tests.py`.

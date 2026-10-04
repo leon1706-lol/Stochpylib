@@ -4,13 +4,14 @@ and phase portraits.
 
 import numpy as np
 
-from stochpylib.viz._common import _as_1d, _durbin_levinson, _get_fig_ax
+from stochpylib.viz._common import _as_1d, _durbin_levinson, _get_fig_ax, _supports_tooltips
 from stochpylib._rng import as_generator as _rng
 
 __all__ = ["plot_process", "plot_acf", "plot_pacf", "plot_periodogram", "plot_spectrogram",
            "plot_wavelet", "plot_trajectory"]
 
 
+@_supports_tooltips
 def plot_process(paths, t=None, max_paths=50, band=(0.05, 0.95), ax=None, title=None,
                  color=None, label=None, random_state=None):
     """Sample paths of a stochastic process, with a mean line and quantile band when
@@ -63,6 +64,7 @@ def _acf_from_data(x, nlags):
     return acf
 
 
+@_supports_tooltips
 def plot_acf(x, nlags=None, alpha=0.05, ax=None, title=None, color=None):
     """Sample autocorrelation function with a Bartlett confidence band."""
     from stochpylib.statistics._common import _norm_ppf
@@ -91,6 +93,7 @@ def plot_acf(x, nlags=None, alpha=0.05, ax=None, title=None, color=None):
     return fig
 
 
+@_supports_tooltips
 def plot_pacf(x, nlags=None, alpha=0.05, ax=None, title=None, color=None):
     """Sample partial autocorrelation function (Durbin-Levinson) with a confidence band."""
     from stochpylib.statistics._common import _norm_ppf
@@ -114,6 +117,7 @@ def plot_pacf(x, nlags=None, alpha=0.05, ax=None, title=None, color=None):
     return fig
 
 
+@_supports_tooltips
 def plot_periodogram(x, fs=1.0, method="periodogram", log=True, nperseg=256, ax=None,
                      title=None, color=None):
     """Power spectrum of a series: raw periodogram or Welch-averaged."""
@@ -138,6 +142,7 @@ def plot_periodogram(x, fs=1.0, method="periodogram", log=True, nperseg=256, ax=
     return fig
 
 
+@_supports_tooltips
 def plot_spectrogram(x, fs=1.0, window_len=256, hop=128, db=True, ax=None, title=None):
     """Time-frequency magnitude via the short-time Fourier transform."""
     from stochpylib.timeseries.spectral import STFT
@@ -163,24 +168,33 @@ def plot_spectrogram(x, fs=1.0, window_len=256, hop=128, db=True, ax=None, title
     return fig
 
 
-def plot_wavelet(x, scales=None, fs=1.0, kind="cwt", ax=None, title=None):
-    """Continuous wavelet scalogram (Morlet), or stacked discrete-wavelet detail levels."""
+@_supports_tooltips
+def plot_wavelet(x, scales=None, fs=1.0, kind="cwt", ax=None, title=None, period=False, omega0=6.0):
+    """Continuous wavelet scalogram (Morlet), or stacked discrete-wavelet detail levels.
+
+    ``scales`` are in *samples* (as ``CWTTransform`` defines them); the scalogram's y axis is labelled in time
+    units, ``scale / fs``. ``period=True`` shows the equivalent Fourier period
+    ``4 pi s / (omega0 + sqrt(2 + omega0^2)) / fs`` instead (the Morlet's peak-frequency period)."""
     from stochpylib.timeseries.spectral import CWTTransform, DWTTransform
 
     fig, axes = _get_fig_ax(ax)
     x = _as_1d(x, "x")
     if kind == "cwt":
-        used_scales, coeffs = CWTTransform(x, scales=scales, fs=fs)
+        used_scales, coeffs = CWTTransform(x, scales=scales, fs=fs, omega0=omega0)
         power = np.abs(coeffs) ** 2
         t = np.arange(len(x)) / fs
+        periods = 4.0 * np.pi * used_scales / (omega0 + np.sqrt(2.0 + omega0 ** 2)) / fs
+        y_axis = periods if period else used_scales / fs
         axes.heatmap(power, x_edges=np.concatenate([t - 0.5 / fs, [t[-1] + 0.5 / fs]])
                      if len(t) > 1 else np.array([0.0, 1.0]),
-                     y_edges=np.concatenate([used_scales, [used_scales[-1] * 1.1]])
-                     if len(used_scales) > 1 else np.array([used_scales[0], used_scales[0] * 2]),
+                     y_edges=np.concatenate([y_axis, [y_axis[-1] * 1.1]])
+                     if len(y_axis) > 1 else np.array([y_axis[0], y_axis[0] * 2]),
                      cmap="viridis")
         axes.colorbar = {"cmap": "viridis", "vmin": float(power.min()), "vmax": float(power.max())}
-        axes.set(title=title, xlabel="time", ylabel="scale", yscale="log")
-        fig.data = {"scales": used_scales, "power": power}
+        axes.set(title=title, xlabel="time",
+                 ylabel="period [time units]" if period else "scale [samples / fs]", yscale="log")
+        fig.data = {"scales": used_scales, "scales_time": used_scales / fs, "periods": periods,
+                    "power": power}
         return fig
     if kind == "dwt":
         result = DWTTransform(x)
@@ -202,6 +216,7 @@ def plot_wavelet(x, scales=None, fs=1.0, kind="cwt", ax=None, title=None):
     raise ValueError("kind must be 'cwt' or 'dwt'")
 
 
+@_supports_tooltips
 def plot_trajectory(path, y=None, lag=None, markers=True, ax=None, title=None, color=None):
     """A 2-D trajectory, or a lag-``k`` phase portrait of a 1-D series."""
     fig, axes = _get_fig_ax(ax)

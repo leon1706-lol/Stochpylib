@@ -9,6 +9,7 @@ import math
 import numpy as np
 from scipy import optimize, special
 
+from stochpylib import _autodiff
 from stochpylib.statistics._common import (
     _as_1d, _chi2_ppf, _norm_cdf, _norm_ppf, _numeric_hessian, _numeric_jacobian, _rng,
 )
@@ -74,7 +75,9 @@ def MLE(model, data, x0=None, bounds=None):
 
     k = len(params)
     try:
-        H = _numeric_hessian(nll, params)
+        H = _autodiff.try_hessian(nll, params)
+        if H is None:
+            H = _numeric_hessian(nll, params)
         cov = np.linalg.inv(H)
         diag = np.diag(cov)
         se = np.sqrt(np.where(diag >= 0, diag, np.nan))
@@ -402,7 +405,9 @@ def delta_method(g, theta, cov, grad=None):
     theta = np.atleast_1d(np.asarray(theta, dtype=float))
     cov = np.atleast_2d(np.asarray(cov, dtype=float))
     if grad is None:
-        J = _numeric_jacobian(lambda t: np.atleast_1d(g(t)), theta)
+        J = _autodiff.try_jacobian(lambda t: np.atleast_1d(g(t)), theta)
+        if J is None:
+            J = _numeric_jacobian(lambda t: np.atleast_1d(g(t)), theta)
     else:
         J = np.atleast_2d(np.asarray(grad(theta), dtype=float))
     out_cov = J @ cov @ J.T

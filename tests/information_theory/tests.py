@@ -405,3 +405,135 @@ def test_interaction_information_xor_negative():
     zr = xr ^ yr
     ii = InteractionInformation().compute(zr, xr, yr)
     assert ii < 0
+
+def _coupled_pair(seed, n=3000, a=0.6, b=0.5):
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n)
+    y = np.zeros(n)
+    for t in range(1, n):
+        y[t] = b * y[t - 1] + a * x[t - 1] + 0.5 * rng.standard_normal()
+    return x, y, rng.standard_normal(n)
+
+
+def test_z_channel_capacity_matches_the_closed_form_and_blahut_arimoto():
+    for p in (0.1, 0.3, 0.5, 0.9):
+        closed = ChannelCapacity("Z", crossover_prob=p).fit()
+        bam = ChannelCapacity("matrix", channel_matrix=[[1.0, 0.0], [p, 1.0 - p]]).fit()
+        assert closed.capacity_ == pytest.approx(np.log2(1 + (1 - p) * p ** (p / (1 - p))), abs=1e-12)
+        assert bam.capacity_ == pytest.approx(closed.capacity_, abs=1e-9)
+        np.testing.assert_allclose(bam.input_distribution_, closed.input_distribution_, atol=1e-5)
+    assert ChannelCapacity.compute("Z", crossover_prob=0.1) == pytest.approx(0.7628, abs=1e-3)
+
+
+def test_blahut_arimoto_reproduces_bsc_bec_and_a_symmetric_ternary_channel():
+    p = 0.11
+    h = -p * np.log2(p) - (1 - p) * np.log2(1 - p)
+    bsc = ChannelCapacity("matrix", channel_matrix=[[1 - p, p], [p, 1 - p]]).fit().capacity_
+    assert bsc == pytest.approx(1 - h, abs=1e-10)
+    e = 0.3
+    bec = ChannelCapacity("matrix", channel_matrix=[[1 - e, 0.0, e], [0.0, 1 - e, e]]).fit().capacity_
+    assert bec == pytest.approx(1 - e, abs=1e-10)
+    q = 0.2
+    sym = np.full((3, 3), q / 2) + np.eye(3) * (1 - q - q / 2)
+    sym = sym / sym.sum(axis=1, keepdims=True)
+    row = sym[0]
+    expect = np.log2(3) + np.sum(row * np.log2(row))
+    assert ChannelCapacity("matrix", channel_matrix=sym).fit().capacity_ == pytest.approx(expect, abs=1e-9)
+    with pytest.raises(ValueError):
+        ChannelCapacity("matrix").fit()
+    with pytest.raises(ValueError):
+        ChannelCapacity("matrix", channel_matrix=[[0.5, 0.2], [0.1, 0.9]]).fit()
+
+
+def test_multi_information_of_independent_three_state_columns_is_near_zero():
+    rng = np.random.default_rng(12)
+    cols = [rng.integers(0, 3, 3000) for _ in range(3)]
+    assert MultiInformation().fit(*cols).result_ < 0.02
+    x = rng.integers(0, 3, 3000)
+    assert MultiInformation().fit(x, x, rng.integers(0, 3, 3000)).result_ == pytest.approx(
+        np.log2(3), abs=0.03)
+
+
+@pytest.mark.slow
+
+
+def test_knn_differential_entropy_matches_gaussian_closed_forms_and_beats_the_histogram_at_small_n():
+    rng = np.random.default_rng(13)
+    truth = 0.5 * np.log2(2 * np.pi * np.e)
+    reps_knn = [DifferentialEntropy(method="knn").fit(rng.standard_normal(4000)).result_ for _ in range(40)]
+    se = np.std(reps_knn, ddof=1) / np.sqrt(len(reps_knn))
+    assert abs(np.mean(reps_knn) - truth) < 3 * se + 1e-3
+    cov = np.array([[1.0, 0.6], [0.6, 1.0]])
+    t2 = 0.5 * np.log2((2 * np.pi * np.e) ** 2 * np.linalg.det(cov))
+    reps2 = [DifferentialEntropy(method="knn").fit(rng.multivariate_normal([0, 0], cov, 2000)).result_
+             for _ in range(30)]
+    assert abs(np.mean(reps2) - t2) < 3 * np.std(reps2, ddof=1) / np.sqrt(len(reps2)) + 2e-3
+    err_knn = np.mean([abs(DifferentialEntropy(method="knn").fit(s).result_ - truth)
+                       for s in (rng.standard_normal(200) for _ in range(40))])
+    err_hist = np.mean([abs(DifferentialEntropy(n_bins=50).fit(s).result_ - truth)
+                        for s in (rng.standard_normal(200) for _ in range(40))])
+    assert err_knn < err_hist
+    with pytest.raises(ValueError):
+        DifferentialEntropy(method="bogus")
+
+
+def test_neighbors_knn_and_count_within_match_brute_force():
+    from stochpylib import _neighbors
+    rng = np.random.default_rng(14)
+    X = rng.standard_normal((120, 3))
+    d, idx = _neighbors.knn(X, 4)
+    full = np.sqrt(((X[:, None, :] - X[None, :, :]) ** 2).sum(axis=2))
+    np.fill_diagonal(full, np.inf)
+    np.testing.assert_allclose(d, np.sort(full, axis=1)[:, :4], atol=1e-12)
+    dc, _ = _neighbors.knn(X, 3, metric="chebyshev")
+    fc = np.abs(X[:, None, :] - X[None, :, :]).max(axis=2)
+    np.fill_diagonal(fc, np.inf)
+    np.testing.assert_allclose(dc, np.sort(fc, axis=1)[:, :3], atol=1e-12)
+    cnt = _neighbors.count_within(X, 0.8)
+    np.testing.assert_array_equal(cnt, (full < 0.8).sum(axis=1))
+
+
+@pytest.mark.parametrize("method", ["binned", "ksg"])
+def test_transfer_entropy_surrogate_correction_detects_coupling_and_not_independence(method):
+    x, y, u = _coupled_pair(20, n=3000 if method == "binned" else 700)
+    kw = dict(method=method, n_bins=6, n_shuffles=30 if method == "binned" else 24, random_state=1)
+    coupled = TransferEntropy(**kw).fit(x, y)
+    indep = TransferEntropy(**kw).fit(u, y)
+    reverse = TransferEntropy(method=method, n_bins=6).fit(y, x)
+    assert coupled.pvalue_ < 0.05 and coupled.result_ > 0.05
+    assert abs(indep.result_) < 0.03 and indep.pvalue_ > 0.05
+    assert coupled.result_ > reverse.result_
+    assert coupled.raw_ == pytest.approx(coupled.result_ + coupled.bias_)
+
+
+def test_transfer_entropy_ksg_matches_the_gaussian_closed_form():
+    rng = np.random.default_rng(21)
+    n, a, noise = 3000, 0.8, 0.6
+    x = rng.standard_normal(n)
+    y = np.zeros(n)
+    for t in range(1, n):
+        y[t] = a * x[t - 1] + noise * rng.standard_normal()
+    te = TransferEntropy(method="ksg", k=5).fit(x, y).result_
+    # I(Y_{t+1}; X_t | Y_t) for y_{t+1} = a x_t + noise: 0.5 log2(1 + a^2 / noise^2) (y_t is independent noise)
+    assert te == pytest.approx(0.5 * np.log2(1 + a ** 2 / noise ** 2), abs=0.08)
+
+
+def test_transfer_entropy_equal_frequency_binning_and_validation():
+    x, y, _ = _coupled_pair(22, n=2000)
+    te = TransferEntropy(n_bins=6, binning="equal_frequency").fit(x, y)
+    assert te.result_ > 0.05
+    with pytest.raises(ValueError):
+        TransferEntropy(binning="bogus")
+    with pytest.raises(ValueError):
+        TransferEntropy(method="bogus")
+
+
+def test_directed_information_orders_the_coupled_pair_and_is_near_zero_for_independent_series():
+    from stochpylib.information_theory import DirectedInformation
+    x, y, u = _coupled_pair(23, n=6000, a=0.9, b=0.3)
+    forward = DirectedInformation(lag=2).fit(x, y)
+    backward = DirectedInformation(lag=2).fit(y, x)
+    null = DirectedInformation(lag=2).fit(u, y)
+    assert forward.result_ > 0.1 and forward.result_ > 4 * backward.result_
+    assert null.result_ < 0.02
+    assert forward.total_ == pytest.approx(forward.result_ * (len(x) - 2))

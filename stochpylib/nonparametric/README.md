@@ -89,33 +89,16 @@ than defining new result types.
   weight before solving the per-point LP — exact for a huge bandwidth (nothing is below
   threshold) and a bounded-cost approximation otherwise.
 
-## Known limitations
+## New in V0.20.5
 
-- **`NearestNeighborDensity`'s raw k-NN estimate does not integrate to 1** over an
-  unbounded support; `pdf`/`cdf`/moments operate on a truncated-and-renormalized version
-  (support padded 3 sample standard deviations beyond the data range). Pointwise bias
-  near the mode is higher than for kernel methods at comparable `k`; use the default
-  contract methods for shape/tail behavior, not exact pointwise density values.
-- **`LogsplineEstimator` has no knot-deletion search** — a fixed, evenly-spaced knot count
-  (`n_knots`), unlike the adaptive-knot-selection Kooperberg-Stone algorithm.
-- **`AndersenDarling` with a fully-specified reference distribution** (a `Distribution`
-  instance or callable CDF, as opposed to `dist="norm"`/`"expon"`) uses an *approximate*
-  p-value from the case-0 asymptotic critical-value table (D'Agostino & Stephens 1986,
-  Table 4.2) via log-linear interpolation, not an exact closed-form p-value.
-- **`CramerVonMises`'s one-sample p-value is the asymptotic (`n -> infinity`) null
-  distribution**, not `scipy.stats.cramervonmises`'s finite-sample correction term — the
-  statistic itself matches exactly; the two p-values agree closely for moderate/large `n`
-  (the same documented asymptotic-vs-finite-sample deviation as `statistics.ks_test`).
-- **`RankCorrelation(method="gamma")`'s tie handling is the simplified convention**
-  (pairs tied on both variables are double-subtracted from the pair count) — exact for
-  continuous (tie-free) data, an approximation otherwise.
-- **`QuantileRegression`'s `"local"` method is O(active points) per query, no
-  tree-based neighbor search** — the relative-weight truncation keeps per-query cost
-  bounded for typical bandwidths, but a bandwidth comparable to the data's whole range
-  still includes most points in every local LP.
-- **`GPR_Nonparametric` is a thin facade, not a distinct algorithm** — it reuses
-  `gaussian_processes.GPRegression` verbatim (see that module's own known limitations,
-  e.g. no autodiff-based hyperparameter gradients).
+- **Exact p-values**: `AndersenDarling` (Marsaglia & Marsaglia 2004 for a fully specified reference) and `CramerVonMises` (the finite-`n` distribution); `RankCorrelation(method="gamma")` uses exact pair counts.
+- **`LogsplineEstimator(knots="adaptive")`**: Kooperberg-Stone stepwise knot deletion with BIC (`n_knots_`, `bic_path_`, `converged_`).
+- **Local estimators** (`LocalPolynomialReg`, `QuantileRegression(method="local")`) restrict each query to a sorted kernel window (`n_kernel_evals_`), and `GPR_Nonparametric` no longer double-counts noise.
+
+## Notes
+
+- A raw k-NN density does not integrate to 1; `NearestNeighborDensity` truncates (and renormalises) to its support and is zero outside it.
+- `GPR_Nonparametric` is a facade over `gaussian_processes.GPRegression`; hyperparameter gradients and noise optimisation come from there.
 
 Spec: vault `Modules/nonparametric.md` (private). Tests: `tests/nonparametric/tests.py`
 (oracles: `scipy.stats`, `statsmodels`, `scipy.optimize`/`scipy.interpolate`, brute-force

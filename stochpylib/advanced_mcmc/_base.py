@@ -2,13 +2,14 @@
 
 Every sampler subclasses :class:`MCMCSampler`, which owns chain bookkeeping (warmup,
 thinning, multiple chains) and delegates the actual transition kernel to a ``_step``
-hook. Every target log-density is wrapped in :class:`LogDensity`, which supplies a
-finite-difference gradient/Hessian fallback when no analytic one is given -- the library
-has no autodiff, so gradient-based samplers work either way.
+hook. Every target log-density is wrapped in :class:`LogDensity`, which supplies exact native
+autodiff gradients/Hessians when no analytic ones are given, falling back to finite
+differences for functions the autodiff engine cannot trace.
 """
 
 import numpy as np
 
+from stochpylib import _autodiff
 from stochpylib.advanced_mcmc._common import (
     _broadcast_init,
     _numeric_grad,
@@ -24,15 +25,19 @@ class LogDensity:
     """Callable log-density target with an optional analytic gradient/Hessian.
 
     ``log_prob(theta) -> float``. ``grad(theta) -> (dim,)`` uses ``grad_log_prob`` when
-    given, otherwise a central finite difference of ``log_prob`` with step ``fd_eps``.
-    ``hessian(theta)`` uses an analytic ``hessian`` callable when given, otherwise a
-    finite difference of ``grad`` (cheaper than differencing ``log_prob`` twice) if a
-    gradient is available, else a finite difference of ``log_prob`` itself. Values that
-    are NaN or ``+inf`` are mapped to ``-inf`` so samplers can treat any invalid point as
-    zero density without special-casing. ``n_evals``/``n_grad_evals`` count calls.
+    given, otherwise exact native autodiff of ``log_prob`` (``gradient="auto"``, the default),
+    otherwise a central finite difference with step ``fd_eps``. ``gradient="fd"`` forces finite
+    differences and ``gradient="autodiff"`` raises if ``log_prob`` cannot be traced.
+    ``hessian(theta)`` uses an analytic ``hessian`` callable when given, otherwise autodiff, then
+    a finite difference of ``grad`` (cheaper than differencing ``log_prob`` twice) if a gradient
+    is available, else a finite difference of ``log_prob`` itself. ``gradient_method_`` /
+    ``hessian_method_`` record which route ran. Values that are NaN or ``+inf`` are mapped to
+    ``-inf`` so samplers can treat any invalid point as zero density without special-casing.
+    ``n_evals``/``n_grad_evals`` count calls.
     """
 
-    def __init__(self, log_prob, grad_log_prob=None, hessian=None, fd_eps=1e-6, args=()):
+    def __init__(self, log_prob, grad_log_prob=None, hessian=None, fd_eps=1e-6, args=(),
+                 gradient=None):
         if isinstance(log_prob, LogDensity):
             other = log_prob
             log_prob = other.log_prob
@@ -40,11 +45,19 @@ class LogDensity:
             hessian = other._hessian_fn if hessian is None else hessian
             fd_eps = other.fd_eps
             args = other.args
+            gradient = other.gradient if gradient is None else gradient
+        gradient = "auto" if gradient is None else gradient
+        if gradient not in ("auto", "fd", "autodiff"):
+            raise ValueError("gradient must be 'auto', 'fd' or 'autodiff'")
         self.log_prob = log_prob
         self.grad_log_prob = grad_log_prob
         self._hessian_fn = hessian
         self.fd_eps = float(fd_eps)
         self.args = tuple(args)
+        self.gradient = gradient
+        self._ad_ok = None
+        self.gradient_method_ = None
+        self.hessian_method_ = None
         self.n_evals = 0
         self.n_grad_evals = 0
 
@@ -63,11 +76,29 @@ class LogDensity:
     def has_gradient(self):
         return self.grad_log_prob is not None
 
+    def _autodiff(self, thunk):
+        """Run an autodiff thunk; ``None`` means fall back to finite differences."""
+        if self.gradient == "fd" or self._ad_ok is False:
+            return None
+        if self.gradient == "autodiff":
+            return thunk()
+        status, res = _autodiff.autodiff_status(thunk)
+        if status == "unsupported":
+            self._ad_ok = False
+        return res if status == "ok" else None
+
     def grad(self, theta):
         theta = np.asarray(theta, dtype=float)
         self.n_grad_evals += 1
         if self.grad_log_prob is not None:
+            self.gradient_method_ = "analytic"
             return np.asarray(self.grad_log_prob(theta, *self.args), dtype=float)
+        res = self._autodiff(lambda: _autodiff.value_and_grad(self.log_prob, theta, *self.args))
+        if res is not None and np.all(np.isfinite(res[1])):
+            self._ad_ok = True
+            self.gradient_method_ = "autodiff"
+            return res[1]
+        self.gradient_method_ = "finite-difference"
         return _numeric_grad(self.__call__, theta, self.fd_eps)
 
     def value_and_grad(self, theta):
@@ -76,7 +107,14 @@ class LogDensity:
     def hessian(self, theta):
         theta = np.asarray(theta, dtype=float)
         if self._hessian_fn is not None:
+            self.hessian_method_ = "analytic"
             return np.asarray(self._hessian_fn(theta, *self.args), dtype=float)
+        H = self._autodiff(lambda: _autodiff.hessian(self.log_prob, theta, *self.args))
+        if H is not None and np.all(np.isfinite(H)):
+            self._ad_ok = True
+            self.hessian_method_ = "autodiff"
+            return H
+        self.hessian_method_ = "finite-difference"
         if self.grad_log_prob is not None:
             return _numeric_hessian_of_grad(self.grad, theta, self.fd_eps * 10)
         return _numeric_hessian(self.__call__, theta, max(self.fd_eps * 100, 1e-4))
@@ -121,8 +159,8 @@ def _numeric_hessian_of_grad(grad_fn, x, eps):
 def _run_chain_worker(sampler, init, r, d):
     """Module-level (hence picklable, unlike a closure) worker for
     ``MCMCSampler.sample(..., n_jobs=)``'s ``backend="process"`` path."""
-    draws, logps, acc_rate = sampler._run_chain(init, r, d)
-    return draws, logps, acc_rate, sampler
+    draws, logps, acc_rate, stats = sampler._run_chain(init, r, d)
+    return draws, logps, acc_rate, stats, sampler
 
 
 class MCMCSampler:
@@ -134,12 +172,14 @@ class MCMCSampler:
     ``n_warmup`` adaptation-only iterations per chain (discarded), then ``n_samples``
     kept iterations (every ``thin``-th accepted into ``chains_``), one chain at a time
     with independent child RNGs so multi-chain runs are reproducible and embarrassingly
-    parallel in spirit.
+    parallel in spirit. Per-chain diagnostics (divergences, NUTS tree depths) travel through the
+    ``_chain_stats``/``_merge_chain_stats`` hooks, so they are identical whether chains run
+    serially or on workers.
     """
 
     def __init__(self, log_prob, n_samples=1000, n_warmup=None, n_chains=1, thin=1,
-                 grad_log_prob=None):
-        self.target = LogDensity(log_prob, grad_log_prob)
+                 grad_log_prob=None, hessian=None, gradient=None):
+        self.target = LogDensity(log_prob, grad_log_prob, hessian=hessian, gradient=gradient)
         self.n_samples = int(n_samples)
         if self.n_samples < 1:
             raise ValueError("n_samples must be >= 1")
@@ -162,12 +202,19 @@ class MCMCSampler:
     def _end_warmup(self):
         pass
 
+    def _chain_stats(self):
+        """Per-chain diagnostics collected after a chain finishes; merged by ``_merge_chain_stats``."""
+        return {}
+
+    def _merge_chain_stats(self, stats):
+        """Combine the per-chain ``_chain_stats`` dicts (in chain order) into sampler attributes."""
+
     def _step(self, state, rng, adapt):
         raise NotImplementedError
 
     def _run_chain(self, init, rng, dim):
         """Run one full chain (warmup + kept draws) and return
-        ``(draws, logps, acceptance_rate)``. Split out of :meth:`sample` so it
+        ``(draws, logps, acceptance_rate, chain_stats)``. Split out of :meth:`sample` so it
         can run either inline (serial) or on a worker (``n_jobs=``)."""
         state = self._init_state(init, rng)
         if not np.isfinite(state["logp"]):
@@ -186,7 +233,7 @@ class MCMCSampler:
             if (i + 1) % self.thin == 0:
                 draws[i // self.thin] = state["theta"]
                 logps[i // self.thin] = state["logp"]
-        return draws, logps, n_acc / n_total
+        return draws, logps, n_acc / n_total, self._chain_stats()
 
     def sample(self, theta_init, random_state=None, n_jobs=None, backend="thread"):
         """Run every chain and set ``chains_``/``log_probs_``/``acceptance_rates_``.
@@ -212,10 +259,10 @@ class MCMCSampler:
 
             tasks = [(copy.deepcopy(self), inits[c], rngs[c], dim) for c in range(self.n_chains)]
             raw = execute(_run_chain_worker, tasks, n_jobs=n_jobs, backend=backend)
-            results = [(d, l, a) for d, l, a, _ in raw]
+            results = [(d, l, a, st) for d, l, a, st, _ in raw]
             # Match the serial path: `self` ends with the last chain's adaptation state, read from
             # the sampler each worker mutated.
-            last_sampler = raw[-1][3]
+            last_sampler = raw[-1][4]
             for key, value in last_sampler.__dict__.items():
                 if key != "target":
                     self.__dict__[key] = value
@@ -228,6 +275,8 @@ class MCMCSampler:
         self.acceptance_rates_ = acc
         self.acceptance_rate_ = float(acc.mean())
         self.dim_ = dim
+        self.chain_stats_ = [r[3] for r in results]
+        self._merge_chain_stats(self.chain_stats_)
         return self
 
     def get_chains(self):

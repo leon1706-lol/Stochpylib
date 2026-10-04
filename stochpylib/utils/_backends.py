@@ -7,9 +7,11 @@ actually needs one of these packages; ``stochpylib.utils`` itself, and every
 other module in the library, stays importable with none of them installed.
 """
 
+import contextlib
 import functools
 import importlib
 import importlib.util
+import numpy as _np
 
 __all__ = []
 
@@ -49,7 +51,7 @@ def available_backends():
     return out
 
 
-# name -> (torch class name, {torch kwarg: fn(dist) -> python float/int})
+# name -> (torch class name, {torch kwarg: fn(dist) -> float or array})
 _TORCH_DIST_MAP = {
     "Normal": ("Normal", {"loc": lambda d: d.mu, "scale": lambda d: d.sigma}),
     "Exponential": ("Exponential", {"rate": lambda d: d.rate}),
@@ -63,20 +65,76 @@ _TORCH_DIST_MAP = {
     "Poisson": ("Poisson", {"rate": lambda d: d.lam}),
     "Bernoulli": ("Bernoulli", {"probs": lambda d: d.p}),
     "Binomial": ("Binomial", {"total_count": lambda d: d.n, "probs": lambda d: d.p}),
+    "Chi2": ("Chi2", {"df": lambda d: d.df}),
+    "F": ("FisherSnedecor", {"df1": lambda d: d.d1, "df2": lambda d: d.d2}),
+    "Weibull": ("Weibull", {"scale": lambda d: d.scale, "concentration": lambda d: d.shape}),
+    "Gumbel": ("Gumbel", {"loc": lambda d: d.loc, "scale": lambda d: d.scale}),
+    "Pareto": ("Pareto", {"scale": lambda d: d.xm, "alpha": lambda d: d.alpha}),
+    "Kumaraswamy": ("Kumaraswamy", {"concentration1": lambda d: d.a,
+                                    "concentration0": lambda d: d.b}),
+    "VonMises": ("VonMises", {"loc": lambda d: d.mu, "concentration": lambda d: d.kappa}),
+    "NegBinomial": ("NegativeBinomial", {"total_count": lambda d: d.r,
+                                         "probs": lambda d: 1.0 - d.p}),
+    "Dirichlet": ("Dirichlet", {"concentration": lambda d: d.alpha}),
+    "MultivariateNormal": ("MultivariateNormal", {"loc": lambda d: d.mean_vec,
+                                                  "covariance_matrix": lambda d: d.cov_matrix}),
 }
 
 
+def _mapped_name(dist, mapping):
+    """First class name along ``dist``'s MRO present in ``mapping`` (so subclasses work)."""
+    for klass in type(dist).__mro__:
+        if klass.__name__ in mapping:
+            return klass.__name__
+    return None
+
+
+def _numpy_logpdf(dist, x):
+    x = _np.asarray(x, dtype=float)
+    if getattr(dist, "is_discrete", False):
+        vals = dist.pmf(x)
+    else:
+        vals = dist.pdf(x)
+    with _np.errstate(divide="ignore"):
+        return _np.log(_np.asarray(vals, dtype=float))
+
+
+def _generic_torch_distribution(torch, dist, device, dtype):
+    """``torch.distributions.Distribution`` delegating to a stochpylib distribution through
+    numpy (``log_prob``/``sample`` work; no autograd through the density)."""
+    from torch.distributions import Distribution as TorchDistribution
+
+    class _Wrapped(TorchDistribution):
+        arg_constraints = {}
+        has_rsample = False
+
+        def __init__(self):
+            super().__init__(validate_args=False)
+
+        def log_prob(self, value):
+            arr = value.detach().cpu().numpy()
+            return torch.as_tensor(_numpy_logpdf(dist, arr), device=device, dtype=dtype)
+
+        def sample(self, sample_shape=torch.Size()):
+            size = int(_np.prod(sample_shape)) if len(sample_shape) else 1
+            draws = _np.asarray(dist.rvs(size), dtype=float).reshape(tuple(sample_shape))
+            return torch.as_tensor(draws, device=device, dtype=dtype)
+
+    return _Wrapped()
+
+
 def torch_distribution(dist, device, dtype):
-    """A native ``torch.distributions`` object for a stochpylib ``Distribution``."""
+    """A native ``torch.distributions`` object for a stochpylib ``Distribution`` (subclasses of
+    a mapped class included); any other distribution gets a numpy-backed wrapper."""
     torch = import_backend("torch")
-    name = type(dist).__name__
-    if name not in _TORCH_DIST_MAP:
-        raise TypeError(
-            f"torch_interface: no torch.distributions mapping for {name!r}; "
-            f"supported: {sorted(_TORCH_DIST_MAP)}")
+    name = _mapped_name(dist, _TORCH_DIST_MAP)
+    if name is None:
+        return _generic_torch_distribution(torch, dist, device, dtype)
     torch_name, kwarg_fns = _TORCH_DIST_MAP[name]
-    cls = getattr(torch.distributions, torch_name)
-    kwargs = {k: torch.tensor(float(fn(dist)), device=device, dtype=dtype)
+    cls = getattr(torch.distributions, torch_name, None)
+    if cls is None:
+        return _generic_torch_distribution(torch, dist, device, dtype)
+    kwargs = {k: torch.tensor(_np.asarray(fn(dist), dtype=float), device=device, dtype=dtype)
               for k, fn in kwarg_fns.items()}
     return cls(**kwargs)
 
@@ -108,32 +166,45 @@ class TorchAutodiffLogDensity:
         return t.grad.detach().cpu().numpy().astype(float)
 
 
-def jax_enable_x64():
-    """Enable jax float64 globally (jax defaults to float32). Documented global
-    side effect -- called once from every ``jax_interface``/``JIT_compile`` entry
-    point that touches jax."""
+def jax_module():
+    """The imported ``jax`` module (no configuration side effects)."""
+    return import_backend("jax")
+
+
+def jax_x64():
+    """Context manager running a block in float64 (jax defaults to float32) and restoring the
+    previous setting afterwards, via ``jax.enable_x64`` / ``jax.experimental.enable_x64``. On a
+    jax too old to scope it, x64 is switched on globally for the process (documented fallback)."""
     jax = import_backend("jax")
+    scoped = getattr(jax, "enable_x64", None)
+    if scoped is None:
+        try:
+            from jax.experimental import enable_x64 as scoped
+        except ImportError:
+            scoped = None
+    if scoped is not None:
+        return scoped(True)
     jax.config.update("jax_enable_x64", True)
-    return jax
+    return contextlib.nullcontext()
 
 
 def jax_numpy():
     """``jax.numpy``, imported here so no other file needs a raw ``jax`` import."""
-    jax_enable_x64()
+    import_backend("jax")
     import jax.numpy as jnp
     return jnp
 
 
 def jax_scipy_stats():
     """``jax.scipy.stats`` (jax's own reimplementation, not ``scipy.stats``)."""
-    jax_enable_x64()
+    import_backend("jax")
     import jax.scipy.stats as jsp
     return jsp
 
 
 def jax_key(random_state):
     """A ``jax.random`` PRNGKey derived from a stochpylib ``random_state=``."""
-    jax = jax_enable_x64()
+    jax = import_backend("jax")
     from stochpylib import _rng
 
     seed = int(_rng.as_generator(random_state).integers(0, 2 ** 31 - 1))
@@ -141,10 +212,11 @@ def jax_key(random_state):
 
 
 class JaxAutodiffLogDensity:
-    """Same contract as :class:`TorchAutodiffLogDensity`, backed by ``jax.grad``."""
+    """Same contract as :class:`TorchAutodiffLogDensity`, backed by ``jax.grad``; every call runs
+    in a scoped float64 context."""
 
     def __init__(self, fn):
-        jax = jax_enable_x64()
+        jax = import_backend("jax")
         import jax.numpy as jnp
 
         self._jax = jax
@@ -153,12 +225,13 @@ class JaxAutodiffLogDensity:
         self._grad_fn = jax.grad(fn)
 
     def __call__(self, x):
-        return float(self._fn(self._jnp.asarray(x)))
+        with jax_x64():
+            return float(self._fn(self._jnp.asarray(x, dtype=self._jnp.float64)))
 
     def grad(self, x):
-        import numpy as np
-
-        return np.asarray(self._grad_fn(self._jnp.asarray(x)), dtype=float)
+        with jax_x64():
+            return _np.asarray(self._grad_fn(self._jnp.asarray(x, dtype=self._jnp.float64)),
+                               dtype=float)
 
 
 def cupy_has_device():

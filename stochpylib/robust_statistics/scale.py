@@ -18,6 +18,36 @@ from stochpylib.robust_statistics._common import (
 __all__ = ["MedianAbsoluteDeviation", "Qn_Estimator", "Sn_Estimator", "RobustStd", "IQR_Scale"]
 
 
+def _sn_himedians(x):
+    """``himed_j |x_i - x_j|`` for every ``i`` of a sorted sample in O(n log n).
+
+    For row ``i`` the distances are ``{0} U L U R`` with ``L_k = x_i - x_{i-k}`` and
+    ``R_k = x_{i+k} - x_i`` (both non-decreasing), so the element of 0-based rank ``n // 2`` is the
+    ``(n // 2 - 1)``-th of the union of two sorted arrays; all rows run one vectorised binary
+    search for how many elements the left array contributes.
+    """
+    n = len(x)
+    t = n // 2 - 1
+    i = np.arange(n)
+    lo = np.maximum(0, t + 1 - (n - 1 - i))
+    hi = np.minimum(i, t + 1)
+    for _ in range(int(np.ceil(np.log2(n + 1))) + 2):
+        active = lo < hi
+        if not active.any():
+            break
+        mid = (lo + hi) // 2
+        d1 = t - mid
+        a_val = x[i] - x[np.clip(i - 1 - mid, 0, n - 1)]
+        b_val = x[np.clip(i + 1 + d1, 0, n - 1)] - x[i]
+        ok = (mid >= i) | (d1 < 0) | (b_val <= a_val)
+        hi = np.where(active & ok, mid, hi)
+        lo = np.where(active & ~ok, mid + 1, lo)
+    c = lo
+    left = np.where(c > 0, x[i] - x[np.clip(i - c, 0, n - 1)], -np.inf)
+    right = np.where(t - c >= 0, x[np.clip(i + 1 + t - c, 0, n - 1)] - x[i], -np.inf)
+    return np.maximum(left, right)
+
+
 def _bootstrap_se(x, statistic, n_boot, random_state):
     if n_boot is None or n_boot <= 0:
         return float("nan"), None
@@ -107,7 +137,8 @@ class Qn_Estimator(RobustEstimator):
 class Sn_Estimator(RobustEstimator):
     """Rousseeuw & Croux (1993) Sn scale: ``1.1926 * lomed_i himed_j |x_i -
     x_j|`` -- 50% breakdown, ~58% Gaussian efficiency, O(n log n) in
-    principle (implemented here as O(n^2), row-chunked)."""
+    practice (vectorised binary-search selection); ``chunk`` is accepted for backward
+    compatibility and unused."""
 
     method = "Sn"
 
@@ -121,11 +152,7 @@ class Sn_Estimator(RobustEstimator):
         n = len(x)
         if n < 2:
             return 0.0
-        himeds = np.empty(n)
-        for start in range(0, n, self.chunk):
-            block = x[start:start + self.chunk]
-            diffs = np.abs(block[:, None] - x[None, :])
-            himeds[start:start + len(block)] = np.sort(diffs, axis=1)[:, n // 2]
+        himeds = _sn_himedians(np.sort(np.asarray(x, dtype=float)))
         s = _lomed(himeds)
         return _SN_CONST * s if self.normal else s
 

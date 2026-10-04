@@ -81,31 +81,18 @@ duplicating it; expectation propagation's moment matching delegates to
   components by their mean each draw (`relabel="order"`, the default) — a documented
   heuristic, not a guarantee, and turned off with `relabel=None`.
 
-## Known limitations
+## New in V0.20.5
 
-- **The `gamma` conjugate family (known shape, unknown rate) has no library predictive
-  distribution** — the compound-gamma posterior predictive isn't one of the library's 47
-  distributions; `ConjugateFamily("gamma").predictive(...)` returns `None`.
-- **`EP_Posterior` covers Gaussian-prior, single linear-projection (`a_i^T theta`) sites**
-  — a good fit for GLM-style models (as `BayesianLogistic(method="ep")` uses it) but not
-  a general factor-graph EP.
-- **`MixtureModel`/`DirichletProcess` cover gaussian (any dimension) and 1-D poisson
-  families only.**
-- **`BayesianNetwork` is discrete-only** (categorical CPTs); variable elimination uses a
-  simple left-to-right elimination order, not a min-degree/min-fill heuristic, so very
-  wide networks may be slow.
-- **`HierarchicalModel` is a two-level normal-normal hierarchy only** — no
-  non-normal likelihoods or additional levels.
-- **`evidence(method="grid")`/`posterior(method="grid")` are limited to dim <= 2** (a
-  dense tensor grid stops being practical beyond that); higher dimensions need
-  `"laplace"`, `"vi"`, `"importance"`, `"smc"`, or `"mcmc"`.
-- **VI's reported evidence is the ELBO**, a lower bound on the true log evidence, not an
-  estimate of it (`extras["evidence_is_lower_bound"] = True`).
-- **No autodiff.** Gradients/Hessians come from `advanced_mcmc.LogDensity`, which uses
-  an analytic callable when given and otherwise falls back to finite differences.
-- **`DirichletProcess.fit`/`MixtureModel.fit` are pure-Python Gibbs samplers** (an O(n)
-  Python loop per sweep) — fine for the hundreds-of-points scale typical of these
-  examples, slow much beyond a few thousand.
+- **`ConjugateFamily("gamma").predictive(...)`** returns the compound-gamma (beta-prime) predictive; `MixtureModel` covers gaussian, Poisson, Bernoulli and exponential families and `DirichletProcess(family=...)` gaussian/Poisson/Bernoulli.
+- **`EP_Posterior`** accepts vector (q x d) sites via Gauss-Hermite tilted moments; **`BayesianNetwork`** uses min-fill elimination and supports linear-Gaussian and conditional-linear-Gaussian nodes.
+- **`HierarchicalModel(likelihood="normal"|"poisson"|"binomial", levels=2|3)`** and grid posteriors up to 3 dimensions plus `method="sparse_grid"` (Smolyak / Gauss-Hermite) up to 10.
+- **`evidence(method="vi"|"mcmc")`**: VI reports the ELBO plus an IWAE estimate (`extras["iw_evidence"]`), `mcmc` uses bridge sampling; `MFVariational(grad_log_prob=)` forwards gradients (autodiff by default).
+
+## Notes
+
+- `EP_Posterior` is moment matching on a fixed factorisation (Gaussian prior, per-site projections), not a general factor-graph EP.
+- The VI evidence is a lower bound; `iw_evidence` tightens it but remains a stochastic estimate.
+- The Gibbs samplers for `MixtureModel`/`DirichletProcess` are vectorised / incremental but still Python-level over sweeps; they are intended for hundreds to a few thousand points.
 
 Spec: vault `Modules/bayesian.md` (private). Tests: `tests/bayesian/tests.py` (oracles)
 and `tests/bayesian/e2e.py` (API sweep).

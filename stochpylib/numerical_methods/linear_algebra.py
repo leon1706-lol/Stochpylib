@@ -8,6 +8,8 @@ attributes. Native algorithms are the default; ``method='numpy'`` (where offered
 ``scipy.linalg`` as an independent oracle.
 """
 
+import warnings
+
 import numpy as np
 
 from stochpylib.numerical_methods._common import _hessenberg, _householder_vector
@@ -117,12 +119,16 @@ class MatrixLogarithm:
     """``log(A)`` (principal branch) via inverse scaling-and-squaring (Denman-Beavers
     square roots + a Gauss-Legendre partial-fraction Pade evaluation of ``log(I+X)``),
     or an eigendecomposition fallback for symmetric positive-definite ``A``.
+
+    A real matrix with negative real eigenvalues has a *complex* principal logarithm
+    (``log(-r) = ln r + i pi``); ``compute(allow_complex=True)`` (default) returns it, while a
+    zero eigenvalue always raises because ``log(0)`` is undefined.
     """
 
     def __init__(self, A):
         self.A = _require_square(A)
 
-    def compute(self, method="inverse_scaling"):
+    def compute(self, method="inverse_scaling", allow_complex=True):
         if method not in ("inverse_scaling", "eig"):
             raise ValueError("method must be 'inverse_scaling' or 'eig'")
         A = self.A
@@ -136,9 +142,17 @@ class MatrixLogarithm:
             self.method_ = method
             return self
         eig = np.linalg.eigvals(A)
-        if np.any((eig.real <= 0) & (np.abs(eig.imag) < 1e-10 * np.maximum(np.abs(eig.real), 1))):
-            raise ValueError("A has a non-positive real eigenvalue; principal log is undefined")
-        self.logm_ = _logm_inverse_scaling(A)
+        scale = max(1.0, float(np.max(np.abs(eig))))
+        if np.any(np.abs(eig) < 1e-13 * scale):
+            raise ValueError("A has a zero eigenvalue; the logarithm is undefined")
+        on_cut = (eig.real < 0) & (np.abs(eig.imag) < 1e-10 * np.maximum(np.abs(eig.real), 1))
+        if np.any(on_cut) and not allow_complex:
+            raise ValueError("A has a negative real eigenvalue; principal log is complex "
+                             "(use allow_complex=True)")
+        out = _logm_schur(A) if np.any(on_cut) else _logm_inverse_scaling(A)
+        if np.iscomplexobj(out) and not np.any(on_cut) and np.max(np.abs(out.imag)) < 1e-12 * max(1.0, np.max(np.abs(out))):
+            out = out.real
+        self.logm_ = out
         self.method_ = method
         return self
 
@@ -149,22 +163,60 @@ class MatrixLogarithm:
 def _matrix_sqrt_denman_beavers(A, max_iter=100, tol=1e-13):
     n = A.shape[0]
     Y = A.copy()
-    Z = np.eye(n)
+    Z = np.eye(n, dtype=A.dtype)
     for _ in range(max_iter):
         Y_inv = np.linalg.inv(Y)
         Z_inv = np.linalg.inv(Z)
         Y_new = 0.5 * (Y + Z_inv)
         Z_new = 0.5 * (Z + Y_inv)
         if np.linalg.norm(Y_new - Y, 1) < tol * np.linalg.norm(Y_new, 1):
-            Y, Z = Y_new, Z_new
-            break
+            return Y_new
         Y, Z = Y_new, Z_new
-    return Y
+    raise ValueError("Denman-Beavers square root did not converge (A near the negative real axis "
+                     "or singular)")
+
+
+def _triangular_sqrt(T):
+    """Principal square root of an upper-triangular matrix (Bjorck-Hammarling recurrence); diagonal
+    entries on the negative real axis take the ``+i sqrt(|t|)`` branch."""
+    n = T.shape[0]
+    d = np.diag(T).astype(complex)
+    on_cut = (d.real < 0) & (np.abs(d.imag) < 1e-10 * np.maximum(np.abs(d.real), 1.0))
+    d = np.where(on_cut, d.real + 0.0j, d)
+    R = np.zeros((n, n), dtype=complex)
+    R[np.arange(n), np.arange(n)] = np.sqrt(d)
+    for j in range(1, n):
+        for i in range(j - 1, -1, -1):
+            R[i, j] = (T[i, j] - R[i, i + 1:j] @ R[i + 1:j, j]) / (R[i, i] + R[j, j])
+    return R
+
+
+def _logm_schur(A):
+    """Complex principal log through the complex Schur form: inverse scaling with triangular square
+    roots (valid on the negative real axis, where Denman-Beavers cannot leave the real line)."""
+    S = Schur(A).compute("complex")
+    T = S.T_.copy()
+    n = T.shape[0]
+    d = np.diag(T).copy()
+    on_cut = (d.real < 0) & (np.abs(d.imag) < 1e-10 * np.maximum(np.abs(d.real), 1.0))
+    T[np.arange(n), np.arange(n)] = np.where(on_cut, d.real + 0.0j, d)
+    I = np.eye(n, dtype=complex)
+    k = 0
+    X = T
+    while np.linalg.norm(X - I, 1) > 0.25 and k < 60:
+        X = _triangular_sqrt(X)
+        k += 1
+    Y = X - I
+    x_nodes, w_nodes = GaussLegendre(8).nodes_weights(0.0, 1.0)
+    log_Y = np.zeros((n, n), dtype=complex)
+    for xi, wi in zip(x_nodes, w_nodes):
+        log_Y += wi * np.linalg.solve(I + xi * Y, Y)
+    return S.Z_ @ (log_Y * (2 ** k)) @ S.Z_.conj().T
 
 
 def _logm_inverse_scaling(A):
     n = A.shape[0]
-    I = np.eye(n)
+    I = np.eye(n, dtype=A.dtype)
     k = 0
     X = A.copy()
     while np.linalg.norm(X - I, 1) > 0.25 and k < 50:
@@ -173,7 +225,7 @@ def _logm_inverse_scaling(A):
     Y = X - I
     gl = GaussLegendre(8)
     x_nodes, w_nodes = gl.nodes_weights(0.0, 1.0)
-    log_Y = np.zeros((n, n))
+    log_Y = np.zeros((n, n), dtype=A.dtype)
     for xi, wi in zip(x_nodes, w_nodes):
         log_Y += wi * np.linalg.solve(I + xi * Y, Y)
     return log_Y * (2 ** k)
@@ -626,6 +678,12 @@ def _qr_givens(A):
 class Schur:
     """Real or complex Schur decomposition ``A = Z T Z^*`` via Hessenberg reduction
     followed by the (double-shift Francis / single-shift Wilkinson) QR algorithm.
+
+    The QR iteration deflates at *any* negligible subdiagonal entry (not just the trailing one),
+    uses Wilkinson-style exceptional shifts after every 10 iterations without deflation (cyclic
+    permutation matrices stall plain Francis), and caps the total at ``500 n`` (real) / ``1000 n``
+    (complex) iterations. ``converged_`` reports whether it deflated fully; otherwise a
+    ``RuntimeWarning`` is emitted and the partially reduced form is returned.
     """
 
     def __init__(self, A):
@@ -635,9 +693,12 @@ class Schur:
         if output not in ("real", "complex"):
             raise ValueError("output must be 'real' or 'complex'")
         if output == "real":
-            self.T_, self.Z_ = _real_schur(self.A)
+            self.T_, self.Z_, self.converged_ = _real_schur(self.A)
         else:
-            self.T_, self.Z_ = _complex_schur(self.A)
+            self.T_, self.Z_, self.converged_ = _complex_schur(self.A)
+        if not self.converged_:
+            warnings.warn("Schur QR iteration reached its iteration cap before full deflation",
+                          RuntimeWarning)
         self.output_ = output
         return self
 
@@ -672,44 +733,58 @@ class Schur:
         return f"Schur(n={self.A.shape[0]})"
 
 
+def _active_block(H, m, tol):
+    """Zero negligible subdiagonals above row ``m`` and return the start ``l`` of the trailing
+    unreduced Hessenberg block ``H[l:m, l:m]``."""
+    l = m - 1
+    while l > 0:
+        if abs(H[l, l - 1]) < tol * (abs(H[l, l]) + abs(H[l - 1, l - 1]) + 1e-300):
+            H[l, l - 1] = 0.0
+            break
+        l -= 1
+    return l
+
+
 def _real_schur(A, max_iter=500, tol=1e-13):
     """Francis implicit double-shift QR (Golub & Van Loan Alg. 7.5.1/7.5.2), 0-indexed.
 
-    Deflates from the bottom: ``m`` tracks the size of the still-active leading
-    ``H[:m, :m]`` block. Each outer step either deflates (a negligible last subdiagonal
-    entry) or applies one double-shift bulge-chase sweep across the whole active block.
-    Householder reflectors are applied to full matrix rows/columns (scoped to the active
-    range) so ``H`` stays consistent for the next iteration.
+    Each outer step finds the trailing unreduced block ``H[l:m, l:m]``, deflates a 1x1 or 2x2
+    block, or applies one double-shift bulge chase on the block (exceptional shift every 10th
+    stagnant sweep). Reflectors act on full rows/columns so ``T`` and ``Z`` stay consistent.
+    Returns ``(T, Z, converged)``.
     """
     H, Q0 = _hessenberg(A)
     n = H.shape[0]
     Hk = H.copy()
     Z = Q0.copy()
     m = n
-    it = 0
-    while m > 2 and it < max_iter * n:
+    it = stagnant = 0
+    while m > 0 and it < max_iter * n:
+        l = _active_block(Hk, m, tol)
+        size = m - l
+        if size <= 2:
+            m = l
+            stagnant = 0
+            continue
         it += 1
-        if abs(Hk[m - 1, m - 2]) < tol * (abs(Hk[m - 1, m - 1]) + abs(Hk[m - 2, m - 2]) + 1e-300):
-            Hk[m - 1, m - 2] = 0.0
-            m -= 1
-            continue
-        if abs(Hk[m - 2, m - 3]) < tol * (abs(Hk[m - 2, m - 2]) + abs(Hk[m - 3, m - 3]) + 1e-300):
-            Hk[m - 2, m - 3] = 0.0
-            m -= 2
-            continue
-        a, b_, c_, d = Hk[m - 2, m - 2], Hk[m - 2, m - 1], Hk[m - 1, m - 2], Hk[m - 1, m - 1]
-        s = a + d
-        p = a * d - b_ * c_
-        x = Hk[0, 0] ** 2 + Hk[0, 1] * Hk[1, 0] - s * Hk[0, 0] + p
-        y = Hk[1, 0] * (Hk[0, 0] + Hk[1, 1] - s)
-        z = Hk[2, 1] * Hk[1, 0] if m > 2 else 0.0
-        for k in range(m - 1):
+        stagnant += 1
+        if stagnant % 10 == 0:
+            sh = abs(Hk[m - 1, m - 2]) + abs(Hk[m - 2, m - 3])
+            h11 = 0.75 * sh + Hk[m - 1, m - 1]
+            s_, p_ = 2.0 * h11, h11 * h11 + 0.4375 * sh * sh
+        else:
+            a, b_, c_, d = Hk[m - 2, m - 2], Hk[m - 2, m - 1], Hk[m - 1, m - 2], Hk[m - 1, m - 1]
+            s_, p_ = a + d, a * d - b_ * c_
+        x = Hk[l, l] ** 2 + Hk[l, l + 1] * Hk[l + 1, l] - s_ * Hk[l, l] + p_
+        y = Hk[l + 1, l] * (Hk[l, l] + Hk[l + 1, l + 1] - s_)
+        z = Hk[l + 2, l + 1] * Hk[l + 1, l]
+        for k in range(l, m - 1):
             last = (k == m - 2)
             col = np.array([x, y]) if last else np.array([x, y, z])
             v, beta = _householder_vector(col)
             r = k + len(col)
             Hb = np.eye(len(col)) - beta * np.outer(v, v)
-            lo = max(k - 1, 0)
+            lo = max(k - 1, l)
             Hk[k:r, lo:] = Hb @ Hk[k:r, lo:]
             hi = min(k + 4, m)
             Hk[:hi, k:r] = Hk[:hi, k:r] @ Hb
@@ -717,66 +792,75 @@ def _real_schur(A, max_iter=500, tol=1e-13):
             if not last:
                 x, y = Hk[k + 1, k], Hk[k + 2, k]
                 z = Hk[k + 3, k] if k + 3 < m else 0.0
-    # Remaining m<=2 block is left as-is: a real pair or a genuine complex-conjugate 2x2 block, as
-    # the real Schur form carries.
+    converged = m == 0
     for i in range(2, n):
         Hk[i, :i - 1] = 0.0
-    return Hk, Z
+    return Hk, Z, converged
+
+
+def _givens(a, b):
+    """Complex Givens ``(c, s)`` with ``[[c, s], [-conj(s), c]] @ [a, b] = [r, 0]``, ``c`` real."""
+    if abs(b) < 1e-300:
+        return 1.0, 0.0 + 0.0j
+    if abs(a) < 1e-300:
+        return 0.0, np.conj(b) / abs(b)
+    nrm = np.hypot(abs(a), abs(b))
+    c = abs(a) / nrm
+    s = (a / abs(a)) * np.conj(b) / nrm
+    return c, s
 
 
 def _complex_schur(A, max_iter=1000, tol=1e-12):
-    """Complex single-shift QR. The Wilkinson shift is the trailing-2x2 eigenvalue
-    closest to ``H[m-1,m-1]`` (generally complex, via the quadratic formula) -- a real
-    shift alone does not converge on genuinely complex eigenvalues.
+    """Complex single-shift QR on the Hessenberg form with Givens rotations. The Wilkinson shift is
+    the trailing-2x2 eigenvalue closest to ``H[m-1,m-1]``; deflation uses the trailing unreduced block
+    and an exceptional shift is used after 10 stagnant iterations. Returns ``(T, Z, converged)``.
     """
     n = A.shape[0]
     H, Q0 = _hessenberg(A)
     Hk = H.astype(complex)
     Z = Q0.astype(complex)
     m = n
-    it = 0
+    it = stagnant = 0
     while m > 1 and it < max_iter * n:
-        it += 1
-        if abs(Hk[m - 1, m - 2]) < tol * (abs(Hk[m - 1, m - 1]) + abs(Hk[m - 2, m - 2]) + 1e-300):
-            Hk[m - 1, m - 2] = 0.0
-            m -= 1
+        l = _active_block(Hk, m, tol)
+        if m - l <= 1:
+            m = l
+            stagnant = 0
             continue
-        if m == 1:
-            break
-        a, b_, c_, d = Hk[m - 2, m - 2], Hk[m - 2, m - 1], Hk[m - 1, m - 2], Hk[m - 1, m - 1]
-        tr, det = a + d, a * d - b_ * c_
-        disc = np.sqrt((tr / 2) ** 2 - det + 0j)
-        lam1, lam2 = tr / 2 + disc, tr / 2 - disc
-        mu = lam1 if abs(lam1 - d) <= abs(lam2 - d) else lam2
-        Q, R = _qr_householder_complex(Hk[:m, :m] - mu * np.eye(m))
-        Hk[:m, :m] = R @ Q + mu * np.eye(m)
-        if m < n:
-            Hk[:m, m:] = Q.conj().T @ Hk[:m, m:]
-        Z[:, :m] = Z[:, :m] @ Q
+        it += 1
+        stagnant += 1
+        if stagnant % 10 == 0:
+            mu = Hk[m - 1, m - 1] + 0.75 * abs(Hk[m - 1, m - 2]) + 0.4375 * (
+                abs(Hk[m - 2, m - 3]) if m - l >= 3 else 0.0)
+        else:
+            a, b_, c_, d = Hk[m - 2, m - 2], Hk[m - 2, m - 1], Hk[m - 1, m - 2], Hk[m - 1, m - 1]
+            tr, det = a + d, a * d - b_ * c_
+            disc = np.sqrt((tr / 2) ** 2 - det + 0j)
+            lam1, lam2 = tr / 2 + disc, tr / 2 - disc
+            mu = lam1 if abs(lam1 - d) <= abs(lam2 - d) else lam2
+        idx = np.arange(l, m)
+        Hk[idx, idx] -= mu
+        rots = []
+        for k in range(l, m - 1):
+            c, s_ = _givens(Hk[k, k], Hk[k + 1, k])
+            rots.append((c, s_))
+            top = Hk[k, k:].copy()
+            bot = Hk[k + 1, k:].copy()
+            Hk[k, k:] = c * top + s_ * bot
+            Hk[k + 1, k:] = -np.conj(s_) * top + c * bot
+        for off, (c, s_) in enumerate(rots):
+            k = l + off
+            hi = min(k + 2, m)
+            left = Hk[:hi, k].copy()
+            right = Hk[:hi, k + 1].copy()
+            Hk[:hi, k] = c * left + np.conj(s_) * right
+            Hk[:hi, k + 1] = -s_ * left + c * right
+            zl = Z[:, k].copy()
+            zr = Z[:, k + 1].copy()
+            Z[:, k] = c * zl + np.conj(s_) * zr
+            Z[:, k + 1] = -s_ * zl + c * zr
+        Hk[idx, idx] += mu
+    converged = m <= 1
     for i in range(1, n):
         Hk[i, :i - 1] = 0.0
-    return Hk, Z
-
-
-def _qr_householder_complex(A):
-    A = A.copy()
-    n = A.shape[0]
-    Q = np.eye(n, dtype=complex)
-    for k in range(n - 1):
-        x = A[k:, k]
-        nrm = np.linalg.norm(x)
-        if nrm < 1e-300:
-            continue
-        phase = x[0] / abs(x[0]) if abs(x[0]) > 1e-300 else 1.0
-        v = x.copy()
-        v[0] = x[0] + phase * nrm
-        vnorm = np.linalg.norm(v)
-        if vnorm < 1e-300:
-            continue
-        v = v / vnorm
-        Hk = np.eye(len(x), dtype=complex) - 2.0 * np.outer(v, v.conj())
-        A[k:, :] = Hk @ A[k:, :]
-        Qk = np.eye(n, dtype=complex)
-        Qk[k:, k:] = Hk
-        Q = Q @ Qk.conj().T
-    return Q, A
+    return Hk, Z, converged

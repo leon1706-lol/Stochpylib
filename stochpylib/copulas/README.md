@@ -46,14 +46,16 @@ dispatcher ranking families by AIC and the full dependence-measure toolkit
   anywhere; sampling uses the library's own distributions machinery where
   relevant; every stochastic method takes `random_state=`.
 
-## Known limitations
+## New in V0.20.5
 
-- Frank/Joe/AMH sample exactly only in 2 dimensions (Clayton/Gumbel cover any d
-  via mixing); BB1/BB7/Plackett are bivariate families by construction.
-- Plackett tau is numeric; BB7 tail limits are extrapolated numerically;
-  BetaCopula's sampler is a documented approximation of its conditional.
-- R-vine structure search is the MST heuristic, not full search; vine CDFs have
-  no closed form (use loglik/AIC).
+- **Exact Frank/Joe/AMH sampling in any dimension** (log-series / Sibuya / geometric mixing), with an explicit error for Frank theta < 0 beyond d = 2.
+- **`RVine(structure="exhaustive", criterion="tau"|"aic")`** enumerates every regular vine (d <= 5) and **vine `cdf()`** by vectorised Monte Carlo (`cdf_se_`).
+- Exact `BetaCopula` sampler, closed-form `PlackettCopula.spearman_rho()`, and exact BB7 tail dependence (`2 - 2^(1/theta)`, `2^(-1/delta)`); fixed the BB7 generator cap and replaced the Plackett grid sampler by a closed-form conditional inverse.
+
+## Notes
+
+- BB1/BB7/Plackett are bivariate families by construction; Plackett's Kendall tau is evaluated numerically (Spearman's rho has a closed form).
+- Vine CDFs have no closed form; `cdf()` is a Monte Carlo estimate with a reported standard error.
 
 Spec: vault `Modules/copulas.md` (private). Tests:
 `tests/copulas/tests.py`.

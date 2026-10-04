@@ -37,6 +37,19 @@ def _figure():
     _svg(fig)
 
 
+@exercise("plot_surface")
+def _plot_surface():
+    fig = mod.plot_surface(lambda X, Y: np.sin(X) * np.cos(Y), np.linspace(-2, 2, 14), np.linspace(-2, 2, 14))
+    assert fig.data["Z"].shape == (14, 14)
+    _svg(fig)
+
+
+@exercise("plot_scatter3d")
+def _plot_scatter3d():
+    pts = _RNG.standard_normal((50, 3))
+    _svg(mod.plot_scatter3d(pts[:, 0], pts[:, 1], pts[:, 2], tooltips=True))
+
+
 @exercise("Axes")
 def _axes():
     fig = mod.Figure()

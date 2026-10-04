@@ -21,11 +21,13 @@ Stochpylib/
 │   ├── __init__.py              # re-exports all twenty-three subpackages; __version__
 │   ├── _rng.py                  # shared random_state= resolution every module routes through
 │   ├── _parallel.py             # shared n_jobs=/backend= chunking, pooling, thread/process dispatch
+│   ├── _autodiff.py             # native forward-mode autodiff engine (public via utils.grad/jacobian/hessian)
+│   ├── _neighbors.py            # native kNN / range-count search (no scipy.spatial)
 │   ├── cli.py                   # the spl console command: --help inventory, --version [--list],
 │   │                            #   --test, and the update/info/show/demo/cite subcommands
 │   ├── cli_pypi.py              # PyPI metadata access behind spl --version/update (cache, offline-safe)
 │   ├── cli_demo.py              # the twenty-three live mini-examples behind spl demo
-│   ├── selftest.py              # embedded 291-check self-check suite shipped in the wheel
+│   ├── selftest.py              # embedded 297-check self-check suite shipped in the wheel
 │   ├── probability/             # sample spaces, Bayes, exact combinatorics, independence
 │   ├── distributions/           # 47 classes behind the common interface (_base.py fallbacks)
 │   ├── montecarlo/              # QMC sequences, estimators, variance reduction, applications

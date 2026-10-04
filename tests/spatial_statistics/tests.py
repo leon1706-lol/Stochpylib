@@ -8,6 +8,8 @@ lattice, Cliff & Ord moments), and cross-module identities against ``gaussian_pr
 randomness is seeded; statistical assertions are set at >= 3 standard errors.
 """
 
+import math
+
 import numpy as np
 import pytest
 from scipy import integrate, special, stats
@@ -17,9 +19,10 @@ from stochpylib.spatial_statistics import (
     BrownianSheet, CARModel, CoKriging, DisjunctiveKriging, ExperimentalVariogram,
     FractionalBrownianSheet, GaussianRandomField, GearyC, IndicatorKriging,
     InhomogeneousPoisson, Kriging, LogGaussianCox, MaternCluster, MaternField, MoransI,
-    NNDistanceTest, Nugget, OrdinaryKriging, OrnsteinUhlenbeckField, PairCorrelation,
+    NNDistanceTest, Nugget, ObservationWindow, OrdinaryKriging, OrnsteinUhlenbeckField, PairCorrelation,
     PoissonPointProcess, Range, RipleyK, SARModel, Semivariogram, Sill, SimpleKriging,
-    SpatialAutocorrelation, SpatialCovariance, SpatialFunction, SpatialPointProcess,
+    SpaceTimeKriging, SpaceTimeVariogram, SpatialAutocorrelation, SpatialCovariance, SpatialFunction,
+    SpatialPointProcess,
     SpatialWeights, ThomasProcess, UniversalKriging, Variogram, VariogramFitting,
 )
 from stochpylib.spatial_statistics.variogram import _matern_corr
@@ -831,7 +834,7 @@ class TestLatticeModels:
 
 class TestHygiene:
     def test_public_surface_is_unique(self):
-        assert len(ss.__all__) == len(set(ss.__all__)) == 36
+        assert len(ss.__all__) == len(set(ss.__all__)) == 39
 
     def test_base_classes_and_subclass_relations(self):
         assert issubclass(OrdinaryKriging, Kriging)
@@ -877,3 +880,421 @@ class TestHygiene:
         W = SpatialWeights.knn(coords, k=6)
         mi = MoransI(values, W)
         assert mi.pvalue is not None
+
+
+_LSHAPE = [(0, 0), (1, 0), (1, 0.5), (0.5, 0.5), (0.5, 1), (0, 1)]
+
+
+class TestObservationWindow:
+    def test_box_geometry_and_exact_set_covariance(self):
+        w = ObservationWindow.box(((0, 2), (0, 3)))
+        assert w.volume == 6.0 and w.perimeter == 10.0 and w.dim == 2
+        assert np.allclose(w.contains([[1, 1], [2.5, 1]]), [True, False])
+        h = np.array([[0.5, 0.0], [-1.0, 1.0], [3.0, 0.0]])
+        assert np.allclose(w.set_covariance(h), [1.5 * 3, 1.0 * 2.0, 0.0])
+        assert w.distance_to_boundary([[1.0, 0.25]])[0] == pytest.approx(0.25)
+        assert ObservationWindow.box(((0, 1),) * 3).perimeter == pytest.approx(6.0)
+
+    def test_polygon_area_perimeter_containment_and_boundary_distance(self):
+        w = ObservationWindow.polygon(_LSHAPE)
+        assert w.volume == pytest.approx(0.75) and w.perimeter == pytest.approx(4.0)
+        assert np.array_equal(w.contains([[0.25, 0.25], [0.75, 0.75], [0.75, 0.25], [1.2, 0.5]]),
+                              [True, False, True, False])
+        assert np.allclose(w.distance_to_boundary([[0.25, 0.25], [0.1, 0.1], [0.75, 0.75]]),
+                           [0.25, 0.1, 0.0])
+        pts = w.sample_uniform(4000, random_state=3)
+        assert w.contains(pts).all()
+        centroid = np.array([5 / 12, 5 / 12])
+        assert np.max(np.abs(pts.mean(0) - centroid)) < 4 * 0.3 / math.sqrt(4000)
+
+    def test_polygon_with_a_hole(self):
+        w = ObservationWindow.polygon([(0, 0), (2, 0), (2, 2), (0, 2)],
+                                      holes=[[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)]])
+        assert w.volume == pytest.approx(3.0) and w.perimeter == pytest.approx(12.0)
+        assert np.array_equal(w.contains([[1, 1], [0.25, 0.25]]), [False, True])
+        assert w.contains(w.sample_uniform(500, random_state=1)).all()
+        assert w.distance_to_boundary([[1, 1]])[0] == 0.0
+
+    def test_polygon_set_covariance_matches_exact_geometry_and_area_at_zero(self):
+        w = ObservationWindow.polygon(_LSHAPE)
+        got = w.set_covariance([[0, 0], [0.5, 0], [-0.5, 0], [0, 0.5], [0.5, 0.2], [0.5, -0.2]])
+        assert got[0] == pytest.approx(0.75, abs=1e-12)
+        assert np.allclose(got[1:6], [0.25, 0.25, 0.25, 0.15, 0.25], atol=4e-3)
+        assert w.set_covariance([[1.5, 0.0]])[0] == 0.0
+
+    def test_exact_2d_isotropic_fraction_matches_dense_angle_quadrature(self):
+        w = ObservationWindow.box(((0, 1), (0, 1)))
+        rng = np.random.default_rng(0)
+        pts = rng.random((20, 2))
+        radii = rng.uniform(0.05, 1.4, 20)
+        theta = np.linspace(0, 2 * np.pi, 1_000_000, endpoint=False)
+        ct, st = np.cos(theta), np.sin(theta)
+        quad = np.array([np.mean((p[0] + r * ct >= 0) & (p[0] + r * ct <= 1)
+                                 & (p[1] + r * st >= 0) & (p[1] + r * st <= 1))
+                         for p, r in zip(pts, radii)])
+        assert np.max(np.abs(w.isotropic_fraction(pts, radii) - quad)) < 2e-6
+
+    def test_isotropic_fraction_in_one_and_three_dimensions_and_polygons(self):
+        assert ObservationWindow.box(((0, 1),)).isotropic_fraction([[0.1]], 0.3)[0] == pytest.approx(0.5)
+        cube = ObservationWindow.box(((0, 1),) * 3)
+        f = cube.isotropic_fraction([[0.5, 0.5, 0.5], [0.0, 0.0, 0.0]], 0.3)
+        assert f[0] == 1.0 and f[1] == pytest.approx(0.125, abs=0.01)
+        poly = ObservationWindow.polygon(_LSHAPE)
+        frac = poly.isotropic_fraction([[0.5, 0.5]], 0.2)[0]
+        assert frac == pytest.approx(0.75, abs=2e-3)
+
+    def test_validation_and_coercion(self):
+        with pytest.raises(ValueError):
+            ObservationWindow.box(((1, 0),))
+        with pytest.raises(ValueError):
+            ObservationWindow.polygon([(0, 0), (1, 0)])
+        with pytest.raises(ValueError):
+            ObservationWindow(((0, 1), (0, 1)), holes=[[(0, 0), (1, 0), (1, 1)]])
+        w = ObservationWindow.coerce(((0, 1), (0, 1)))
+        assert ObservationWindow.coerce(w) is w and repr(w).startswith("ObservationWindow.box")
+
+
+class TestWindowedPointProcesses:
+    @pytest.mark.slow
+    def test_ripley_k_is_unbiased_on_a_polygon_window_for_the_isotropic_and_translation_corrections(self):
+        win = ObservationWindow.polygon(_LSHAPE)
+        r = np.array([0.05, 0.1, 0.15])
+        rng = np.random.default_rng(0)
+        est = {c: [] for c in ("ripley", "translation", "none")}
+        for _ in range(60):
+            pts = win.sample_uniform(60, rng)
+            for c in est:
+                est[c].append(RipleyK(pts, win, r=r, correction=c).estimate)
+        theory = np.pi * r ** 2
+        for c in ("ripley", "translation"):
+            v = np.array(est[c])
+            assert np.all(np.abs(v.mean(0) - theory) < 3.5 * v.std(0, ddof=1) / math.sqrt(60)), c
+        assert np.all(np.array(est["none"]).mean(0) < theory)
+
+    def test_default_ripley_correction_on_a_box_is_unbiased(self):
+        win = ((0, 1), (0, 1))
+        r = np.array([0.1, 0.2])
+        rng = np.random.default_rng(1)
+        v = np.array([RipleyK(rng.random((70, 2)), win, r=r).estimate for _ in range(80)])
+        assert np.all(np.abs(v.mean(0) - np.pi * r ** 2) < 3.5 * v.std(0, ddof=1) / math.sqrt(80))
+
+    def test_three_dimensional_ripley_k_and_pair_correlation_under_csr(self):
+        win = ((0, 1), (0, 1), (0, 1))
+        r = np.array([0.1, 0.2])
+        rng = np.random.default_rng(2)
+        K = np.array([RipleyK(rng.random((100, 3)), win, r=r, correction="ripley").estimate for _ in range(30)])
+        assert np.all(np.abs(K.mean(0) - 4 / 3 * np.pi * r ** 3) < 3.5 * K.std(0, ddof=1) / math.sqrt(30))
+        g = np.array([PairCorrelation(rng.random((150, 3)), win, r=np.array([0.2, 0.3]), bandwidth=0.08).estimate
+                      for _ in range(30)])
+        assert np.all(np.abs(g.mean(0) - 1.0) < 3.5 * g.std(0, ddof=1) / math.sqrt(30))
+
+    def test_samplers_respect_a_polygon_window(self):
+        win = ObservationWindow.polygon(_LSHAPE)
+        for model in (PoissonPointProcess(intensity=200, window=win),
+                      InhomogeneousPoisson(lambda X: 100 + 200 * X[:, 0], window=win),
+                      ThomasProcess(kappa=20, mu=8, sigma=0.05, window=win),
+                      MaternCluster(kappa=20, mu=8, radius=0.08, window=win),
+                      LogGaussianCox(mean=np.log(100) - 0.5, covariance=SpatialCovariance(
+                          Semivariogram("exponential", 0, 1.0, 0.3)), window=win, grid_shape=(32, 32))):
+            pts = model.sample(random_state=4)
+            assert len(pts) > 20 and win.contains(pts).all(), type(model).__name__
+        assert PoissonPointProcess(intensity=200, window=win).expected_count() == pytest.approx(150.0)
+        ip = InhomogeneousPoisson(lambda X: 100 + 0 * X[:, 0], window=win)
+        assert ip.expected_count() == pytest.approx(75.0, rel=0.02)
+
+    def test_inhomogeneous_fit_on_a_polygon_recovers_the_log_linear_intensity(self):
+        win = ObservationWindow.polygon(_LSHAPE)
+        true = InhomogeneousPoisson(lambda X: np.exp(4.0 + 1.5 * X[:, 0]), window=win)
+        fits = np.array([InhomogeneousPoisson(lambda X: np.zeros(len(X)), window=win)
+                         .fit(true.sample(random_state=s), degree=1).beta_ for s in range(12)])
+        assert np.all(np.abs(fits.mean(0) - [4.0, 1.5, 0.0]) < 4 * fits.std(0, ddof=1) / math.sqrt(12) + 0.05)
+
+    def test_nn_distance_test_accepts_polygons_and_uses_their_perimeter(self):
+        win = ObservationWindow.polygon(_LSHAPE)
+        R = [NNDistanceTest(win.sample_uniform(80, np.random.default_rng(s)), win).statistic
+             for s in range(30)]
+        assert abs(np.mean(R) - 1.0) < 0.1
+        res = NNDistanceTest(win.sample_uniform(80, np.random.default_rng(0)), win, method="G",
+                             n_simulations=19, random_state=1)
+        assert res.pvalue is not None and 0 < res.pvalue <= 1
+
+
+class TestThomasDimensionAndPalm:
+    @pytest.mark.parametrize("d", [1, 2, 3])
+    def test_thomas_k_is_the_integral_of_the_pair_correlation_in_every_dimension(self, d):
+        tp = ThomasProcess(kappa=3.0, mu=4.0, sigma=0.1, window=((0, 1),) * d)
+        s_d = 2 * np.pi ** (d / 2) / special.gamma(d / 2)
+        for r in (0.05, 0.2, 0.4):
+            quad = integrate.quad(lambda u: s_d * u ** (d - 1) * tp.pcf(u), 0, r)[0]
+            assert float(tp.K(np.array([r]))[0]) == pytest.approx(quad, rel=1e-7)
+
+    def test_three_dimensional_thomas_samples_match_the_closed_form_k(self):
+        win = ((0, 1),) * 3
+        tp = ThomasProcess(kappa=30, mu=4, sigma=0.04, window=win)
+        ks = np.array([RipleyK(tp.sample(random_state=s), win, r=np.array([0.08]),
+                               correction="translation").estimate[0] for s in range(40)])
+        assert abs(ks.mean() - float(tp.K(np.array([0.08]))[0])) < 3.5 * ks.std(ddof=1) / math.sqrt(40)
+
+    def test_pair_correlation_normalises_by_the_sphere_area_of_the_window_dimension(self):
+        rng = np.random.default_rng(5)
+        pts = rng.random((200, 1))
+        g = PairCorrelation(pts, ((0, 1),), r=np.array([0.05, 0.1]), bandwidth=0.04, correction="translation")
+        assert np.all(np.abs(g.estimate - 1.0) < 0.4)
+
+    def test_palm_likelihood_fit_is_unbiased_for_a_thomas_process(self):
+        win = ((0, 4), (0, 4))
+        true = ThomasProcess(kappa=2.0, mu=8.0, sigma=0.1, window=win)
+        fits = np.array([[m.kappa, m.sigma] for m in (
+            ThomasProcess(window=win).fit(true.sample(random_state=100 + s), method="palm")
+            for s in range(24))])
+        se = fits.std(0, ddof=1) / math.sqrt(24)
+        assert np.all(np.abs(fits.mean(0) - [2.0, 0.1]) < 3.5 * se)
+        one = ThomasProcess(window=win).fit(true.sample(random_state=1), method="palm")
+        assert one.fit_method_ == "palm" and one.mu == pytest.approx(one.intensity_hat_ / one.kappa)
+        with pytest.raises(ValueError):
+            ThomasProcess(window=win).fit(true.sample(random_state=1), method="bogus")
+
+    def test_palm_likelihood_recovers_the_matern_cluster_radius_and_lgcp_variance(self):
+        win = ((0, 4), (0, 4))
+        true = MaternCluster(kappa=2.0, mu=8.0, radius=0.2, window=win)
+        fits = np.array([[m.kappa, m.radius] for m in (
+            MaternCluster(window=win).fit(true.sample(random_state=200 + s), method="palm") for s in range(16))])
+        # the disc's hard edge is smoothed by the kernel-free Palm fit: a few percent low is expected
+        assert abs(fits[:, 1].mean() - 0.2) < max(3.5 * fits[:, 1].std(ddof=1) / 4, 0.02)
+        win10 = ((0, 10), (0, 10))
+        v = Semivariogram("exponential", 0, 1.0, 3.0)
+        lg = LogGaussianCox(mean=np.log(2.0) - 0.5, covariance=SpatialCovariance(v), window=win10)
+        var = np.array([LogGaussianCox(window=win10).fit(lg.sample(random_state=s), method="palm")._sill()
+                        for s in range(10)])
+        assert abs(var.mean() - 1.0) < 3.5 * var.std(ddof=1) / math.sqrt(10)
+
+
+class TestLocalAutocorrelationPermutation:
+    def _lattice(self, m):
+        W = np.zeros((m * m, m * m))
+        for i in range(m):
+            for j in range(m):
+                k = m * i + j
+                if j < m - 1:
+                    W[k, k + 1] = W[k + 1, k] = 1
+                if i < m - 1:
+                    W[k, k + m] = W[k + m, k] = 1
+        return SpatialWeights(W).row_standardize()
+
+    @pytest.mark.parametrize("statistic", ["moran", "geary", "getis_ord"])
+    def test_null_local_pvalues_are_roughly_uniform(self, statistic):
+        W = self._lattice(7)
+        rng = np.random.default_rng(0)
+        p = np.concatenate([SpatialAutocorrelation(rng.normal(size=49) + (5 if statistic == "getis_ord" else 0),
+                                                   W, statistic=statistic, local=True, permutations=199,
+                                                   random_state=s).pvalue for s in range(12)])
+        assert abs(p.mean() - 0.5) < 0.06
+        assert 0.02 < np.mean(p < 0.05) < 0.10
+
+    def test_a_planted_hot_spot_has_a_small_p_value_and_p_values_are_not_all_one(self):
+        W = self._lattice(8)
+        z = np.random.default_rng(1).normal(size=64)
+        hot = [27, 28, 35, 36]
+        z[hot] += 6.0
+        res = SpatialAutocorrelation(z, W, statistic="moran", local=True, permutations=999, random_state=2)
+        assert np.all(res.pvalue[hot] < 0.05) and res.pvalue.min() <= 0.005 and res.pvalue.max() > 0.5
+        greater = SpatialAutocorrelation(z, W, statistic="moran", local=True, permutations=499,
+                                         random_state=2, alternative="greater")
+        assert np.all(greater.pvalue[hot] < 0.05)
+
+
+class TestWindowedKrigingAndVariogram:
+    def test_max_dist_restricts_the_kriging_neighbourhood(self):
+        rng = np.random.default_rng(3)
+        X = rng.random((80, 2)) * 10
+        z = np.sin(X[:, 0]) + 0.1 * rng.normal(size=80)
+        v = Semivariogram("exponential", 0.05, 1.0, 3.0)
+        ok = OrdinaryKriging(variogram=v, max_dist=2.5).fit(X, z)
+        x0 = np.array([5.0, 5.0])
+        w, _ = ok.weights(x0)
+        far = np.linalg.norm(X - x0, axis=1) > 2.5
+        assert far.any() and np.all(w[far] == 0.0) and abs(w.sum() - 1.0) < 1e-10
+        assert np.allclose(OrdinaryKriging(variogram=v, max_dist=1e9).fit(X, z).predict(X[:5] + 0.01),
+                           OrdinaryKriging(variogram=v).fit(X, z).predict(X[:5] + 0.01), atol=1e-8)
+        lone = OrdinaryKriging(variogram=v, max_dist=0.01).fit(X, z)
+        assert np.isfinite(lone.predict(np.array([[50.0, 50.0]]))).all()
+        assert (lone.weights(np.array([50.0, 50.0]))[0] != 0).sum() == 2
+
+    def test_experimental_variogram_bandwidth_cuts_pairs_off_the_bearing(self):
+        rng = np.random.default_rng(4)
+        X = rng.random((120, 2)) * 10
+        z = rng.normal(size=120)
+        full = ExperimentalVariogram(bins=6, direction=0, tolerance=40).fit(X, z)
+        cut = ExperimentalVariogram(bins=6, direction=0, tolerance=40, bandwidth=0.5).fit(X, z)
+        assert cut.n_pairs_ < full.n_pairs_
+        dx, dy = (X[:, None, 0] - X[None, :, 0]), (X[:, None, 1] - X[None, :, 1])
+        iu = np.triu_indices(120, 1)
+        diff = np.abs(((np.degrees(np.arctan2(dy[iu], dx[iu])) % 180) + 90) % 180 - 90)
+        h = np.hypot(dx[iu], dy[iu])
+        expect = np.sum((diff <= 40) & (h * np.sin(np.radians(diff)) <= 0.5))
+        assert cut.n_pairs_ == expect
+        with pytest.raises(ValueError):
+            ExperimentalVariogram(bandwidth=1.0).fit(X, z)
+
+
+class TestLinearModelOfCoregionalization:
+    def _data(self, seed, n=110, extra=True):
+        rng = np.random.default_rng(seed)
+        X = rng.random((n, 2)) * 10
+        v = Semivariogram("exponential", 0, 1.0, 4.0)
+        grf = GaussianRandomField(covariance=v)
+        f1, f2 = grf.sample(X, random_state=seed + 50), grf.sample(X, random_state=seed + 150)
+        a = f1 + f2 + 0.05 * rng.normal(size=n)
+        b = f2 + 0.05 * rng.normal(size=n)
+        return X, f1, a, b
+
+    def test_lmc_cokriging_is_never_less_certain_than_kriging_with_the_same_covariance(self):
+        X, f1, a, b = self._data(1)
+        tr, te = np.arange(55), np.arange(55, 110)
+        ck = CoKriging(model="lmc").fit_multi((X[tr], f1[tr]), [(X, a)])
+        ok = OrdinaryKriging(variogram=ck.variogram_lmc_).fit(X[tr], f1[tr])
+        _, sd_c = ck.predict(X[te], return_std=True)
+        _, sd_o = ok.predict(X[te], return_std=True)
+        assert np.all(sd_c <= sd_o + 1e-8)
+        assert all(np.linalg.eigvalsh(B).min() > -1e-9 for B in ck.coregionalization_)
+
+    def test_two_informative_secondaries_beat_one_on_held_out_error(self):
+        one, two, base = [], [], []
+        for seed in (1, 2, 3):
+            X, f1, a, b = self._data(seed)
+            tr, te = np.arange(55), np.arange(55, 110)
+            c1 = CoKriging(model="lmc").fit_multi((X[tr], f1[tr]), [(X, a)])
+            c2 = CoKriging(model="lmc").fit_multi((X[tr], f1[tr]), [(X, a), (X, b)])
+            ok = OrdinaryKriging(variogram=c1.variogram_lmc_).fit(X[tr], f1[tr])
+            rm = lambda p: float(np.sqrt(np.mean((p - f1[te]) ** 2)))
+            one.append(rm(c1.predict(X[te])))
+            two.append(rm(c2.predict(X[te])))
+            base.append(rm(ok.predict(X[te])))
+        assert np.mean(two) < np.mean(one) < np.mean(base)
+
+    def test_lmc_interface_and_mm1_unchanged(self):
+        X, f1, a, _ = self._data(2, n=60)
+        mm1 = CoKriging().fit(X, f1, X, a)
+        assert mm1.model == "mm1" and np.isfinite(mm1.predict(X[:3])).all()
+        via_fit = CoKriging(model="lmc").fit(X, f1, X, a)
+        assert hasattr(via_fit, "coregionalization_")
+        with pytest.raises(ValueError):
+            CoKriging(model="bogus")
+
+
+class TestSpaceTime:
+    def _setup(self, n=60, seed=0):
+        rng = np.random.default_rng(seed)
+        X = rng.random((n, 2)) * 10
+        t = rng.random(n) * 10
+        sp = Semivariogram("exponential", 0, 1.0, 4.0)
+        tm = Semivariogram("exponential", 0, 1.0, 5.0)
+        sep = SpaceTimeVariogram("separable", spatial=sp, temporal=tm)
+        C = sep.sill - sep.matrix(np.column_stack([X, t]))
+        y = np.linalg.cholesky(C + 1e-9 * np.eye(n)) @ rng.standard_normal(n)
+        return X, t, y, sp, tm, sep
+
+    def test_kinds_give_zero_at_the_origin_a_bounded_sill_and_psd_covariances(self):
+        X, t, y, sp, tm, _ = self._setup(40)
+        Z = np.column_stack([X, t])
+        for v in (SpaceTimeVariogram("separable", spatial=sp, temporal=tm),
+                  SpaceTimeVariogram("product_sum", spatial=sp, temporal=tm, k=0.5),
+                  SpaceTimeVariogram("metric", spatial=sp, anisotropy=0.4)):
+            assert v.gamma(0.0, 0.0) == 0.0 and v.is_bounded
+            assert np.linalg.eigvalsh(v.sill - v.matrix(Z)).min() > -1e-9
+            assert v.matrix(Z).shape == (40, 40) and np.allclose(v.matrix(Z), v.matrix(Z).T)
+        ps = SpaceTimeVariogram("product_sum", spatial=sp, temporal=tm, k=0.5)
+        assert ps.gamma(1.0, 0.0) == pytest.approx((1 + 0.5 * tm.sill) * sp(1.0))
+        assert ps.sill == pytest.approx(0.5 + 1 + 1)
+
+    def test_no_temporal_dependence_reduces_to_spatial_kriging(self):
+        X, t, y, sp, tm, _ = self._setup(50)
+        rng = np.random.default_rng(9)
+        Xn, tn = rng.random((6, 2)) * 10, rng.random(6) * 10
+        spatial = OrdinaryKriging(variogram=sp).fit(X, y)
+        a, sa = spatial.predict(Xn, return_std=True)
+        for kind in ("separable", "product_sum"):
+            v = SpaceTimeVariogram(kind, spatial=sp, temporal=None)
+            b, sb = SpaceTimeKriging(variogram=v).fit(X, y, times=t).predict(Xn, return_std=True, times=tn)
+            assert np.max(np.abs(a - b)) < 1e-10 and np.max(np.abs(sa - sb)) < 1e-10
+        huge = SpaceTimeVariogram("separable", spatial=sp, temporal=Semivariogram("exponential", 0, 1.0, 1e12))
+        c = SpaceTimeKriging(variogram=huge).fit(X, y, times=t).predict(Xn, times=tn)
+        assert np.max(np.abs(a - c)) < 1e-7
+
+    def test_space_time_kriging_interpolates_and_local_equals_global_at_full_neighbourhood(self):
+        X, t, y, _, _, sep = self._setup(40)
+        glob = SpaceTimeKriging(variogram=sep).fit(X, y, times=t)
+        assert np.max(np.abs(glob.predict(X, times=t) - y)) < 1e-8
+        stacked = SpaceTimeKriging(variogram=sep).fit(np.column_stack([X, t]), y)
+        assert np.allclose(stacked.predict(np.column_stack([X[:3], t[:3]])), y[:3], atol=1e-8)
+        loc = SpaceTimeKriging(variogram=sep, n_neighbors=40).fit(X, y, times=t)
+        Xn, tn = X[:4] + 0.3, t[:4] + 0.2
+        assert np.allclose(loc.predict(Xn, times=tn), glob.predict(Xn, times=tn), atol=1e-8)
+        part = SpaceTimeKriging(variogram=sep, n_neighbors=15).fit(X, y, times=t)
+        assert np.max(np.abs(part.predict(Xn, times=tn) - glob.predict(Xn, times=tn))) < 0.6
+        cv = glob.cross_validate()
+        assert np.isfinite(cv["rmse"])
+
+    def test_empirical_variogram_and_fit_recover_a_separable_field(self):
+        X, t, y, sp, tm, _ = self._setup(120, seed=2)
+        hc, uc, g, c = SpaceTimeVariogram.empirical(X, t, y, n_space=6, n_time=4)
+        assert g.shape == (6, 4) and 0 < c.sum() <= 120 * 119 // 2
+        for kind in ("separable", "product_sum", "metric"):
+            v = SpaceTimeVariogram(kind).fit(X, t, y)
+            assert np.isfinite(v.fit_loss_) and 0.3 < v.sill < 3.0 * float(np.var(y)) + 1e-9
+            assert 1.0 < v.spatial.range < 40.0
+        auto = SpaceTimeKriging(kind="separable").fit(X, y, times=t)
+        assert isinstance(auto.variogram_, SpaceTimeVariogram) and np.isfinite(auto.predict(X[:3], times=t[:3])).all()
+
+    def test_errors(self):
+        with pytest.raises(ValueError):
+            SpaceTimeVariogram("bogus")
+        with pytest.raises(RuntimeError):
+            SpaceTimeVariogram("separable").gamma(1.0, 1.0)
+        with pytest.raises(ValueError):
+            SpaceTimeKriging().fit(np.ones((5, 2)), np.ones(5), times=np.ones(4))
+
+
+class TestLatticeFixes:
+    def test_sar_log_determinant_uses_complex_eigenvalues_exactly(self):
+        rng = np.random.default_rng(0)
+        X = rng.random((40, 2))
+        W = SpatialWeights.knn(X, 4).row_standardize()
+        assert np.max(np.abs(np.linalg.eigvals(W.W).imag)) > 1e-3
+        y = rng.normal(size=40)
+        m = SARModel(W).fit(y)
+        n, rho = 40, m.rho_
+        A = np.eye(n) - rho * W.W
+        resid = A @ y - m.X_ @ m.beta_
+        s2 = float(resid @ resid) / n
+        brute = -0.5 * n * (np.log(2 * np.pi) + 1) - 0.5 * n * np.log(s2) + np.linalg.slogdet(A)[1]
+        assert m.loglik_ == pytest.approx(brute, abs=1e-8)
+
+    def test_car_with_adjacency_matches_the_dense_likelihood_and_recovers_rho(self):
+        m = 15
+        N = m * m
+        A = np.zeros((N, N))
+        for i in range(m):
+            for j in range(m):
+                k = m * i + j
+                if j < m - 1:
+                    A[k, k + 1] = A[k + 1, k] = 1
+                if i < m - 1:
+                    A[k, k + m] = A[k + m, k] = 1
+        d = A.sum(1)
+        rng = np.random.default_rng(1)
+        y = np.linalg.cholesky(np.linalg.inv(np.diag(d) - 0.8 * A)) @ rng.standard_normal(N)
+        fit = CARModel(adjacency=A).fit(y)
+        rhos = [CARModel(adjacency=A).fit(np.linalg.cholesky(np.linalg.inv(np.diag(d) - 0.8 * A))
+                                          @ rng.standard_normal(N)).rho_ for _ in range(8)]
+        assert abs(np.mean(rhos) - 0.8) < 0.1
+        Q = np.diag(d) - fit.rho_ * A
+        resid = y - fit.X_ @ fit.beta_
+        brute = (-0.5 * N * np.log(2 * np.pi) - 0.5 * N * np.log(fit.sigma2_) + 0.5 * np.linalg.slogdet(Q)[1]
+                 - 0.5 * N)
+        assert fit.loglik_ == pytest.approx(brute, abs=1e-8)
+        assert np.isfinite(fit.sample(random_state=0)).all()
+        with pytest.raises(ValueError, match="adjacency"):
+            CARModel(A / d[:, None]).fit(y)
+        with pytest.raises(ValueError):
+            CARModel()

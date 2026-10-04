@@ -35,12 +35,15 @@ cross-check them all.
   seed — `random_state=None` means fresh entropy, matching every other module
   (Probleme.md #123).
 
-## Known limitations
+## New in V0.20.5
 
-- GI/G/1 uses the Kingman approximation (accuracy degrades near rho = 1).
-- BCMP supports only type-1 and type-3 station semantics.
-- The simulation engine is single-station FIFO multi-server — no routing,
-  blocking, or priority preemption.
+- **`GIGQueue(method="klb"|"lindley")`**: the Kraemer-Langenbach-Belz refinement of Kingman and an exact Lindley fixed point on an FFT grid (`interarrival=`, `service=` distributions; second-order accurate, `grid_size`).
+- **Exact load-dependent MVA** for `ClosedNetwork`/`BCMP` (multi-server stations, BCMP types 1-4).
+- **`DiscreteEventSim`** gains `capacity` (loss probability), `discipline="fifo"|"lifo"|"priority"`, `class_probs`, `preemptive`; the new **`NetworkSimulation`** simulates routed networks on one event calendar with loss.
+
+## Notes
+
+- Kingman (the default) degrades near rho = 1; the KLB and Lindley methods are the accurate alternatives.
 
 Spec: vault `Modules/queueing.md` (private). Tests:
 `tests/queueing/tests.py`.

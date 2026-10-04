@@ -6,6 +6,9 @@ Native numpy/scipy.special only -- scipy.stats is the test suite's oracle, never
 runtime import here (AGENTS.md).
 """
 
+import functools
+import inspect
+
 import numpy as np
 
 from stochpylib.viz._figure import Figure
@@ -14,6 +17,25 @@ __all__ = []
 
 
 from stochpylib._rng import as_generator as _rng
+
+
+def _supports_tooltips(fn):
+    """Give a plot function a keyword-only ``tooltips=False``: when true, every point-like artist of the
+    returned figure carries an automatic hover tooltip (see ``Figure.enable_tooltips``); the default
+    output is unchanged."""
+    @functools.wraps(fn)
+    def wrapper(*args, tooltips=False, **kwargs):
+        fig = fn(*args, **kwargs)
+        if tooltips:
+            fig.enable_tooltips()
+        return fig
+
+    sig = inspect.signature(fn)
+    params = [p for p in sig.parameters.values() if p.kind != inspect.Parameter.VAR_KEYWORD]
+    params.append(inspect.Parameter("tooltips", inspect.Parameter.KEYWORD_ONLY, default=False))
+    params += [p for p in sig.parameters.values() if p.kind == inspect.Parameter.VAR_KEYWORD]
+    wrapper.__signature__ = sig.replace(parameters=params)
+    return wrapper
 
 
 def _as_1d(x, name="x"):

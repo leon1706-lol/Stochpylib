@@ -97,31 +97,18 @@ S.first_order_[0].confidence_interval()            # each index is an MCResult
   from `numerical_methods`, box optimization from `optimization`. Nothing wraps
   `scipy.stats` or `scipy.optimize` (a test enforces it).
 
-## Known limitations
+## New in V0.20.5
 
-- **`InteractionPlot` and `NormalPlot` are data-only at their core.** They compute the
-  cell means, effect quantiles and Lenth thresholds plus a text table (`to_text()`);
-  `to_figure()` renders them via `stochpylib.viz` (a lazy import, so this module itself
-  stays free of any plotting dependency).
-- **Construction coverage.** `BoxBehnken` is tabulated for 3–7 factors; `GraecoLatin`
-  covers every order not congruent to 2 mod 4 (orders 2 and 6 are impossible; 10, 14, …
-  exist but are not constructed); `Plackett_Burman` skips orders with no Sylvester/Paley
-  construction here (N = 36, 52, …) to the next constructible N.
-- **`FractionalFactorial`'s generator search** is exhaustive up to 200 000 generator
-  sets and a seeded random search of 20 000 beyond that, so very large fractions are not
-  guaranteed minimum aberration.
-- **Exchange algorithms find local optima.** The optimal designs are multi-start point
-  exchange over a finite candidate grid, not a global search; raise `n_starts` or refine
-  `levels` for hard problems.
-- **`MinimaxDesign`'s fill distance is measured on a Sobol reference set**, so it is a
-  close lower bound on the true value.
-- **`PolynomialChaos` uses an isoprobabilistic Hermite transform** for inputs that are
-  neither `Uniform` nor `Normal`; convergence can be slower than with the family's own
-  Askey polynomials.
-- **`KrigingSurrogate` fits its hyperparameters on OLS-detrended data**, then solves the
-  trend by GLS — the usual two-step approximation, not a joint concentrated likelihood.
-- **No autodiff.** `BayesianDesign` differentiates nonlinear models by central finite
-  differences unless a `jacobian=` is supplied.
+- **Constructions**: `Plackett_Burman` for every multiple of 4 up to 100 (Paley I/II, Williamson order 92), `BoxBehnken` for any `k >= 3` (BIBD blocks for k = 9, 11, 13, 16), `GraecoLatin` for orders 10, 14, 18 (cyclic Bose-Shrikhande-Parker constructions; 2 and 6 are impossible).
+- **`FractionalFactorial`** searches generators by exact branch and bound (`exact_`, minimum aberration with symmetry breaking and a node budget).
+- **`OptimalDesign(algorithm="fedorov"|"coordinate"|"annealing")`** with `efficiency_bound_` / `continuous_optimum()` (multiplicative algorithm); **`MinimaxDesign`** reports the exact fill distance for `dim <= 2`.
+- **`PolynomialChaos`** uses the Askey family of each input (Laguerre for Gamma/Exponential, Jacobi for Beta); **`KrigingSurrogate`** maximises the concentrated likelihood (`loglik_`).
+
+## Notes
+
+- `InteractionPlot` and `NormalPlot` compute their data and a text table; `to_figure()` renders them through `stochpylib.viz` (a lazy import).
+- Exact optimal designs are NP-hard: the exchange algorithms are heuristics (certified against the continuous optimum by `efficiency_bound_`), and the minimax fill distance for `dim >= 3` is measured on a Sobol reference set (a lower bound).
+- Gradients for `BayesianDesign` come from autodiff (finite differences only as a fallback, or pass `jacobian=`).
 
 Spec: vault `Modules/experimental_design.md` (private). Tests:
 `tests/experimental_design/tests.py` (oracles: statsmodels OLS/ANOVA,

@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fleon1706-lol%2FStochpylib%2Fmain%2Fdevelopment%2Fstats.json&query=%24.tests_badge&label=tests&color=brightgreen&style=flat-square&labelColor=1A1A1A" alt="tests passing (live)">
   <img src="https://img.shields.io/badge/python-3.10%2B-FF8C00?style=flat-square&labelColor=1A1A1A&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/%F0%9F%93%84%20license-MIT-8B5CF6?style=flat-square&labelColor=1A1A1A" alt="License: MIT">
-  <img src="https://img.shields.io/badge/problems-132%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="132 problem entries">
+  <img src="https://img.shields.io/badge/problems-201%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="201 problem entries">
 </p>
 
 Bugs and infrastructure issues found while building `stochpylib`, how they were fixed
@@ -252,15 +252,15 @@ tolerances ≥ 3 SE).
 
 ---
 
-### 20. ExpectationPropagation does not always converge to informative posteriors
+### 20. `ExpectationPropagation` returned probabilities of 0.5 (wrong tilted moments)
 
-**Severity:** 3/10 · **Status:** 🟡 `partial` (documented experimental caveat)
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
 
-**Problem:** The damped EP implementation can converge to a degenerate solution for some datasets: predictive probabilities collapse toward 0.5; the tilted-moment machinery is exact but the fixed-point iteration is not guaranteed to reach an informative fixed point.
+**Problem:** The EP classifier used the normal density where the probit likelihood's `log Phi` belongs, plus six algebra errors in the site and cavity updates, so every predictive probability collapsed toward 0.5.
 
-**Fix:** None — the class carries an explicit experimental warning and steers users to LaplacePropagation or VariationalInference; the GPClassification facade defaults to Laplace.
+**Fix:** Rewritten after Rasmussen & Williams Algorithms 3.5/3.6: closed-form probit tilted moments, sequential rank-1 site updates with a Cholesky refresh per sweep, the GPML log Z, and `log_marginal_likelihood()` / `converged_` / `n_iter_`.
 
-**Verification:** Laplace and VI classification accuracy tests (>0.90 / >0.78) pass; EP remains usable as a smoke-tested engine.
+**Verification:** Accuracy 0.983 on the blob data (probabilities 0.016-0.986, < 20 sweeps); log Z matches `dblquad` at n = 2 and `bayesian.EP_Posterior` at n = 15; probabilities within 4 MCSE of an elliptical-slice reference.
 
 ---
 
@@ -1605,3 +1605,833 @@ tolerances ≥ 3 SE).
 **Fix:** Replaced the fixed threshold with this codebase's established MCSE convention: per-dimension ESS-based standard error, asserting abs(mean) < 5*se.
 
 **Verification:** Passes locally.
+
+---
+
+### 133. `VariationalInference` (Jaakkola-Jordan) fixed point was wrong
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The variational GP classifier used `2*diag(lambda)` and `C K^-1 y / 2` in its update, so the posterior and the bound it maximised were inconsistent.
+
+**Fix:** Re-derived: `C = (K^-1 + diag(2 lambda))^-1`, `mu = C y / 2`, `lambda = tanh(xi/2) / (4 xi)`; the ELBO is exposed as `log_marginal_likelihood_` and predictions use the probit-style `kappa` correction.
+
+**Verification:** The ELBO increases monotonically, stays below EP's log Z, and matches a direct maximisation of the bound; accuracy > 0.95 and probabilities within 0.05 of EP.
+
+---
+
+### 134. `LaplacePropagation` probit prediction used `Phi(m / s)`
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The predictive probability divided the latent mean by the latent standard deviation instead of `sqrt(1 + v)`, overconfident away from the data.
+
+**Fix:** `Phi(m / sqrt(1 + v))`, the exact Gaussian-probit integral.
+
+**Verification:** Matches `scipy.integrate.quad` of `Phi(f) N(f | m, v)` to 1e-10.
+
+---
+
+### 135. `optimize_hyperparams` raised `AttributeError` on the GP classifiers
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Laplace/EP/VI classifiers had no `log_marginal_likelihood()`, which the optimiser calls.
+
+**Fix:** All three classifiers expose it (Laplace approximation, EP log Z, VI bound).
+
+**Verification:** `optimize_hyperparams(LaplacePropagation(...).fit(X, y))` increases the LML; gradient matches finite differences to 1e-5.
+
+---
+
+### 136. Sparse-GP log marginal likelihood missed `log|A|` and the VFE trace term
+
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** FITC/VFE dropped the log-determinant of the inducing system and VFE also dropped `tr(Kff - Qff) / (2 sigma^2)`, so hyperparameters were fitted to the wrong objective.
+
+**Fix:** Both terms restored; `inducing_points="auto"` selects Z by greedy pivoted Cholesky and warns when a user Z leaves `trace_residual_ > 0.05`.
+
+**Verification:** FITC and VFE match a brute-force dense computation to 1e-8; auto-Z predictions are within 1e-3 of the exact GP.
+
+---
+
+### 137. `DeepGP`'s observed layer was dead code
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `kernel_observed` had no effect and layers shared hyperparameters, so the model was a single GP in disguise.
+
+**Fix:** Rewritten as a MAP latent-layer deep GP with a kernel per layer, hidden inputs optimised jointly (autodiff gradients), MC-propagated predictions.
+
+**Verification:** One layer equals `GPRegression` to 1e-8; on step data the test RMSE beats the best single GP and the maximum slope is larger.
+
+---
+
+### 138. `wilcoxon(method="exact")` one-sided p-value used the wrong tail
+
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Both one-sided alternatives were read from the min-tail cdf, so `alternative="less"` and `"greater"` gave the same p-value.
+
+**Fix:** `greater` uses the upper tail of `T+`, `less` the lower; exact DP now handles ties and any n in float64 (replacing big-int object arrays).
+
+**Verification:** Matches `scipy.stats.wilcoxon` to 1e-10 for all three alternatives; with ties equals brute-force enumeration to 1e-12.
+
+---
+
+### 139. Non-metric MDS never moved: disparities were written into a copy
+
+**Severity:** 8/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Isotonic disparities were assigned through a fancy-index copy, so stress collapsed to 0 and the configuration stayed at the classical start.
+
+**Fix:** Disparities are built as a vector and written back (Kruskal normalisation); `n_init` restarts keep the lowest stress.
+
+**Verification:** Non-metric stress on a fixed ordinal example is in (0, 0.1), the Shepard fit is monotone, and the returned stress is the minimum of `extras["stresses"]`.
+
+---
+
+### 140. `glm` results ignored the offset when predicting
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The result's `_predict` computed `X beta` only.
+
+**Fix:** The offset is applied; IRLS also gets deviance step-halving (Marschner 2011).
+
+**Verification:** Poisson-identity data where plain IRLS fails now matches the constrained MLE to 1e-5; offset prediction checked against `exp(X beta + offset)`.
+
+---
+
+### 141. `wilcoxon(zero_method=...)` was silently ignored
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `pratt` and `zsplit` fell through to `wilcox`, and bad values were not rejected.
+
+**Fix:** All three methods implemented and validated.
+
+**Verification:** Matches `scipy.stats.wilcoxon` for each `zero_method`.
+
+---
+
+### 142. `RankCorrelation` Goodman-Kruskal gamma double-subtracted joint ties
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `C + D` removed joint ties twice, so gamma could exceed 1 on tied data.
+
+**Fix:** Exact pair counts: `C + D = N - tx - ty + txy`.
+
+**Verification:** Brute force on tied data stays in [-1, 1] and agrees to 1e-12.
+
+---
+
+### 143. `NearestNeighborDensity` was positive outside its support
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The raw kNN density is not integrable and `pdf` returned positive values beyond the data.
+
+**Fix:** `pdf` is 0 outside `support()` and the moments come from the renormalised density.
+
+**Verification:** Moments equal grid integrals to 1e-6.
+
+---
+
+### 144. `GPR_Nonparametric` counted observation noise twice
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** A default `WhiteNoiseKernel` and the facade's `noise` were both added.
+
+**Fix:** The default kernel drops the white-noise term; hyperparameters now get gradients and noise optimisation.
+
+**Verification:** With `optimize=False` the fitted noise equals `noise` exactly.
+
+---
+
+### 145. `R_Estimator` used an absolute nudge, ordinal ranks and `brentq` on a step function
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Ties were broken by 1e-9 shifts and the root of a piecewise-constant statistic was bracketed numerically.
+
+**Fix:** Mid-ranks and an exact root: bisection over the sorted candidate set (Walsh averages / cross differences) with exact order statistics.
+
+**Verification:** Heavily tied data satisfy the sign-change property and match a brute-force scan of every candidate.
+
+---
+
+### 146. `HuberRegression(scale="huber")` never updated the scale
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The scale stayed at its initial MAD.
+
+**Fix:** Huber's proposal 2 scale iteration.
+
+**Verification:** Matches `statsmodels` RLM with `HuberScale`.
+
+---
+
+### 147. `SiegelRegression` README claimed a confidence interval that did not exist
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The documented `p == 1` CI was never computed.
+
+**Fix:** Pairs-bootstrap `std_errors_` / `conf_int_` added for Theil-Sen and Siegel (any p).
+
+**Verification:** Bootstrap SEs within 25% of the Monte-Carlo SD and CI coverage in [0.88, 0.99].
+
+---
+
+### 148. `LagrangianRelaxation.nit` reported `n_outer` after an early break
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The iteration counter ignored convergence.
+
+**Fix:** `nit` is the actual count.
+
+**Verification:** Early-stopped runs report fewer iterations than `n_outer`.
+
+---
+
+### 149. `ActiveSet` silently ignored bounds and nonlinear constraints
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Only the linear constraint matrices were used.
+
+**Fix:** Bounds become linear inequalities; `sqp=True` re-linearises with a damped-BFGS Hessian and an l1 merit line search; phase 1 handles infeasible starts.
+
+**Verification:** Constrained Rosenbrock matches SLSQP to 1e-6 and bounds are respected.
+
+---
+
+### 150. `BayesianOptimization` docstring promised multi-start LBFGS that did not exist
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Acquisition maximisation was random candidates only.
+
+**Fix:** The top candidates are polished with the module's own `LBFGS`, GP hyperparameters are re-fitted each iteration, docstring corrected.
+
+**Verification:** Branin reaches < 0.45 in 30 evaluations; Hartmann-6 beats the random-candidate variant.
+
+---
+
+### 151. Gradient optimisers evaluated the gradient twice on iteration 1
+
+**Severity:** 1/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** A redundant first-iteration call.
+
+**Fix:** Computed once.
+
+**Verification:** `njev` equals the iteration count.
+
+---
+
+### 152. Z-channel capacity was wrong
+
+**Severity:** 8/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `ChannelCapacity("z")` returned 0.599 for p = 0.1 (true 0.763).
+
+**Fix:** `C = log2(1 + (1 - p) p^(p/(1-p)))`; arbitrary matrices use Blahut-Arimoto.
+
+**Verification:** BSC/BEC/Z via the matrix path equal the closed forms to 1e-9.
+
+---
+
+### 153. `MultiInformation` joint codes collided
+
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Row codes were combined arithmetically, so distinct rows mapped to one code and independent columns scored 0.333.
+
+**Fix:** Joint states are `np.unique(..., axis=0, return_inverse=True)`.
+
+**Verification:** Independent columns score < 0.02.
+
+---
+
+### 154. `DirectedInformation` was always 0
+
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Constant arrays were passed into the conditional mutual information and the Miller-Madow term used the wrong power.
+
+**Fix:** Massey's causal conditional terms from the actual past windows; the 200-sample cap became a parameter.
+
+**Verification:** X -> Y coupling gives DI > 0.1 and above the reverse direction; independent series give ~0.
+
+---
+
+### 155. `TransferEntropy` documented equal-frequency bins but used equal width
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Docstring/behaviour mismatch.
+
+**Fix:** `binning="equal_width"|"equal_frequency"`, shuffle-surrogate bias correction, and a KSG estimator.
+
+**Verification:** Independent AR pair: corrected TE within 3 SE of 0; coupled pair p < 0.01.
+
+---
+
+### 156. `Wishart` / `InverseWishart` `entropy()` raised
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Contract violation.
+
+**Fix:** Closed form via `multigammaln` and the multivariate digamma.
+
+**Verification:** Matches the Monte-Carlo entropy to 4 SE (scipy's own `invwishart.entropy` is inconsistent).
+
+---
+
+### 157. `StableDistribution.rvs` flattened a tuple `size`
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `size=(10, 3)` returned a flat array.
+
+**Fix:** Output is reshaped; the alpha = 1 sampler is Weron's formula (no 5 s table warm-up).
+
+**Verification:** `rvs((10, 3)).shape == (10, 3)` and the empirical cf matches the closed form within 4 SE.
+
+---
+
+### 158. `VonMises` skewness/kurtosis mixed circular and linear moments
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Variance was circular while skew/kurtosis were linear.
+
+**Fix:** Circular skewness (0) and kurtosis `(rho2 - rho1^4) / (1 - rho1)^2`.
+
+**Verification:** Matches numerical trigonometric moments.
+
+---
+
+### 159. Multivariate `.mgf()` / `.cf()` raised `AttributeError`
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Contract gap without a message.
+
+**Fix:** Closed forms for MVN, Multinomial, MultivariateT (Bessel-K cf), Dirichlet (Lauricella series) and Wishart; inverse-Wishart raises an explicit error.
+
+**Verification:** Match Monte-Carlo moments within 4 SE; Dirichlet d = 2 equals `Beta.mgf` to 1e-10.
+
+---
+
+### 160. `BetaCopula.sample` drew `Beta(k+1, m-k+1)`
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The Bernstein-copula conditional used the wrong second shape, so margins were not uniform (m = 1 especially).
+
+**Fix:** `Beta(k+1, m-k)`; the sampler is exact.
+
+**Verification:** m = 1 margins pass KS; empirical cdf matches `cdf()` on a 5 x 5 grid within 4 SE.
+
+---
+
+### 161. `BB7Copula` clipped the generator argument at 500
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `_psi` capped `t` at `_EXP_MAX`, so `C(u, u)` for small u was off by orders of magnitude (ratio 79581 at u = 1e-7 instead of 0.63).
+
+**Fix:** Uncapped, `-expm1(log1p(-y^(-1/delta)) / theta)`.
+
+**Verification:** `C(u, u) / u -> 2^(-1/delta)` and the joint survival ratio `-> 2 - 2^(1/theta)` at u = 1e-6.
+
+---
+
+### 162. `PlackettCopula.sample` built an `n x 4096` grid
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Conditional inversion on a w-grid used 3 GiB for 100 000 draws, ~9 minutes, and carried grid error.
+
+**Fix:** Closed-form quadratic conditional inverse (Johnson 1987): O(n), exact.
+
+**Verification:** 100 000 draws in 0.6 s; Spearman and tau match the closed forms.
+
+---
+
+### 163. `CGMYProcess` jump count multiplied by `C` twice
+
+**Severity:** 8/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The Poisson mean carried `C` in both the intensity and a separate factor.
+
+**Fix:** Single factor; Asmussen-Rosinski small-jump approximation extends Y to [1, 2).
+
+**Verification:** C = 2 jump-count mean equals intensity x dt within 4 SE; empirical cf at Y in {1, 1.3, 1.7} matches the closed form.
+
+---
+
+### 164. CGMY characteristic function was NaN at Y = 1
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `Gamma(-Y)` is singular at Y = 1.
+
+**Fix:** Analytic limit `C[(M - iu) ln(M - iu) - M ln M + (G + iu) ln(G + iu) - G ln G]`.
+
+**Verification:** Continuous across Y = 1 and matches the empirical cf.
+
+---
+
+### 165. `upper_gamma_negative(-1, x)` divided by zero
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The recurrence started at an undefined base case.
+
+**Fix:** s = -1 via `E1` (`special.exp1`) and the recurrence.
+
+**Verification:** Matches numerical integration; the vacuous test assertions were replaced.
+
+---
+
+### 166. `MultivariateHawkes.simulate` never rejected proposals
+
+**Severity:** 8/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Thinning accepted every candidate, so event counts were too high.
+
+**Fix:** Acceptance `u < rate(t).sum() / rate_max`; exact-likelihood `fit()` added.
+
+**Verification:** Event rate matches the stationary `(I - alpha/beta)^-1 mu` within 3 SE; d = 1 likelihood equals `HawkesProcess` to 1e-10.
+
+---
+
+### 167. `BatesModel` docstring promised antithetic Brownians
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** No antithetic variates existed and variance used an Euler scheme.
+
+**Fix:** `antithetic=True` implemented; exact CIR (non-central chi-square) is the default `scheme`.
+
+**Verification:** Variance stays >= 0 when Feller is violated; prices match a Fourier oracle within 3 SE.
+
+---
+
+### 168. NUTS `tree_depths_` had the wrong shape and per-chain stats were lost under workers
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Statistics were set on the sampler object, so parallel chains discarded them.
+
+**Fix:** Chains return `(draws, logps, acc, stats)`; `divergences_per_chain_` and `(n_chains, n_samples)` depths.
+
+**Verification:** Parallel equals serial bit-for-bit (thread and process).
+
+---
+
+### 169. `ADVI.log_prob` always returned NaN
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The Gaussian log density was never evaluated.
+
+**Fix:** Returns the variational density in its own space.
+
+**Verification:** Matches the analytic value; planar-flow `inverse` / `log_prob` integrate to 1.
+
+---
+
+### 170. `raftery_lewis` univariate guard was dead after `.ravel()`
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Multivariate input was flattened before the check.
+
+**Fix:** Accepts `(n, d)` and `(m, n, d)`.
+
+**Verification:** Equals per-column calls.
+
+---
+
+### 171. `NeutraHMC` ignored `theta_init`
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The warm start was discarded and no divergence count existed.
+
+**Fix:** `theta_init` is mapped through the flow inverse; `divergences_` exposed.
+
+**Verification:** Parallel equals serial; divergence totals agree.
+
+---
+
+### 172. `TraceAnalysis.summary` hid single-chain split-Rhat and `geweke` used chain 0 only
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** One chain showed no convergence diagnostic.
+
+**Fix:** Single chains report split-Rhat; `geweke` returns `(m, d)`.
+
+**Verification:** iid draws give Rhat ~ 1.
+
+---
+
+### 173. `BayesianLogistic(method="vi")` raised `TypeError`
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The VI path forwarded an unsupported argument.
+
+**Fix:** `MFVariational(..., grad_log_prob=)` forwards to `LogDensity`.
+
+**Verification:** Posterior means within 5 SE of Laplace.
+
+---
+
+### 174. `evidence()` lacked the `vi` / `mcmc` methods the README promised
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Only Laplace/grid existed.
+
+**Fix:** `vi` (ELBO + IWAE), `mcmc` (bridge sampling), `sparse_grid` added.
+
+**Verification:** On a Gaussian model IWAE is within 1e-2 and bridge within 0.05 of the exact log Z.
+
+---
+
+### 175. `MixtureModel` silently treated an unknown family as Gaussian
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Typos fit the wrong model; docs also claimed collapsed Gibbs and DP-Poisson that did not exist.
+
+**Fix:** Dispatch table (Gaussian/Poisson/Bernoulli/Exponential); unknown families raise.
+
+**Verification:** Poisson and Bernoulli recoveries match EM oracles.
+
+---
+
+### 176. `HierarchicalModel.pointwise_log_lik` raised in mode A
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Missing branch.
+
+**Fix:** Implemented, with Poisson/binomial likelihoods and 3 levels.
+
+**Verification:** Poisson matches a hand-coded NUTS reference within 5 MCSE.
+
+---
+
+### 177. `TracyWidomDistribution.ppf` returned NaN outside its table
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Quantiles beyond the grid were not extrapolated and `rvs` could emit NaN.
+
+**Fix:** Asymptotic tails grafted at the table ends, continuous to 1e-8.
+
+**Verification:** `ppf(1e-300)` and `ppf(1 - 1e-16)` are finite and monotone.
+
+---
+
+### 178. `LargestEigenvalue` treated `InverseWishart` as `Wishart`
+
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The centring constant was 70.7 instead of ~0.05.
+
+**Fix:** Reciprocal relation for the smallest Wishart eigenvalue; complex Wishart, beta-Laguerre and BBP-spiked cases added.
+
+**Verification:** KS p-values > 0.01 for each family.
+
+---
+
+### 179. `JacobiEnsemble` divided by zero at `n == m2`
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** A singular normalisation.
+
+**Fix:** Guarded; beta = 4 and general beta added.
+
+**Verification:** Spectra match the Wachter law (KS p > 0.01).
+
+---
+
+### 180. `plot_eigenvalues(kind="spacing")` always used the GOE surmise
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The ensemble's Dyson index was ignored.
+
+**Fix:** The surmise uses the ensemble's `beta` (or `beta=`).
+
+**Verification:** GUE input equals `EigenvalueSpacing.surmise(., 2)`.
+
+---
+
+### 181. `NormalPlot.to_figure(half=True)` plotted signed effects on half-normal quantiles
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Negative effects fell below the axis.
+
+**Fix:** Absolute effects; the negative reference lines are dropped.
+
+**Verification:** All plotted values are >= 0 and sorted.
+
+---
+
+### 182. `ClosedNetwork` / `BCMP` ignored `n_servers`
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Multi-server stations were treated as single-server.
+
+**Fix:** Exact load-dependent MVA (Reiser-Lavenberg) for types 1-4.
+
+**Verification:** Matches a brute-force CTMC to 1e-10; utilisation <= 1.
+
+---
+
+### 183. `GIGQueue` carried dead code and an Allen-Cunneen docstring for plain Kingman
+
+**Severity:** 1/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Cosmetic.
+
+**Fix:** Cleaned; KLB and exact Lindley added.
+
+**Verification:** M/M/1 reproduced exactly by every method.
+
+---
+
+### 184. `BDF` always reported `success=True` and broke silently on a singular Newton matrix
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Failures returned the last iterate.
+
+**Fix:** Adaptive variable-step/order BDF; `success=False` with a message on singular or divergent Newton.
+
+**Verification:** Robertson and mu = 1000 van der Pol match Radau.
+
+---
+
+### 185. 2-D finite elements ignored `p`/`q`, crashed on partial Dirichlet data and mis-scored `l2_error`
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** P1 only, centroid means for the error.
+
+**Fix:** General P1/P2 assembly with variable coefficients, quadrature `l2_error`, 2-D `evaluate`.
+
+**Verification:** P1 rate 2, P2 rate 3 on a manufactured solution.
+
+---
+
+### 186. `ODESolution` dropped derivative data under `t_eval`
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Re-gridded solutions fell back to linear interpolation.
+
+**Fix:** Dormand-Prince continuous extension kept after re-gridding.
+
+**Verification:** 5th-order dense output; > 5x smaller error than Hermite.
+
+---
+
+### 187. `BoundaryElement` assumed counter-clockwise input
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Clockwise polygons flipped the normals.
+
+**Fix:** Orientation detected from the signed area; Neumann/mixed/Helmholtz added.
+
+**Verification:** Clockwise equals counter-clockwise to 1e-12.
+
+---
+
+### 188. `Schur` stalled on cyclic permutation matrices and its README misstated the iteration cap
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Plain Francis shifts never converge there (60 s then a silent partial result).
+
+**Fix:** Interior deflation, exceptional shifts, `converged_` plus a warning; complex Givens QR.
+
+**Verification:** n = 6, 12, 30 permutations converge in < 1.1 s with unit-root spectra.
+
+---
+
+### 189. Local spatial-autocorrelation permutation p-values were always 1
+
+**Severity:** 7/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The observed deviation was initialised to zero.
+
+**Fix:** Conditional permutation (the other values shuffled, the location's own fixed).
+
+**Verification:** Null p-values uniform; a planted hot spot gives p < 0.01.
+
+---
+
+### 190. `ThomasProcess.K` used the 2-D formula in any dimension; `PairCorrelation` divided by `2 pi r`
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Wrong K/pcf in 1-D and 3-D.
+
+**Fix:** `K = omega_d r^d + P(d/2, r^2 / 4 sigma^2) / kappa` and `s_d r^(d-1)` normalisation.
+
+**Verification:** 3-D samples match the closed-form K within 3.5 SE.
+
+---
+
+### 191. `Kriging(max_dist=)` and `ExperimentalVariogram(bandwidth=)` were stored but unused
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Silent no-ops.
+
+**Fix:** Neighbourhood restriction (>= 2 nearest always used) and a perpendicular bandwidth cut-off.
+
+**Verification:** Weights are zero beyond `max_dist`; pair counts match a brute-force filter.
+
+---
+
+### 192. `CWTTransform` default scales mixed time units and samples when `fs != 1`
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `geomspace(2 / fs, n / 8)` started in time units and ended in samples.
+
+**Fix:** Defaults are samples (`geomspace(2, n / 8)`); `plot_wavelet` labels scale / fs and offers `period=True`.
+
+**Verification:** A 2 s sine at fs = 10 peaks at period 2.0 +- 10%.
+
+---
+
+### 193. `missing_imputation(method="mice")` ignored `tol` and hard-coded `converged`; EM dropped the conditional-covariance term
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Iterations were capped at 20 and EM covariances were biased low.
+
+**Fix:** Real convergence, typed per-column models, EM M-step with the conditional covariance.
+
+**Verification:** EM covariance unbiased in Monte Carlo (3 SE).
+
+---
+
+### 194. `JIT_compile` swallowed any user exception
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Any error triggered a silent Python re-run.
+
+**Fix:** Only backend compile/import errors fall back; `fallback_reason_` recorded.
+
+**Verification:** A function raising `ValueError` propagates.
+
+---
+
+### 195. `tests/montecarlo/tests.py` defined `test_sequence_uniformity` twice
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The second definition shadowed the first.
+
+**Fix:** Renamed.
+
+**Verification:** Both run.
+
+---
+
+### 196. `FineGrayModel` used a cause-1-only risk set and naive variance
+
+**Severity:** 8/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Competing-risk failures were dropped from the risk set and the information-matrix variance ignored the weights.
+
+**Fix:** Published subdistribution weights `G(s) / G(t_j)` and the sandwich / bootstrap variance.
+
+**Verification:** Matches a brute-force weighted partial likelihood to 1e-8; sandwich coverage in [0.89, 0.99].
+
+---
+
+### 197. `FineGrayModel` log-likelihood dropped `d_w max(eta)`
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** Weights use `exp(eta - max eta)` but the likelihood omitted the shift, so step halving compared inconsistent values and Newton never reported convergence.
+
+**Fix:** `ll` uses `log(s0) + max(eta)`; `converged_` reported; degenerate bootstrap replicates are discarded; score/information are vectorised (17x faster).
+
+**Verification:** Bootstrap SE 0.1075 vs sandwich 0.1112; the coverage test went from hours to 14 s.
+
+---
+
+### 198. `JoeCopula` generator inverse was capped at 0.968
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** A cap in the Laplace-transform inverse misreported strong dependence.
+
+**Fix:** `expm1`-based inverse.
+
+**Verification:** `psi(t)` matches `1 - (1 - exp(-t))^(1/theta)` for large `t`, with no 0.968 plateau.
+
+---
+
+### 199. `GIGQueue(method="lindley")` returned a first-order waiting-time cdf
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** The cdf at grid node k counted all of cell k's mass (error O(h): 0.011 at M/M/1 rho = 0.5).
+
+**Fix:** Trapezoid cdf; default `grid_size` 2^13.
+
+**Verification:** M/M/1 cdf error 1.7e-5 and mean error 2.4e-4 (rho = 0.5).
+
+---
+
+### 200. `ADVI(lower=0.0)` crashed with `IndexError` for a scalar bound
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** A scalar `lower`/`upper` was stored as a 0-d array instead of being broadcast to the dimension, so the bound transform indexed a scalar.
+
+**Fix:** Bounds are broadcast to `(dim,)` at construction.
+
+**Verification:** `ADVI(..., lower=0.0)` fits a positive-constrained 1-D target and `log_prob` matches the transformed Gaussian density to 1e-10.
+
+---
+
+### 201. `DiscreteEventSim` rejected sampler callables returning length-1 arrays under NumPy 2.5
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.20.5)
+
+**Problem:** `float(dist.rvs(1))` raises for a 1-element array in current NumPy, and `dist.rvs(1)` is the natural sampler.
+
+**Fix:** Draws are converted with a shared `_scalar` helper (`arrival_dist`, `service_dist`, per-station services).
+
+**Verification:** A simulation driven by `lambda g: dist.rvs(1, random_state=g)` runs and matches the closed-form M/M/1 waiting time.
+
+---

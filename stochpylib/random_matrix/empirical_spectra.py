@@ -55,6 +55,26 @@ class _SpectralLaw(Distribution):
         centers = 0.5 * (edges[1:] + edges[:-1])
         return centers, counts, np.asarray(self.pdf(centers), dtype=float)
 
+    def to_figure(self, eigenvalues=None, bins=50, n_points=400):
+        """Density curve (and, when ``eigenvalues`` is given, their histogram) as a
+        :class:`stochpylib.viz.Figure` (needs the optional ``stochpylib.viz`` module's renderer only
+        to display). ``fig.data`` holds the plotted arrays."""
+        from stochpylib.viz import Figure
+
+        lo, hi = float(self.ppf(0.001)), float(self.ppf(0.999))
+        x = np.linspace(lo, hi, int(n_points))
+        pdf = np.asarray(self.pdf(x), dtype=float)
+        fig = Figure()
+        data = {"x": x, "pdf": pdf}
+        if eigenvalues is not None:
+            centers, counts, _ = self.histogram_vs_density(eigenvalues, bins=bins)
+            fig.ax.bar(centers, counts, width=float(centers[1] - centers[0]), color="#9ecae1")
+            data.update(centers=centers, histogram=counts)
+        fig.ax.line(x, pdf, label=type(self).__name__)
+        fig.ax.set(title=type(self).__name__, xlabel="x", ylabel="density", legend="best")
+        fig.data = data
+        return fig
+
 
 class WignerSemicircle(_SpectralLaw):
     """Wigner's semicircle law on ``[-radius, radius]``.
@@ -240,11 +260,20 @@ class TracyWidomDistribution(_SpectralLaw):
     ``F1 = sqrt(F2) exp(-int_s^inf q / 2)``, ``F4(s) = sqrt(F2(t)) cosh(int_t^inf q / 2)``
     with ``t = s * sqrt(2)`` -- the convention with mean -2.3069 / variance 0.5177 for
     ``beta=4`` (mean -1.2065 / var 1.6078 for ``beta=1``, -1.7711 / 0.8132 for ``beta=2``).
-    Tables are solved once per ``beta`` on ``[-10, 8]`` and cached on the class.
+    Tables are solved once per ``beta`` on ``[-10, 8]`` (``beta=4`` rescaled; the Painleve integration loses the Hastings-McLeod branch below about ``-11``) and cached on the class.
+    Beyond the tabulated range the cdf continues with the classical asymptotics, their amplitudes
+    fixed by continuity at the table ends: left tail ``log F = -kappa |x|^3 + c |x|^(3/2) - d log|x| + C``
+    (Baik-Buckingham-DiFranco), right tail ``log(1 - F) = a - c x^(3/2) - d log x``; ``ppf`` inverts the tails
+    exactly, so it is finite for every ``0 < q < 1`` and ``rvs`` never returns NaN.
     """
 
     _S_LO, _S_HI = -10.0, 8.0
     _cache = {}
+    # left: (kappa, c, d) of  -kappa|x|^3 + c|x|^1.5 - d log|x|;  right: (c, d) of  -c x^1.5 - d log x
+    _LEFT = {1: (1.0 / 24.0, -1.0 / (3.0 * np.sqrt(2.0)), 1.0 / 16.0),
+             2: (1.0 / 12.0, 0.0, 1.0 / 8.0),
+             4: (np.sqrt(2.0) / 12.0, 2.0 ** 0.75 / (3.0 * np.sqrt(2.0)), 1.0 / 16.0)}
+    _RIGHT = {1: (2.0 / 3.0, 0.75), 2: (4.0 / 3.0, 1.5), 4: (4.0 / 3.0 * 2.0 ** 0.75, None)}
 
     def __init__(self, beta=2):
         if beta not in (1, 2, 4):
@@ -263,8 +292,8 @@ class TracyWidomDistribution(_SpectralLaw):
             return [qp, s * q + 2.0 * q ** 3, -q * q, -q, -s * q * q]
 
         sol = integrate.solve_ivp(rhs, (s0, s1), [ai, aip, 0.0, 0.0, 0.0], method="DOP853",
-                                  rtol=1e-11, atol=1e-13, dense_output=True)
-        s = np.linspace(s1, s0, 3601)
+                                  rtol=1e-11, atol=1e-30, dense_output=True)
+        s = np.linspace(s1, s0, 4001)
         q, qp, iq2, iq, ixq2 = sol.sol(s)
         cls._cache["raw"] = (s, q, iq2, iq, ixq2)
         return cls._cache["raw"]
@@ -273,35 +302,126 @@ class TracyWidomDistribution(_SpectralLaw):
         key = self.beta
         if key not in self._cache:
             s, q, iq2, iq, ixq2 = self._painleve_tables()
-            F2 = np.exp(-(ixq2 - s * iq2))
+            I2 = ixq2 - s * iq2
+            F2 = np.exp(-I2)
             if self.beta == 2:
-                x, F = s, F2
+                x, F, logF, tail = s, F2, -I2, -np.expm1(-I2)
             elif self.beta == 1:
-                x, F = s, np.sqrt(F2) * np.exp(-0.5 * iq)
+                x = s
+                logF = -0.5 * I2 - 0.5 * iq
+                F, tail = np.exp(logF), -np.expm1(logF)
             else:
-                x, F = s / np.sqrt(2.0), np.sqrt(F2) * np.cosh(0.5 * iq)
+                x = s / np.sqrt(2.0)
+                logF = -0.5 * I2 + np.log(np.cosh(0.5 * iq))
+                F, tail = np.exp(logF), -np.expm1(logF)
             F = np.maximum.accumulate(np.clip(F, 0.0, 1.0))
-            self._cache[key] = _GridInterp(x, F, total=1.0)
+            grid = _GridInterp(x, F, total=1.0)
+            grid.logF, grid.tail = logF, tail
+            self._cache[key] = grid
+            self._tails(key, grid)
         return self._cache[key]
+
+    @classmethod
+    def _tails(cls, key, grid):
+        x, logF, tail = grid.x, grid.logF, grid.tail
+        kappa, c15, dl = cls._LEFT[key]
+        iL = int(np.searchsorted(np.exp(logF), 1e-12))
+        xl = x[iL]
+        c0 = float(logF[iL] + kappa * abs(xl) ** 3 - c15 * abs(xl) ** 1.5 + dl * np.log(abs(xl)))
+        c, d = cls._RIGHT[key]
+        usable = np.where((tail > 1e-11) & (x > 2.0))[0]
+        iR = int(usable[-1])
+        if d is None:
+            sel = usable[x[usable] > x[iR] - 1.6]
+            X = x[sel]
+            y = np.log(tail[sel]) + c * X ** 1.5
+            d = max(float(np.linalg.lstsq(np.column_stack([np.ones_like(X), -np.log(X)]), y,
+                                          rcond=None)[0][1]), 0.0)
+        xr = x[iR]
+        a0 = float(np.log(tail[iR]) + c * xr ** 1.5 + d * np.log(xr))
+        cls._cache[(key, "tails")] = {"xl": float(xl), "c0": c0, "xr": float(xr), "a0": a0, "d": d,
+                                       "FL": float(np.exp(logF[iL])), "TR": float(tail[iR])}
+
+    def _tail_data(self):
+        self._table()
+        return self._cache[(self.beta, "tails")]
+
+    def _left_logcdf(self, x):
+        kappa, c15, dl = self._LEFT[self.beta]
+        ax = np.abs(x)
+        return -kappa * ax ** 3 + c15 * ax ** 1.5 - dl * np.log(ax) + self._tail_data()["c0"]
+
+    def _right_tail(self, x):
+        c, _ = self._RIGHT[self.beta]
+        td = self._tail_data()
+        return np.exp(td["a0"] - c * x ** 1.5 - td["d"] * np.log(x))
 
     def support(self):
         return (-np.inf, np.inf)
 
-    def pdf(self, x):
-        out = self._table().pdf(x)
+    def cdf(self, x):
+        x = np.asarray(x, dtype=float)
+        td = self._tail_data()
+        grid = self._table()
+        out = grid.cdf(np.clip(x, td["xl"], td["xr"]))
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            left = np.exp(self._left_logcdf(np.where(x < td["xl"], x, td["xl"])))
+            right = 1.0 - self._right_tail(np.where(x > td["xr"], x, td["xr"]))
+        out = np.where(x < td["xl"], left, out)
+        out = np.where(x > td["xr"], right, out)
         return out if out.ndim else float(out)
 
-    def cdf(self, x):
-        out = self._table().cdf(x)
+    def pdf(self, x):
+        x = np.asarray(x, dtype=float)
+        td = self._tail_data()
+        grid = self._table()
+        out = grid.pdf(np.clip(x, td["xl"], td["xr"]))
+        h = 1e-4 * np.maximum(1.0, np.abs(x))
+        outside = (x < td["xl"]) | (x > td["xr"])
+        num = self.cdf(np.where(outside, x + h, 0.0)) - self.cdf(np.where(outside, x - h, 0.0))
+        out = np.where(outside, num / (2.0 * h), out)
+        out = np.clip(out, 0.0, None)
         return out if out.ndim else float(out)
 
     def ppf(self, q):
-        out = self._table().ppf(q)
-        return out if out.ndim else float(out)
+        q = np.asarray(q, dtype=float)
+        td = self._tail_data()
+        grid = self._table()
+        scalar = q.ndim == 0
+        qq = np.atleast_1d(q).astype(float)
+        out = np.empty_like(qq)
+        lo_q, hi_q = td["FL"], 1.0 - td["TR"]
+        mid = (qq >= lo_q) & (qq <= hi_q)
+        out[mid] = grid.ppf(qq[mid])
+        for idx in np.where(qq < lo_q)[0]:
+            if qq[idx] <= 0.0:
+                out[idx] = -np.inf
+                continue
+            target = np.log(qq[idx])
+            lo, hi = td["xl"] - 1.0, td["xl"]
+            while self._left_logcdf(lo) > target:
+                lo = td["xl"] + 2.0 * (lo - td["xl"])
+            for _ in range(200):
+                m = 0.5 * (lo + hi)
+                lo, hi = (m, hi) if self._left_logcdf(m) < target else (lo, m)
+            out[idx] = 0.5 * (lo + hi)
+        for idx in np.where(qq > hi_q)[0]:
+            if qq[idx] >= 1.0:
+                out[idx] = np.inf
+                continue
+            target = np.log1p(-qq[idx])
+            lo, hi = td["xr"], td["xr"] + 1.0
+            while np.log(self._right_tail(hi)) > target:
+                hi = td["xr"] + 2.0 * (hi - td["xr"])
+            for _ in range(200):
+                m = 0.5 * (lo + hi)
+                lo, hi = (m, hi) if np.log(self._right_tail(m)) > target else (lo, m)
+            out[idx] = 0.5 * (lo + hi)
+        return float(out[0]) if scalar else out.reshape(q.shape)
 
     def rvs(self, size=1, random_state=None):
         u = _rng(random_state).uniform(0.0, 1.0, size=size)
-        return self.ppf(u)
+        return self.ppf(np.clip(u, 1e-300, 1.0 - 1e-16))
 
     def _moment(self, k, about=0.0):
         t = self._table()
@@ -402,14 +522,16 @@ class BetaEnsemble:
 class JacobiEnsemble:
     """Jacobi (MANOVA) ensemble: eigenvalues of ``(W1 + W2)^{-1/2} W1 (W1 + W2)^{-1/2}``.
 
-    ``W1 ~ Wishart(m1, I_n)``, ``W2 ~ Wishart(m2, I_n)`` (real for ``beta=1``, complex
-    for ``beta=2``); eigenvalues lie in ``[0, 1]`` with mean ``m1 / (m1 + m2)`` and, as
-    ``n, m1, m2 -> inf`` with fixed ratios, follow the Wachter law (``limit_density``).
+    ``W1 ~ Wishart(m1, I_n)``, ``W2 ~ Wishart(m2, I_n)`` -- real (``beta=1``), complex (``beta=2``) or
+    quaternionic (``beta=4``, built from the complex ``2n x 2n`` representation whose spectrum is each
+    quaternion eigenvalue twice). Eigenvalues lie in ``[0, 1]`` with mean ``m1 / (m1 + m2)`` and, as
+    ``n, m1, m2 -> inf`` with fixed ratios, follow the Wachter law (``limit_density``), which is
+    ``beta``-independent and stays finite at ``n == m2`` (the support then reaches 1).
     """
 
     def __init__(self, n, m1, m2, beta=1):
-        if beta not in (1, 2):
-            raise ValueError("beta must be 1 or 2")
+        if beta not in (1, 2, 4):
+            raise ValueError("beta must be 1, 2 or 4")
         if m1 < n or m2 < n:
             raise ValueError("m1 and m2 must be >= n for full-rank Wisharts")
         self.n, self.m1, self.m2, self.beta = int(n), int(m1), int(m2), int(beta)
@@ -417,8 +539,13 @@ class JacobiEnsemble:
     def _gaussian(self, rng, rows):
         if self.beta == 1:
             return rng.standard_normal((rows, self.n))
-        z = rng.standard_normal((rows, self.n)) + 1j * rng.standard_normal((rows, self.n))
-        return z / np.sqrt(2.0)
+        if self.beta == 2:
+            z = rng.standard_normal((rows, self.n)) + 1j * rng.standard_normal((rows, self.n))
+            return z / np.sqrt(2.0)
+        a, b, c, d = (rng.standard_normal((rows, self.n)) for _ in range(4))
+        alpha, beta = a + 1j * b, c + 1j * d
+        # complex representation of the quaternion matrix: each entry -> [[alpha, beta], [-conj(beta), conj(alpha)]]
+        return np.block([[alpha, beta], [-beta.conj(), alpha.conj()]]) / 2.0
 
     def sample(self, random_state=None):
         rng = _rng(random_state)
@@ -431,19 +558,21 @@ class JacobiEnsemble:
         return 0.5 * (J + J.conj().T)
 
     def eigenvalues(self, random_state=None):
-        return np.clip(_hermitian_eigvals(self.sample(random_state)), 0.0, 1.0)
+        ev = np.clip(_hermitian_eigvals(self.sample(random_state)), 0.0, 1.0)
+        return ev[::2] if self.beta == 4 else ev
 
     def _f_density(self, f):
-        """Limiting density of the F-matrix eigenvalues (Wachter 1980 / Bai-Silverstein)."""
+        """Limiting density of the F-matrix eigenvalues (Wachter 1980 / Bai-Silverstein), written
+        with ``(1-h)/(1-y2)`` and ``(1-y2) sqrt(b-f)`` in cancellation-free form so ``y2 = 1`` works."""
         y1, y2 = self.n / self.m1, self.n / self.m2
         h = np.sqrt(1.0 - (1.0 - y1) * (1.0 - y2))
-        a = ((1.0 - h) / (1.0 - y2)) ** 2
-        b = ((1.0 + h) / (1.0 - y2)) ** 2
+        a = ((1.0 - y1) / (1.0 + h)) ** 2
         f = np.asarray(f, dtype=float)
         out = np.zeros_like(f, dtype=float)
-        inside = (f > a) & (f < b)
+        top = (1.0 + h) ** 2 - f * (1.0 - y2) ** 2
+        inside = (f > a) & (top > 0.0)
         fi = f[inside]
-        out[inside] = (1.0 - y2) * np.sqrt((b - fi) * (fi - a)) / (2.0 * np.pi * fi * (y1 + y2 * fi))
+        out[inside] = np.sqrt(top[inside] * (fi - a)) / (2.0 * np.pi * fi * (y1 + y2 * fi))
         return out
 
     def limit_density(self, x):

@@ -21,7 +21,37 @@ __all__ = ["SimulatedAnnealing", "GeneticAlgorithm", "ParticleSwarmOptimization"
            "DifferentialEvolution", "AntColony", "BayesianOptimization", "CMA_ES"]
 
 
-class SimulatedAnnealing(PopulationOptimizer):
+class _RestartMixin:
+    """Sequential random restarts for single-run population/trajectory methods: run ``restarts
+    + 1`` times (the first from ``x0``, later ones from uniform draws in the box, all on one
+    random stream so a seed reproduces everything) and keep the best result."""
+
+    restarts = 0
+
+    def _minimize(self, obj, x0, rng):
+        bounds = _bounds_or_box(self._resolve_bounds(x0), x0)
+        runs = []
+        for r in range(int(self.restarts) + 1):
+            start = x0 if r == 0 else _uniform_population(1, bounds, rng)[0]
+            runs.append(self._run_once(obj, start, rng))
+        best = min(runs, key=lambda res: res.fun)
+        self._store_population(*best.extras.pop("_pop"))
+        for res in runs:
+            res.extras.pop("_pop", None)
+        if len(runs) > 1:
+            history, running = [], np.inf
+            for res in runs:
+                for v in res.history:
+                    running = min(running, v)
+                    history.append(running)
+            best.history = history
+            best.nit = sum(res.nit for res in runs)
+        best.extras["n_restarts"] = len(runs) - 1
+        best.extras["restart_history"] = [float(res.fun) for res in runs]
+        return best
+
+
+class SimulatedAnnealing(_RestartMixin, PopulationOptimizer):
     """Simulated annealing (Kirkpatrick, Gelatt & Vecchi 1983) with a geometric or
     Boltzmann cooling schedule.
 
@@ -40,13 +70,16 @@ class SimulatedAnnealing(PopulationOptimizer):
     ``step_size`` times the box span times ``sqrt(T / T0)``. After ``restart_patience``
     consecutive non-improving steps the walker is teleported back to the best point found,
     which stops a hot early chain from wandering away and never coming back.
+    ``restarts=k`` reheats ``k`` more times from uniform random points in the box and returns the
+    best run (``extras["restart_history"]`` lists every run's best value).
     """
 
     method = "simulated annealing"
 
     def __init__(self, n_iter=5000, T0=None, cooling="geometric", cooling_rate=None,
                  step_size=0.25, n_probe=50, restart_patience=500, bounds=None,
-                 track_trajectory=False, random_state=None):
+                 track_trajectory=False, random_state=None, restarts=0):
+        self.restarts = int(restarts)
         self.n_iter = n_iter
         self.T0 = T0
         self.cooling = cooling
@@ -82,7 +115,7 @@ class SimulatedAnnealing(PopulationOptimizer):
                 ups.append(dE)
         return float(np.mean(ups) / np.log(2.0)) if ups else 1.0
 
-    def _minimize(self, obj, x0, rng):
+    def _run_once(self, obj, x0, rng):
         bounds = _bounds_or_box(self._resolve_bounds(x0), x0)
         lo, hi = bounds
         span = hi - lo
@@ -112,13 +145,13 @@ class SimulatedAnnealing(PopulationOptimizer):
             history.append(best_f)
             if trajectory:
                 trajectory.append(x.copy())
-        self._store_population(best_x[None, :], [best_f])
         return OptimizeResult(best_x, best_f, nit=int(self.n_iter), converged=True,
                               method=self.method, message="cooling schedule exhausted",
                               history=history, trajectory=trajectory,
                               extras={"acceptance_rate": n_accept / max(1, int(self.n_iter)),
                                       "T0": T0,
-                                      "final_temperature": self._temperature(int(self.n_iter), T0)})
+                                      "final_temperature": self._temperature(int(self.n_iter), T0),
+                                      "_pop": (best_x[None, :], [best_f])})
 
 
 class GeneticAlgorithm(PopulationOptimizer):
@@ -256,7 +289,7 @@ class ParticleSwarmOptimization(PopulationOptimizer):
                               extras={"swarm_spread": float(np.mean(np.std(pos, axis=0)))})
 
 
-class DifferentialEvolution(PopulationOptimizer):
+class DifferentialEvolution(_RestartMixin, PopulationOptimizer):
     """Differential evolution (Storn & Price 1997), ``rand/1/bin`` by default.
 
     The mutation ``a + F * (b - c)`` draws its step length and direction from the population
@@ -264,13 +297,15 @@ class DifferentialEvolution(PopulationOptimizer):
     needs so few hyperparameters. ``strategy="best/1/bin"`` replaces the base vector with
     the incumbent best (faster, more prone to premature convergence) and ``"rand/2/bin"``
     uses two difference vectors (slower, more explorative). Selection is greedy and
-    one-to-one, so the population's best value is monotone.
+    one-to-one, so the population's best value is monotone. ``restarts=k`` re-initialises the
+    population ``k`` more times and returns the best run.
     """
 
     method = "differential evolution"
 
     def __init__(self, population_size=None, n_iter=300, F=0.8, CR=0.9, strategy="rand/1/bin",
-                 tol=1e-12, bounds=None, track_trajectory=False, random_state=None):
+                 tol=1e-12, bounds=None, track_trajectory=False, random_state=None, restarts=0):
+        self.restarts = int(restarts)
         self.population_size = population_size
         self.n_iter = n_iter
         self.F = F
@@ -295,7 +330,7 @@ class DifferentialEvolution(PopulationOptimizer):
             return pop[a] + self.F * (pop[b] - pop[c]) + self.F * (pop[d] - pop[e])
         raise ValueError("strategy must be 'rand/1/bin', 'best/1/bin' or 'rand/2/bin'")
 
-    def _minimize(self, obj, x0, rng):
+    def _run_once(self, obj, x0, rng):
         bounds = _bounds_or_box(self._resolve_bounds(x0), x0)
         lo, hi = bounds
         dim = len(x0)
@@ -323,12 +358,11 @@ class DifferentialEvolution(PopulationOptimizer):
                 converged = True
                 break
         best = int(np.argmin(vals))
-        self._store_population(pop, vals)
         return OptimizeResult(pop[best], float(vals[best]), nit=nit, converged=converged,
                               method=self.method,
                               message="population converged" if converged else "iteration budget exhausted",
                               history=history, trajectory=trajectory,
-                              extras={"strategy": self.strategy})
+                              extras={"strategy": self.strategy, "_pop": (pop, vals)})
 
 
 class CMA_ES(PopulationOptimizer):
@@ -340,12 +374,23 @@ class CMA_ES(PopulationOptimizer):
     step-size adaptation controlling ``sigma``. The learned ``C`` is what makes it the
     strongest derivative-free method on ill-conditioned and non-separable problems; it is
     exposed as ``result_.extras["C"]``.
+
+    ``restarts=k`` adds up to ``k`` restarts from uniform random points in the box:
+    ``restart_strategy="ipop"`` multiplies the population by ``incpopsize`` each time (Auger &
+    Hansen 2005) and ``"bipop"`` interleaves those large-population runs with small-population
+    runs of random step size under an equal evaluation budget (Hansen 2009). With restarts on,
+    a run also stops on TolFun (flat best value over the last ``10 + 30 n / lambda``
+    generations) or an ill-conditioned ``C`` (condition > 1e14); ``max_fevals`` caps the
+    total budget. ``extras["restart_history"]`` lists ``(regime, lambda, best value)`` per run.
     """
 
     method = "cma-es"
 
     def __init__(self, sigma0=0.5, population_size=None, n_iter=500, tol=1e-12,
-                 bounds=None, track_trajectory=False, random_state=None):
+                 bounds=None, track_trajectory=False, random_state=None, restarts=0,
+                 restart_strategy="ipop", incpopsize=2, max_fevals=None):
+        if restart_strategy not in ("ipop", "bipop"):
+            raise ValueError("restart_strategy must be 'ipop' or 'bipop'")
         self.sigma0 = sigma0
         self.population_size = population_size
         self.n_iter = n_iter
@@ -353,11 +398,13 @@ class CMA_ES(PopulationOptimizer):
         self.bounds = bounds
         self.track_trajectory = track_trajectory
         self.random_state = random_state
+        self.restarts = int(restarts)
+        self.restart_strategy = restart_strategy
+        self.incpopsize = int(incpopsize)
+        self.max_fevals = max_fevals
 
-    def _minimize(self, obj, x0, rng):
-        bounds = _normalize_bounds(self.bounds, len(x0))
-        n = len(x0)
-        lam = int(self.population_size or (4 + int(3 * np.log(n))))
+    def _run(self, obj, m0, sigma0, lam, rng, bounds, criteria):
+        n = len(m0)
         mu = lam // 2
         w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1))
         w /= np.sum(w)
@@ -370,15 +417,18 @@ class CMA_ES(PopulationOptimizer):
         damps = 1 + 2 * max(0.0, np.sqrt((mueff - 1) / (n + 1)) - 1) + cs
         chiN = np.sqrt(n) * (1 - 1 / (4 * n) + 1 / (21 * n ** 2))
 
-        m = _clip_to_bounds(x0.copy(), bounds)
-        sigma = float(self.sigma0)
+        m = _clip_to_bounds(m0.copy(), bounds)
+        sigma = float(sigma0)
         C = np.eye(n)
         pc = np.zeros(n)
         ps = np.zeros(n)
         best_x, best_f = m.copy(), obj(m)
         history = [best_f]
         trajectory = []
-        converged, nit = False, 0
+        gen_best = []
+        window = 10 + int(np.ceil(30 * n / lam))
+        converged, nit, reason = False, 0, "iteration budget exhausted"
+        X = vals = None
         for t in range(1, int(self.n_iter) + 1):
             nit = t
             C = 0.5 * (C + C.T)
@@ -410,14 +460,77 @@ class CMA_ES(PopulationOptimizer):
             if self.track_trajectory:
                 trajectory.append(m.copy())
             if sigma * np.sqrt(np.max(np.diag(C))) < self.tol:
-                converged = True
+                converged, reason = True, "step size collapsed"
                 break
-        self._store_population(X, vals)
-        return OptimizeResult(best_x, best_f, nit=nit, converged=converged,
-                              method=self.method,
-                              message="step size collapsed" if converged else "iteration budget exhausted",
-                              history=history, trajectory=trajectory,
-                              extras={"sigma": sigma, "C": C, "population_size": lam})
+            if criteria:
+                gen_best.append(float(vals[order[0]]))
+                recent = gen_best[-window:]
+                if (len(gen_best) >= window and
+                        max(recent) - min(recent) < 1e-12 * max(1.0, abs(best_f))):
+                    converged, reason = True, "TolFun"
+                    break
+                if eigvals.max() / eigvals.min() > 1e14:
+                    converged, reason = True, "ConditionCov"
+                    break
+                if self.max_fevals is not None and obj.n_evals >= self.max_fevals:
+                    reason = "evaluation budget exhausted"
+                    break
+        return {"x": best_x, "f": best_f, "history": history, "trajectory": trajectory,
+                "nit": nit, "converged": converged, "message": reason, "sigma": sigma, "C": C,
+                "X": X, "vals": vals}
+
+    def _minimize(self, obj, x0, rng):
+        bounds = _normalize_bounds(self.bounds, len(x0))
+        box = _bounds_or_box(bounds, x0)
+        n = len(x0)
+        lam0 = int(self.population_size or (4 + int(3 * np.log(n))))
+        criteria = self.restarts > 0
+        runs, info = [], []
+        large_budget = small_budget = 0
+        large_count = 0
+        for r in range(self.restarts + 1):
+            if r > 0 and self.max_fevals is not None and obj.n_evals >= self.max_fevals:
+                break
+            if r == 0:
+                regime, lam, sigma0, start = "initial", lam0, float(self.sigma0), x0
+            else:
+                start = _uniform_population(1, box, rng)[0]
+                small = (self.restart_strategy == "bipop" and small_budget < large_budget)
+                if small:
+                    lam_large = lam0 * self.incpopsize ** max(large_count, 1)
+                    u = rng.random()
+                    lam = max(lam0, int(lam0 * (0.5 * lam_large / lam0) ** (u ** 2)))
+                    sigma0 = float(self.sigma0) * 10.0 ** (-2.0 * rng.random())
+                    regime = "small"
+                else:
+                    large_count += 1
+                    lam = lam0 * self.incpopsize ** large_count
+                    sigma0, regime = float(self.sigma0), "large"
+            before = obj.n_evals
+            run = self._run(obj, start, sigma0, lam, rng, bounds, criteria)
+            spent = obj.n_evals - before
+            if regime == "small":
+                small_budget += spent
+            else:
+                large_budget += spent
+            runs.append(run)
+            info.append((regime, lam, float(run["f"])))
+        best_i = min(range(len(runs)), key=lambda i: runs[i]["f"])
+        best = runs[best_i]
+        history, running = [], np.inf
+        for run in runs:
+            for v in run["history"]:
+                running = min(running, v)
+                history.append(running)
+        self._store_population(best["X"], best["vals"])
+        message = best["message"]
+        return OptimizeResult(best["x"], best["f"], nit=sum(d["nit"] for d in runs),
+                              converged=best["converged"], method=self.method,
+                              message=message, history=history,
+                              trajectory=best["trajectory"],
+                              extras={"sigma": best["sigma"], "C": best["C"],
+                                      "population_size": info[best_i][1],
+                                      "n_restarts": len(runs) - 1, "restart_history": info})
 
 
 class BayesianOptimization(PopulationOptimizer):
@@ -427,8 +540,12 @@ class BayesianOptimization(PopulationOptimizer):
     observations so far, then picks the next point by maximizing an acquisition function --
     ``"ei"`` (expected improvement, the default), ``"ucb"`` (lower confidence bound, since
     we minimize) or ``"pi"`` (probability of improvement). The initial design is a Latin
-    hypercube from :mod:`stochpylib.montecarlo`, and the acquisition is maximized by
-    multi-start :class:`~stochpylib.optimization.LBFGS` over a random candidate set.
+    hypercube from :mod:`stochpylib.montecarlo`. The acquisition is maximized by scoring a
+    random candidate set and, with ``polish=True``, refining the best ``n_polish`` candidates
+    with :class:`~stochpylib.optimization.LBFGS` (finite-difference gradient, clipped to the
+    box). ``fit_hyperparams=True`` re-selects the Matern length scale each iteration by
+    maximizing the GP log marginal likelihood over a log grid, with the signal variance fixed
+    by the standardized responses.
 
     This is the method for expensive objectives: it spends real compute per iteration to
     minimize the *number* of objective evaluations, so on a cheap objective it is far slower
@@ -439,7 +556,11 @@ class BayesianOptimization(PopulationOptimizer):
 
     def __init__(self, n_init=8, n_iter=25, acquisition="ei", xi=0.01, kappa=2.0,
                  n_candidates=500, length_scale=1.0, nu=2.5, noise=1e-06, bounds=None,
-                 track_trajectory=False, random_state=None):
+                 track_trajectory=False, random_state=None, polish=True, n_polish=5,
+                 fit_hyperparams=True):
+        self.polish = bool(polish)
+        self.n_polish = int(n_polish)
+        self.fit_hyperparams = bool(fit_hyperparams)
         self.n_init = n_init
         self.n_iter = n_iter
         self.acquisition = acquisition
@@ -483,12 +604,44 @@ class BayesianOptimization(PopulationOptimizer):
             # The surrogate is fitted on the unit cube with standardized responses: a single default
             # length_scale/noise only makes sense once both axes are scale-free.
             y_mu, y_sd = float(np.mean(y)), float(np.std(y)) or 1.0
-            gp = GPRegression(MaternKernel(nu=self.nu, length_scale=self.length_scale),
-                              noise=self.noise).fit((X - lo) / span, (y - y_mu) / y_sd)
+            Xu, yz = (X - lo) / span, (y - y_mu) / y_sd
+            ell = self.length_scale
+            if self.fit_hyperparams and len(y) > 3:
+                best_lml = -np.inf
+                for cand_ell in self.length_scale * np.geomspace(0.1, 3.0, 14):
+                    try:
+                        trial = GPRegression(MaternKernel(nu=self.nu, length_scale=cand_ell),
+                                             noise=max(self.noise, 1e-8)).fit(Xu, yz)
+                        lml = trial.log_marginal_likelihood()
+                    except np.linalg.LinAlgError:
+                        continue
+                    if lml > best_lml:
+                        best_lml, ell = lml, cand_ell
+            gp = GPRegression(MaternKernel(nu=self.nu, length_scale=ell),
+                              noise=self.noise).fit(Xu, yz)
+            best_z = float(yz.min())
+
+            def neg_acq(u):
+                m, sd = gp.predict(np.atleast_2d(np.clip(u, 0.0, 1.0)), return_std=True)
+                return -float(self._acquire(np.asarray(m), np.asarray(sd), best_z)[0])
+
             cand = _uniform_population(int(self.n_candidates), bounds, rng)
-            mu, sd = gp.predict((cand - lo) / span, return_std=True)
-            acq = self._acquire(np.asarray(mu), np.asarray(sd), (float(y.min()) - y_mu) / y_sd)
-            x_next = np.clip(cand[int(np.argmax(acq))], lo, hi)
+            cand_u = (cand - lo) / span
+            mu, sd = gp.predict(cand_u, return_std=True)
+            acq = self._acquire(np.asarray(mu), np.asarray(sd), best_z)
+            x_u = cand_u[int(np.argmax(acq))]
+            if self.polish:
+                from stochpylib.optimization.second_order import LBFGS
+
+                top = np.argsort(-acq)[:max(1, self.n_polish)]
+                best_val = neg_acq(x_u)
+                for i in top:
+                    res = LBFGS(max_iter=30).minimize(neg_acq, cand_u[i]).result_
+                    u = np.clip(res.x, 0.0, 1.0)
+                    val = neg_acq(u)
+                    if val < best_val:
+                        best_val, x_u = val, u
+            x_next = np.clip(lo + x_u * span, lo, hi)
             X = np.vstack([X, x_next])
             y = np.append(y, obj(x_next))
             history.append(float(y.min()))
@@ -501,7 +654,8 @@ class BayesianOptimization(PopulationOptimizer):
                               message="evaluation budget exhausted", history=history,
                               trajectory=trajectory,
                               extras={"X_observed": X, "y_observed": y,
-                                      "acquisition": self.acquisition})
+                                      "acquisition": self.acquisition,
+                                      "length_scale": float(ell)})
 
 
 class AntColony(PopulationOptimizer):

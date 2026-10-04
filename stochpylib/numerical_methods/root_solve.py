@@ -8,6 +8,7 @@ being an invalid bracket (no sign change), which is a usage error.
 
 import numpy as np
 
+from stochpylib import _autodiff
 from stochpylib.numerical_methods._common import _numeric_jacobian
 from stochpylib.numerical_methods._result import RootResult
 
@@ -128,7 +129,8 @@ def NewtonRaphson(f, x0, fprime=None, xtol=1e-12, ftol=0.0, max_iter=100, dampin
         if fprime is not None:
             Jx = np.asarray(fprime(x[0] if scalar else x, *args), dtype=float)
             return np.atleast_2d(Jx) if Jx.ndim < 2 else Jx
-        return _numeric_jacobian(F, x)
+        Jad = _autodiff.try_jacobian(lambda z: f(z[0] if scalar else z, *args), x)
+        return Jad if Jad is not None else _numeric_jacobian(F, x)
 
     x = x0_arr.copy()
     Fx = F(x)

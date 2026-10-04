@@ -80,6 +80,9 @@ def test_conjugate_evidence_matches_numeric_integral_normal():
     assert logZ == pytest.approx(lp_xbar + lp_data - lp_xbar_given_xbar, abs=1e-8)
 
 
+@pytest.mark.slow
+
+
 def test_normal_unknown_var_niw_posterior_and_evidence():
     from stochpylib.bayesian._common import _NormalInverseGamma
     rng = np.random.default_rng(3)
@@ -161,7 +164,7 @@ def test_binomial_and_gamma_and_normal_variance_predictives_match_scipy():
         assert predv.pdf(v) == pytest.approx(stats.t.pdf((v - 1.0) / scale, 2 * a2) / scale, rel=1e-8)
 
 
-def test_gamma_family_no_predictive_but_evidence_ok():
+def test_gamma_family_predictive_matches_scipy_betaprime_and_evidence_ok():
     rng = np.random.default_rng(7)
     k_shape = 3.0
     x = rng.gamma(k_shape, 1 / 2.0, 200)
@@ -169,7 +172,19 @@ def test_gamma_family_no_predictive_but_evidence_ok():
                       method="conjugate")
     assert post.dist.mean() == pytest.approx(2.0, rel=0.15)
     pred = ConjugateFamily("gamma").predictive(post.dist, shape=k_shape)
-    assert pred is None
+    a2, beta2 = post.dist.shape, 1.0 / post.dist.scale
+    ref = stats.betaprime(k_shape, a2, scale=beta2)
+    grid = np.linspace(0.05, 4.0, 40)
+    np.testing.assert_allclose(pred.pdf(grid), ref.pdf(grid), rtol=1e-9)
+    np.testing.assert_allclose(pred.cdf(grid), ref.cdf(grid), rtol=1e-9)
+    np.testing.assert_allclose(pred.ppf([0.05, 0.5, 0.95]), ref.ppf([0.05, 0.5, 0.95]), rtol=1e-8)
+    assert pred.mean() == pytest.approx(ref.mean(), rel=1e-10)
+    assert pred.var() == pytest.approx(ref.var(), rel=1e-10)
+    draws = pred.rvs(20000, random_state=3)
+    assert abs(np.mean(draws) - pred.mean()) < 4 * np.std(draws) / np.sqrt(len(draws))
+    assert posterior_predictive(post, likelihood("gamma", data=x, shape=k_shape),
+                                family="gamma", shape=k_shape).mean() == pytest.approx(
+        pred.mean())
 
 
 def test_posterior_grid_matches_conjugate():
@@ -276,7 +291,7 @@ def test_evidence_auto_dispatch_and_grid_dim_limit():
     Zc = evidence(prior(Beta(1, 1)), likelihood("bernoulli", data=x), method="conjugate")
     assert Za == pytest.approx(Zc)
     with pytest.raises(ValueError):
-        evidence(prior([Normal(0, 1)] * 3), Likelihood(loglik=lambda t, d: 0.0, data=None, dim=3),
+        evidence(prior([Normal(0, 1)] * 4), Likelihood(loglik=lambda t, d: 0.0, data=None, dim=4),
                  method="grid")
 
 
@@ -400,6 +415,9 @@ def test_ep_posterior_logistic_matches_nuts():
     samples = nuts.get_samples()
     se = samples.std(axis=0) / 10
     assert np.all(np.abs(ep.mean_ - samples.mean(axis=0)) < 5 * se)
+
+
+@pytest.mark.slow
 
 
 def test_mfvariational_delegates_to_advanced_mcmc():
@@ -620,6 +638,9 @@ def test_bayesian_linear_bayes_factor_prefers_true_model():
     assert bf.value > 100
 
 
+@pytest.mark.slow
+
+
 def test_bayesian_logistic_matches_statsmodels_and_mcmc_ep():
     sm = pytest.importorskip("statsmodels.api")
     rng = np.random.default_rng(32)
@@ -807,6 +828,9 @@ def test_bayesian_network_sprinkler_query_matches_brute_force():
     assert bn.markov_blanket("Sprinkler") == sorted(["Cloudy", "WetGrass", "Rain"])
 
 
+@pytest.mark.slow
+
+
 def test_dirichlet_process_crp_and_stick_breaking_and_dpmm():
     from stochpylib.distributions import Normal
     dp = DirichletProcess(alpha=2.0, base=Normal(0, 1), truncation=50)
@@ -869,3 +893,339 @@ def test_quickstart_example_runs():
     bf = bayes_factor(model_a, model_b)
     assert bf.extras["jeffreys"] in ("negative", "barely worth mentioning", "substantial",
                                       "strong", "very strong", "decisive")
+
+
+def _normal_mean_evidence_oracle(x, tau, sig):
+    n = len(x)
+    cov = sig ** 2 * np.eye(n) + tau ** 2 * np.ones((n, n))
+    return float(stats.multivariate_normal(np.zeros(n), cov).logpdf(x))
+
+
+def test_evidence_vi_iwae_and_mcmc_bracket_the_exact_log_evidence():
+    x = np.random.default_rng(5).normal(0.7, 1.0, 25)
+    exact = _normal_mean_evidence_oracle(x, 2.0, 1.0)
+    pr, lik = prior(Normal(0, 2.0)), likelihood("normal", data=x, sigma=1.0)
+    vi = evidence(pr, lik, method="vi", random_state=1, n_iter=800)
+    iw = evidence(pr, lik, method="iwae", random_state=1, n_iter=800, k=4000)
+    br = evidence(pr, lik, method="mcmc", random_state=1, n_samples=2000)
+    assert vi <= exact + 1e-2 and exact - vi < 0.15
+    assert abs(iw - exact) < 2e-2 and iw >= vi - 1e-2
+    assert abs(br - exact) < 5e-2
+
+
+def test_bayesian_logistic_vi_runs_and_agrees_with_laplace():
+    rng = np.random.default_rng(31)
+    X = rng.standard_normal((120, 2))
+    p = special.expit(0.5 + X @ np.array([1.5, -1.0]))
+    y = (rng.random(120) < p).astype(float)
+    lap = BayesianLogistic(method="laplace").fit(X, y)
+    vi = BayesianLogistic(method="vi", random_state=2).fit(X, y)
+    se = np.sqrt(np.diag(lap.cov_))
+    assert np.all(np.abs(vi.coef_ - lap.coef_) < 3 * se)
+    assert vi.log_evidence_ <= lap.log_evidence_laplace_ + 0.5
+
+
+def test_mfvariational_accepts_an_analytic_gradient():
+    vi = MFVariational(lambda t: -0.5 * np.sum((t - 2.0) ** 2), 2,
+                       grad_log_prob=lambda t: -(t - 2.0), n_iter=400, random_state=3)
+    np.testing.assert_allclose(vi.mean_, [2.0, 2.0], atol=0.2)
+
+
+@pytest.mark.slow
+
+
+def test_ep_vector_sites_are_exact_for_gaussian_likelihoods_and_match_nuts_for_softmax():
+    rng = np.random.default_rng(3)
+    d, n = 3, 8
+    A = rng.standard_normal((n, 2, d))
+    c = np.array([1.0, -2.0])
+    sig = 0.5
+    y = np.einsum("nqd,d,q->n", A, np.array([0.5, -1.0, 0.3]), c) + sig * rng.standard_normal(n)
+    V0 = 2.0 * np.eye(d)
+    ep = EP_Posterior(np.zeros(d), V0, A, lambda F, i: -0.5 * (y[i] - F @ c) ** 2 / sig ** 2,
+                      n_iter=30, damping=1.0)
+    Xe = np.einsum("nqd,q->nd", A, c)
+    Vex = np.linalg.inv(np.linalg.inv(V0) + Xe.T @ Xe / sig ** 2)
+    np.testing.assert_allclose(ep.mean_, Vex @ (Xe.T @ y / sig ** 2), atol=1e-6)
+    np.testing.assert_allclose(ep.cov_, Vex, atol=1e-6)
+    cov = sig ** 2 * np.eye(n) + Xe @ V0 @ Xe.T
+    exact = stats.multivariate_normal(np.zeros(n), cov).logpdf(y)
+    assert ep.log_evidence_ + n * (-0.5 * np.log(2 * np.pi * sig ** 2)) == pytest.approx(exact, abs=1e-6)
+
+    K, p, N = 3, 2, 30
+    X = rng.standard_normal((N, p))
+    Wt = np.array([[1.5, -1.0], [-1.0, 1.0], [0.0, 0.0]])
+    lab = np.array([rng.choice(K, p=special.softmax(Wt @ x)) for x in X])
+    A3 = np.zeros((N, K, K * p))
+    for i in range(N):
+        for k in range(K):
+            A3[i, k, k * p:(k + 1) * p] = X[i]
+    pv = 4.0
+    ep3 = EP_Posterior(np.zeros(K * p), pv * np.eye(K * p), A3,
+                       lambda F, i: F[:, lab[i]] - special.logsumexp(F, axis=1),
+                       n_iter=40, damping=0.7)
+
+    def lp(th):
+        F = A3 @ th
+        return float(np.sum(F[np.arange(N), lab] - special.logsumexp(F, axis=1)) - 0.5 * th @ th / pv)
+
+    from stochpylib.advanced_mcmc import ESS, NoUTurnSampler
+    nuts = NoUTurnSampler(lp, n_samples=1200, n_warmup=600, n_chains=2)
+    nuts.sample(np.zeros(K * p), random_state=2)
+    draws = nuts.get_samples()
+    mcse = draws.std(axis=0) / np.sqrt(np.atleast_1d(ESS(nuts.chains_, "mean")))
+    assert np.all(np.abs(ep3.mean_ - draws.mean(axis=0)) < 5 * mcse + 0.15)
+
+
+def test_mixture_model_poisson_bernoulli_and_exponential_families_recover_parameters():
+    rng = np.random.default_rng(11)
+    lab = rng.random(300) < 0.4
+    xp = np.where(lab, rng.poisson(9.0, 300), rng.poisson(2.0, 300))
+    mp = MixtureModel(2, family="poisson", n_samples=300, n_warmup=150, random_state=1).fit(xp)
+    assert mp.means_.shape == (2,)
+    np.testing.assert_allclose(mp.means_, [2.0, 9.0], rtol=0.12)
+    assert mp.weights_[1] == pytest.approx(lab.mean(), abs=0.07)
+    x2 = np.column_stack([xp, np.where(lab, rng.poisson(1.0, 300), rng.poisson(6.0, 300))])
+    mp2 = MixtureModel(2, family="poisson", n_samples=250, n_warmup=120, random_state=1).fit(x2)
+    assert mp2.means_.shape == (2, 2)
+    np.testing.assert_allclose(mp2.means_, [[2.0, 6.0], [9.0, 1.0]], rtol=0.15)
+    assert mp2.sample(5, random_state=0).shape == (5, 2)
+
+    pb = np.array([[0.9, 0.8, 0.1], [0.1, 0.2, 0.9]])
+    z = rng.random(400) < 0.5
+    xb = (rng.random((400, 3)) < np.where(z[:, None], pb[0], pb[1])).astype(float)
+    mb = MixtureModel(2, family="bernoulli", n_samples=300, n_warmup=150, random_state=2).fit(xb)
+    np.testing.assert_allclose(np.sort(mb.means_[:, 0]), [0.1, 0.9], atol=0.12)
+    resp = mb.predict_proba(xb)
+    assert np.allclose(resp.sum(axis=1), 1.0)
+    assert abs(np.mean(np.argmax(resp, axis=1) == (mb.means_[:, 0].argmax() == 0) ^ z) - 1.0) < 0.1 \
+        or abs(np.mean(np.argmax(resp, axis=1) == z) - 1.0) < 0.1
+    assert np.all(np.isfinite(mb.score_samples(xb[:5])))
+
+    me = MixtureModel(2, family="exponential", n_samples=250, n_warmup=120, random_state=2).fit(
+        np.where(z, rng.exponential(1 / 6.0, 400), rng.exponential(1 / 0.5, 400)))
+    assert me.means_[0] < 1.0 and me.means_[1] > 3.0
+    with pytest.raises(ValueError):
+        MixtureModel(2, family="weibull")
+
+
+def test_mixture_bernoulli_matches_a_hand_written_em_fixed_point():
+    rng = np.random.default_rng(12)
+    pb = np.array([[0.85, 0.15], [0.2, 0.9]])
+    z = rng.random(500) < 0.5
+    X = (rng.random((500, 2)) < np.where(z[:, None], pb[0], pb[1])).astype(float)
+    pi, th = np.array([0.5, 0.5]), np.array([[0.7, 0.3], [0.3, 0.7]])
+    for _ in range(300):
+        logr = np.log(pi) + np.stack([(X * np.log(th[k]) + (1 - X) * np.log1p(-th[k])).sum(1)
+                                      for k in range(2)], 1)
+        r = special.softmax(logr, axis=1)
+        pi = r.mean(0)
+        th = (r.T @ X) / r.sum(0)[:, None]
+    gibbs = MixtureModel(2, family="bernoulli", n_samples=300, n_warmup=150, random_state=3).fit(X)
+    order = np.argsort(th[:, 0])
+    np.testing.assert_allclose(np.sort(gibbs.means_[:, 0]), th[order, 0], atol=0.06)
+
+
+def test_dirichlet_process_poisson_and_bernoulli_families_find_the_clusters():
+    rng = np.random.default_rng(13)
+    lab = rng.random(100) < 0.5
+    counts = np.where(lab, rng.poisson(30.0, 100), rng.poisson(2.0, 100))
+    dp = DirichletProcess(alpha=0.3, family="poisson").fit(counts, n_samples=60, n_warmup=40,
+                                                          random_state=3)
+    assert 2 <= dp.n_clusters_ <= 6
+    co = dp.co_clustering_matrix()
+    assert co[np.ix_(lab, lab)].mean() > 0.4 and co[np.ix_(~lab, ~lab)].mean() > 0.4
+    assert co[np.ix_(lab, ~lab)].mean() < 0.05
+    pb = np.array([[0.95, 0.9, 0.05], [0.05, 0.1, 0.95]])
+    X = (rng.random((100, 3)) < np.where(lab[:, None], pb[0], pb[1])).astype(float)
+    dpb = DirichletProcess(alpha=0.3, family="bernoulli").fit(X, n_samples=80, n_warmup=60,
+                                                             random_state=4)
+    assert 2 <= dpb.n_clusters_ <= 5
+    cob = dpb.co_clustering_matrix()
+    assert cob[np.ix_(lab, ~lab)].mean() < 0.12
+    assert cob[np.ix_(lab, lab)].mean() > 0.4 and cob[np.ix_(~lab, ~lab)].mean() > 0.4
+    with pytest.raises(ValueError):
+        DirichletProcess(family="weibull")
+
+
+def _mn_sprinkler():
+    bn = BayesianNetwork()
+    for name in ["Cloudy", "Sprinkler", "Rain", "WetGrass"]:
+        bn.add_node(name, [0, 1])
+    for a, b in [("Cloudy", "Sprinkler"), ("Cloudy", "Rain"), ("Sprinkler", "WetGrass"),
+                 ("Rain", "WetGrass")]:
+        bn.add_edge(a, b)
+    bn.set_cpt("Cloudy", [0.5, 0.5])
+    bn.set_cpt("Sprinkler", [[0.5, 0.5], [0.9, 0.1]])
+    bn.set_cpt("Rain", [[0.8, 0.2], [0.2, 0.8]])
+    wg = np.zeros((2, 2, 2))
+    wg[0, 0], wg[0, 1], wg[1, 0], wg[1, 1] = [1.0, 0.0], [0.1, 0.9], [0.1, 0.9], [0.01, 0.99]
+    bn.set_cpt("WetGrass", wg)
+    return bn
+
+
+def test_bayesian_network_min_fill_order_is_exact_and_handles_query_variables_in_evidence():
+    bn = _mn_sprinkler()
+    elim = bn._min_fill_order([(("Cloudy", "Sprinkler"), None), (("Cloudy", "Rain"), None),
+                               (("Sprinkler", "Rain", "WetGrass"), None)],
+                              ["Cloudy", "Sprinkler", "Rain"])
+    assert elim[0] == "Cloudy"
+    res = bn.query(["Rain", "Sprinkler"], {"WetGrass": 1})
+    num = np.zeros((2, 2))
+    for c in (0, 1):
+        for s_ in (0, 1):
+            for r in (0, 1):
+                num[r, s_] += bn.joint_probability(
+                    {"Cloudy": c, "Sprinkler": s_, "Rain": r, "WetGrass": 1})
+    np.testing.assert_allclose(np.asarray(res), num / num.sum(), atol=1e-12)
+    both = bn.query(["WetGrass", "Rain"], {"WetGrass": 1})
+    assert both.shape == (2, 2) and both[0].sum() == 0.0
+    np.testing.assert_allclose(both[1], np.asarray(bn.query(["Rain"], {"WetGrass": 1})), atol=1e-12)
+
+
+def test_bayesian_network_gaussian_chain_matches_closed_form_conditioning():
+    bn = BayesianNetwork()
+    for name in "ABC":
+        bn.add_node(name, kind="gaussian")
+    bn.add_edge("A", "B")
+    bn.add_edge("B", "C")
+    bn.set_linear_gaussian("A", 1.0, sigma=2.0)
+    bn.set_linear_gaussian("B", 0.5, {"A": 0.8}, sigma=1.0)
+    bn.set_linear_gaussian("C", -1.0, {"B": 1.5}, sigma=0.5)
+    cov = np.array([[4.0, 3.2, 4.8], [3.2, 3.56, 5.34], [4.8, 5.34, 1.5 ** 2 * 3.56 + 0.25]])
+    mean = np.array([1.0, 1.3, 0.95])
+    res = bn.query_gaussian(["A", "C"], {"B": 2.0})
+    K = cov[np.ix_([0, 2], [1])] / cov[1, 1]
+    np.testing.assert_allclose(res.mean, mean[[0, 2]] + (K * (2.0 - mean[1])).ravel(), atol=1e-12)
+    np.testing.assert_allclose(res.cov, cov[np.ix_([0, 2], [0, 2])] - K @ cov[[[1]], [[0, 2]]],
+                               atol=1e-12)
+    prior_res = bn.query_gaussian(["A", "B", "C"])
+    np.testing.assert_allclose(prior_res.cov, cov, atol=1e-12)
+    draws = bn.sample_gaussian(40000, random_state=1)
+    assert abs(draws["C"].mean() - 0.95) < 5 * draws["C"].std() / np.sqrt(40000)
+    with pytest.raises(ValueError):
+        bn.add_node("D", [0, 1])
+        bn.add_edge("A", "D")
+
+
+def test_bayesian_network_conditional_linear_gaussian_matches_brute_force_mixture():
+    bn = BayesianNetwork()
+    bn.add_node("D", [0, 1])
+    bn.add_node("X", kind="gaussian")
+    bn.add_edge("D", "X")
+    bn.set_cpt("D", [0.3, 0.7])
+    bn.set_linear_gaussian("X", {(0,): -2.0, (1,): 3.0}, sigma={(0,): 1.0, (1,): 2.0})
+    y = 0.5
+    post = bn.query(["D"], {"X": y})
+    like = np.array([stats.norm(-2.0, 1.0).pdf(y), stats.norm(3.0, 2.0).pdf(y)]) * [0.3, 0.7]
+    np.testing.assert_allclose(np.asarray(post), like / like.sum(), atol=1e-12)
+    mix = bn.query_gaussian(["X"])
+    assert mix.mean[0] == pytest.approx(0.3 * -2.0 + 0.7 * 3.0)
+    assert mix.cov[0, 0] == pytest.approx(0.3 * 1.0 + 0.7 * 4.0
+                                          + 0.3 * 0.7 * 25.0, rel=1e-12)
+    given_d = bn.query_gaussian(["X"], {"D": 1})
+    assert given_d.mean[0] == pytest.approx(3.0) and len(given_d.components) == 1
+
+
+@pytest.mark.slow
+
+
+def test_grid_posterior_supports_three_parameters_and_matches_the_conjugate_evidence():
+    rng = np.random.default_rng(21)
+    x = rng.normal([0.3, -0.5, 1.0], 1.0, size=(30, 3))
+    cov = np.eye(3)
+    lik = Likelihood(loglik=lambda t, d: float(np.sum(stats.norm.logpdf(d, t, 1.0))), data=x, dim=3)
+    pr = prior([Normal(0, 2.0)] * 3)
+    post = posterior(pr, lik, method="grid", n_grid=61)
+    exact = posterior(prior(MultivariateNormal(np.zeros(3), 4.0 * cov)),
+                      likelihood("mvnormal", data=x, cov=cov), method="conjugate")
+    np.testing.assert_allclose(post.mean_, exact.mean_, atol=2e-3)
+    assert post.log_evidence_ == pytest.approx(exact.log_evidence_, abs=2e-3)
+    four = Likelihood(loglik=lambda t, d: 0.0, data=None, dim=4)
+    with pytest.raises(ValueError):
+        evidence(prior([Normal(0, 1)] * 4), four, method="grid")
+
+
+def test_sparse_grid_evidence_matches_independent_quadrature_in_five_dimensions():
+    from scipy import integrate
+    y = np.array([2, 5, 1, 7, 3])
+    lik = Likelihood(loglik=lambda t, d: float(np.sum(d * t - np.exp(t) - special.gammaln(d + 1))),
+                     data=y, dim=5)
+    pr = prior([Normal(0.0, 1.5)] * 5)
+    exact = 0.0
+    for yj in y:
+        f = lambda t: np.exp(yj * t - np.exp(t) - special.gammaln(yj + 1)) * stats.norm.pdf(t, 0, 1.5)
+        exact += np.log(integrate.quad(f, -12, 12, epsabs=1e-13, epsrel=1e-13)[0])
+    post = posterior(pr, lik, method="sparse_grid", level=5)
+    assert post.log_evidence_ == pytest.approx(exact, abs=5e-4)
+    finer = posterior(pr, lik, method="sparse_grid", level=6)
+    assert abs(finer.log_evidence_ - exact) < abs(post.log_evidence_ - exact) < 5e-4
+    assert abs(finer.log_evidence_ - exact) < 5e-5
+    assert evidence(pr, lik, method="sparse_grid", level=5) == pytest.approx(post.log_evidence_)
+    assert post.mean_.shape == (5,) and post.extras["n_nodes"] > 100
+    with pytest.raises(ValueError):
+        posterior(prior([Normal(0, 1)] * 11), Likelihood(loglik=lambda t, d: 0.0, data=None, dim=11),
+                  method="sparse_grid")
+
+
+def test_hierarchical_poisson_and_binomial_match_a_pooled_oracle_and_report_likelihoods():
+    rng = np.random.default_rng(22)
+    J, n_per = 6, 25
+    theta_true = rng.normal(1.2, 0.4, J)
+    groups = np.repeat(np.arange(J), n_per)
+    y = rng.poisson(np.exp(theta_true[groups]))
+    m = HierarchicalModel(likelihood="poisson", n_samples=600, n_warmup=400, random_state=3)
+    m.fit(y, groups=groups)
+    emp = np.log(np.array([y[groups == j].mean() for j in range(J)]))
+    np.testing.assert_allclose(m.theta_mean_, emp, atol=0.15)
+    assert m.mu_mean_ == pytest.approx(emp.mean(), abs=0.25)
+    ll = m.pointwise_log_lik()
+    assert ll.shape == (600, J * n_per) and np.all(np.isfinite(ll))
+
+    trials = np.full(J * 20, 30)
+    groups_b = np.repeat(np.arange(J), 20)
+    p_true = special.expit(rng.normal(-0.3, 0.5, J))
+    yb = rng.binomial(30, p_true[groups_b])
+    mb = HierarchicalModel(likelihood="binomial", n_samples=600, n_warmup=400, random_state=4)
+    mb.fit(yb, groups=groups_b, n_trials=trials)
+    emp_b = special.logit(np.array([yb[groups_b == j].mean() / 30 for j in range(J)]))
+    np.testing.assert_allclose(mb.theta_mean_, emp_b, atol=0.2)
+    assert mb.pointwise_log_lik().shape == (600, J * 20)
+    with pytest.raises(ValueError):
+        mb.fit(yb, groups=groups_b)
+    with pytest.raises(ValueError):
+        HierarchicalModel(likelihood="gamma")
+
+
+def test_hierarchical_three_levels_collapse_to_two_when_the_middle_variance_vanishes():
+    rng = np.random.default_rng(23)
+    G, per, n_per = 4, 3, 15
+    phi = rng.normal(1.0, 1.5, G)
+    parent = np.repeat(np.arange(G), per)
+    groups = np.repeat(np.arange(G * per), n_per)
+    theta = phi[parent] + rng.normal(0.0, 0.3, G * per)
+    y = rng.normal(theta[groups], 1.0)
+    three = HierarchicalModel(levels=3, tau_prior="fixed", n_samples=2500, n_warmup=500,
+                              tau_mu=1e3, random_state=5).fit(y, groups=groups, parent=parent, tau=1e-6)
+    super_id = parent[groups]
+    two = HierarchicalModel(tau_prior="inv_gamma", n_samples=2500, n_warmup=500, tau_mu=1e3,
+                            random_state=6).fit(y, groups=super_id)
+    np.testing.assert_allclose(three.phi_samples_.mean(axis=0), two.theta_mean_, atol=0.1)
+    assert three.mu_mean_ == pytest.approx(two.mu_mean_, abs=0.5)
+    free = HierarchicalModel(levels=3, n_samples=800, n_warmup=400, random_state=7).fit(
+        y, groups=groups, parent=parent)
+    assert free.tau_mean_ > 0.05 and free.kappa_samples_.shape == (800,)
+    assert free.theta_samples_.shape == (800, G * per) and free.shrinkage_.shape == (G * per,)
+    with pytest.raises(ValueError):
+        HierarchicalModel(levels=3).fit(y, groups=groups)
+    with pytest.raises(ValueError):
+        HierarchicalModel(levels=3, likelihood="poisson")
+
+
+def test_hierarchical_mode_a_pointwise_log_lik_is_the_normal_density():
+    y = np.array([28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0])
+    sigma = np.array([15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0])
+    m = HierarchicalModel(n_samples=300, n_warmup=200, random_state=8).fit(y, sigma=sigma)
+    ll = m.pointwise_log_lik()
+    expect = stats.norm.logpdf(y[None, :], m.theta_samples_, sigma[None, :])
+    np.testing.assert_allclose(ll, expect, atol=1e-10)

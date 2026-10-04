@@ -5,6 +5,7 @@ Tang's OA-based Latin hypercube). All points live in the unit cube ``[0, 1]^d``
 (``Design.space == "unit"``); :meth:`Design.to_natural` maps them onto real bounds.
 """
 
+import itertools
 import math
 
 import numpy as np
@@ -152,6 +153,43 @@ def _enclosing_center(P, n_steps=50):
     return c
 
 
+def _exact_fill_distance(X):
+    """Exact fill distance of ``X`` in the unit cube for ``dim <= 2``.
+
+    The farthest point of the cube from the design is a Voronoi vertex (a circumcentre), the meeting of
+    a Voronoi edge (pairwise bisector) with the boundary, or a cube corner, so the maximum nearest-point
+    distance over those candidates is exact."""
+    X = np.asarray(X, dtype=float)
+    n, d = X.shape
+    if d == 1:
+        x = np.sort(X[:, 0])
+        gaps = np.diff(x) / 2.0 if n > 1 else np.zeros(0)
+        return float(max(x[0], 1.0 - x[-1], gaps.max(initial=0.0)))
+    cand = [np.array(c, dtype=float) for c in itertools.product((0.0, 1.0), repeat=2)]
+    for i, j in itertools.combinations(range(n), 2):
+        a, b = X[i], X[j]
+        mid, nrm = (a + b) / 2.0, b - a
+        for axis in (0, 1):
+            if abs(nrm[1 - axis]) < 1e-14:
+                continue
+            for edge in (0.0, 1.0):
+                t = (nrm @ mid - nrm[axis] * edge) / nrm[1 - axis]
+                pt = np.empty(2)
+                pt[axis], pt[1 - axis] = edge, t
+                cand.append(pt)
+    for i, j, k in itertools.combinations(range(n), 3):
+        a, b, c = X[i], X[j], X[k]
+        det = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
+        if abs(det) < 1e-14:
+            continue
+        sa, sb, sc = a @ a, b @ b, c @ c
+        cand.append(np.array([(sa * (b[1] - c[1]) + sb * (c[1] - a[1]) + sc * (a[1] - b[1])) / det,
+                              (sa * (c[0] - b[0]) + sb * (a[0] - c[0]) + sc * (b[0] - a[0])) / det]))
+    C = np.array(cand)
+    C = C[np.all((C >= -1e-12) & (C <= 1 + 1e-12), axis=1)]
+    return float(np.sqrt(np.max(np.min(((C[:, None, :] - X[None, :, :]) ** 2).sum(-1), axis=1))))
+
+
 class MinimaxDesign(DesignGenerator):
     """Minimax design: minimizes the fill distance (the largest distance from any point of
     the cube to its nearest run).
@@ -159,9 +197,13 @@ class MinimaxDesign(DesignGenerator):
     The cube is represented by ``n_ref`` Sobol reference points. The design starts from a
     k-means (Lloyd) clustering of the references and then repeatedly moves every run to
     the approximate minimum-enclosing-ball centre of its Voronoi cell -- the minimax
-    analogue of Lloyd's centroid step -- keeping the best iterate. The reported
-    ``fill_distance`` is measured on the reference set.
+    analogue of Lloyd's centroid step -- keeping the best iterate. For ``dim <= 2`` and up to
+    ``_EXACT_MAX_RUNS`` runs the reported ``fill_distance`` is the *exact* value
+    (``properties["fill_distance_exact"]`` is True); otherwise it is measured on the reference set
+    (a lower bound of the true fill distance) and ``fill_distance_reference`` always holds that value.
     """
+
+    _EXACT_MAX_RUNS = 60
 
     kind = "minimax"
 
@@ -205,8 +247,11 @@ class MinimaxDesign(DesignGenerator):
                 stale += 1
                 if stale >= 5:
                     break
+        exact = self.dim <= 2 and self.n <= self._EXACT_MAX_RUNS
+        fill = _exact_fill_distance(best) if exact else best_fill
         return _unit_design(best, self.kind, self.bounds,
-                            {"fill_distance": best_fill, "n_ref": self.n_ref,
+                            {"fill_distance": fill, "fill_distance_reference": best_fill,
+                             "fill_distance_exact": exact, "n_ref": self.n_ref,
                              "min_distance": _min_distance(best)})
 
 

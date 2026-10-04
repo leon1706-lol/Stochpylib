@@ -117,20 +117,60 @@ class RiskResult(MCResult):
     expected_shortfall: float = float("nan")
 
 
-def risk_analysis(samples, alpha=0.95):
-    """Historical VaR/ES from a 1-D array of P&L or returns (loss = negative outcome).
+def _quantile_se(losses, q, alpha):
+    """Asymptotic standard error of a sample quantile: ``sqrt(alpha (1 - alpha) / n) / f(q)`` with
+    the density at ``q`` taken from a central difference of the empirical cdf over a ``n^(-1/3)``-scaled window."""
+    n = len(losses)
+    h = max(float(np.std(losses)) * n ** (-1.0 / 3.0), 1e-12)
+    dens = (np.mean(losses <= q + h) - np.mean(losses <= q - h)) / (2.0 * h)
+    return float(np.sqrt(alpha * (1.0 - alpha) / n) / dens) if dens > 0 else float("nan")
 
-    Returns a :class:`RiskResult`: ``estimate`` is the alpha-VaR (the quantile of the
-    loss distribution), ``extras['expected_shortfall']`` is the mean loss beyond VaR.
+
+def risk_analysis(samples, alpha=0.95, method="historical", horizon=1, n_sims=10_000,
+                  random_state=None):
+    """VaR/ES from a 1-D array of P&L or returns (loss = negative outcome).
+
+    ``method="historical"`` (default): the quantile of the observed losses. ``method="filtered"``:
+    filtered historical simulation (Barone-Adesi, Giannopoulos & Vosper 1999) -- a GARCH(1,1) with a
+    constant mean is fitted to ``samples`` (a time-ordered series), its standardised residuals are
+    bootstrapped through the fitted variance recursion for ``horizon`` steps and ``n_sims`` paths, so
+    the risk figure reflects the *current* volatility rather than the sample average.
+
+    Returns a :class:`RiskResult`: ``estimate`` is the alpha-VaR (the quantile of the loss
+    distribution), ``std_error`` its asymptotic quantile standard error, ``extras['expected_shortfall']``
+    the mean loss beyond VaR; filtered results also carry ``extras['sigma_forecast']`` (the one-step
+    volatility used) and ``extras['horizon']``.
     """
     arr = np.asarray(samples, dtype=float).reshape(-1)
-    losses = -arr
+    extras = {"alpha": alpha}
+    if method == "historical":
+        losses = -arr
+    elif method == "filtered":
+        from stochpylib.timeseries import GARCH
+
+        rng = _rng(random_state)
+        garch = GARCH(1, 1, mean="const").fit(arr)
+        z = garch.standardized_residuals()
+        e_last, s2_last = float(garch.residuals()[-1]), float(garch.sigma2_[-1])
+        s2 = float(garch._one_step_ahead_variance(e_last, s2_last))
+        extras["sigma_forecast"] = float(np.sqrt(s2))
+        extras["horizon"] = int(horizon)
+        ret = np.zeros(int(n_sims))
+        s2 = np.full(int(n_sims), s2)
+        for _ in range(int(horizon)):
+            e = np.sqrt(s2) * rng.choice(z, size=int(n_sims))
+            ret += garch.mu_ + e
+            s2 = garch._one_step_ahead_variance(e, s2)
+        losses = -ret
+    else:
+        raise ValueError("method must be 'historical' or 'filtered'")
     q = float(np.quantile(losses, alpha))
     tail = losses[losses >= q]
     es = float(tail.mean()) if len(tail) else q
+    extras["expected_shortfall"] = es
     res = RiskResult(
-        estimate=q, std_error=float("nan"), n_samples=len(arr), method="historical",
-        extras={"alpha": alpha, "expected_shortfall": es},
+        estimate=q, std_error=_quantile_se(losses, q, alpha), n_samples=len(losses), method=method,
+        extras=extras,
     )
     res.expected_shortfall = es
     return res

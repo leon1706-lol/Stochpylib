@@ -43,15 +43,15 @@ submodules, natively on numpy/scipy.
   transfer-entropy family discretise by design (histogram bins / quantile bands)
   — this is an estimator choice, documented per function, not an approximation bug.
 
-## Known limitations
+## New in V0.20.5
 
-- `DifferentialEntropy` is a plugin histogram estimator — biased for smooth
-  densities on few samples; no kNN/Kozachenko estimator yet.
-- `TransferEntropy` bias floor for independent data is measurable but nonzero
-  (permutation-free discretised MI); use the shuffled-baseline comparison shown
-  in the tests before interpreting small values.
-- Channel capacities cover the three canonical discrete memoryless channels,
-  not arbitrary channel matrices.
+- **`DifferentialEntropy(method="knn", k=3)`** (Kozachenko-Leonenko, any dimension, via the native neighbour search `_neighbors.py`).
+- **`TransferEntropy(method="ksg", n_shuffles=..., binning=...)`**: a KSG estimator, equal-frequency binning, and shuffle-surrogate bias correction with `bias_`, corrected `result_` and `pvalue_`.
+- **`ChannelCapacity(channel_matrix=P)`** by Blahut-Arimoto for any discrete memoryless channel (`input_distribution_`), with the Z-channel closed form fixed; `MultiInformation` and `DirectedInformation` corrected.
+
+## Notes
+
+- Plug-in (`histogram`) estimators are biased on few samples; prefer `knn`/`ksg` or compare against the shuffled baseline.
 
 Spec: vault `Modules/information_theory.md` (private). Tests:
 `tests/information_theory/tests.py` (55 cases). Bugs found while building this

@@ -26,10 +26,35 @@ class _GradientOptimizer(Optimizer):
 
     ``_update(obj, x, g, state, t)`` returns the new iterate; ``_init_state(dim)`` returns
     the per-algorithm accumulators. Convergence is the shared gradient/step/objective test
-    from ``_common._converged``, so all eight stop on the same terms.
+    from ``_common._converged``, so all eight stop on the same terms. ``lr_schedule`` (``None``,
+    ``"inverse_sqrt"``, ``"inverse"``, ``"exponential"`` with rate ``lr_decay``, or a callable
+    ``t -> multiplier``) shrinks the step over time; the constant-step adaptive methods settle in
+    an ``O(learning_rate)`` neighbourhood of the optimum, which a decaying schedule removes.
     """
 
     method = "gradient"
+    lr_schedule = None
+    lr_decay = 0.01
+    _lr_scale = 1.0
+
+    def _eta(self):
+        """Current learning rate: ``learning_rate`` times the schedule multiplier."""
+        return self.learning_rate * self._lr_scale
+
+    def _schedule_scale(self, t):
+        sched = self.lr_schedule
+        if sched is None:
+            return 1.0
+        if callable(sched):
+            return float(sched(t))
+        if sched == "inverse_sqrt":
+            return 1.0 / np.sqrt(1.0 + self.lr_decay * t)
+        if sched == "inverse":
+            return 1.0 / (1.0 + self.lr_decay * t)
+        if sched == "exponential":
+            return float(np.exp(-self.lr_decay * t))
+        raise ValueError("lr_schedule must be None, 'inverse_sqrt', 'inverse', 'exponential' "
+                         "or a callable t -> multiplier")
 
     def _init_state(self, dim):
         return {}
@@ -48,9 +73,10 @@ class _GradientOptimizer(Optimizer):
         history = [f]
         trajectory = [x.copy()] if getattr(self, "track_trajectory", False) else []
         converged, message, nit = False, "max_iter reached", 0
-        g = obj.grad(x)
+        g = None
         for t in range(1, int(self.max_iter) + 1):
             nit = t
+            self._lr_scale = self._schedule_scale(t)
             g = self._gradient_at(obj, x, rng)
             if not np.all(np.isfinite(g)):
                 message = "non-finite gradient"
@@ -68,6 +94,8 @@ class _GradientOptimizer(Optimizer):
             x, f = x_new, f_new
             if converged:
                 break
+        if g is None:
+            g = obj.grad(x)
         return OptimizeResult(x, f, nit=nit, converged=converged, method=self.method,
                               message=message, jac=g, history=history,
                               trajectory=trajectory)
@@ -87,7 +115,9 @@ class GradientDescent(_GradientOptimizer):
 
     def __init__(self, learning_rate=1.0, line_search=True, max_iter=1000, xtol=1e-10,
                  ftol=1e-12, gtol=1e-8, bounds=None, track_trajectory=False,
-                 random_state=None):
+                 random_state=None, lr_schedule=None, lr_decay=0.01):
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.line_search = line_search
         self.max_iter = max_iter
@@ -100,10 +130,10 @@ class GradientDescent(_GradientOptimizer):
 
     def _update(self, obj, x, g, state, t):
         if not self.line_search:
-            return x - self.learning_rate * g
+            return x - self._eta() * g
         bounds = _normalize_bounds(self.bounds, len(x))
         alpha, x_new, _ = _backtracking_armijo(obj, x, -g, obj(x), g,
-                                               alpha0=self.learning_rate, bounds=bounds)
+                                               alpha0=self._eta(), bounds=bounds)
         return x_new if alpha > 0 else x
 
 
@@ -170,7 +200,10 @@ class AdaGrad(_GradientOptimizer):
 
     def __init__(self, learning_rate=0.5, epsilon=1e-8, max_iter=2000, xtol=0.0,
                  ftol=1e-12, gtol=1e-8, bounds=None, track_trajectory=False,
-                 random_state=None):
+                 random_state=None, lr_schedule=None, lr_decay=0.01, initial_accumulator=0.0):
+        self.initial_accumulator = float(initial_accumulator)
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.epsilon = epsilon
         self.max_iter = max_iter
@@ -182,24 +215,29 @@ class AdaGrad(_GradientOptimizer):
         self.random_state = random_state
 
     def _init_state(self, dim):
-        return {"s": np.zeros(dim)}
+        return {"s": np.full(dim, self.initial_accumulator)}
 
     def _update(self, obj, x, g, state, t):
         state["s"] += g * g
-        return x - self.learning_rate * g / (np.sqrt(state["s"]) + self.epsilon)
+        return x - self._eta() * g / (np.sqrt(state["s"]) + self.epsilon)
 
 
 class RMSProp(_GradientOptimizer):
     """RMSProp (Tieleman & Hinton 2012): AdaGrad with an exponentially decaying second-moment
     accumulator, so the effective step can recover instead of decaying to zero. ``momentum``
-    adds the optional heavy-ball term from the same lecture notes.
+    adds the optional heavy-ball term from the same lecture notes; ``centered=True`` divides by
+    the running gradient *variance* (Graves 2013).
     """
 
     method = "rmsprop"
 
     def __init__(self, learning_rate=0.01, rho=0.9, momentum=0.0, epsilon=1e-8,
                  max_iter=1000, xtol=0.0, ftol=1e-12, gtol=1e-8, bounds=None,
-                 track_trajectory=False, random_state=None):
+                 track_trajectory=False, random_state=None, lr_schedule=None, lr_decay=0.01,
+                 centered=False):
+        self.centered = bool(centered)
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.rho = rho
         self.momentum = momentum
@@ -213,11 +251,15 @@ class RMSProp(_GradientOptimizer):
         self.random_state = random_state
 
     def _init_state(self, dim):
-        return {"s": np.zeros(dim), "v": np.zeros(dim)}
+        return {"s": np.zeros(dim), "v": np.zeros(dim), "m1": np.zeros(dim)}
 
     def _update(self, obj, x, g, state, t):
         state["s"] = self.rho * state["s"] + (1.0 - self.rho) * g * g
-        step = self.learning_rate * g / (np.sqrt(state["s"]) + self.epsilon)
+        denom_sq = state["s"]
+        if self.centered:
+            state["m1"] = self.rho * state["m1"] + (1.0 - self.rho) * g
+            denom_sq = np.maximum(state["s"] - state["m1"] ** 2, 0.0)
+        step = self._eta() * g / (np.sqrt(denom_sq) + self.epsilon)
         state["v"] = self.momentum * state["v"] + step
         return x - state["v"]
 
@@ -237,7 +279,9 @@ class Adadelta(_GradientOptimizer):
 
     def __init__(self, learning_rate=1.0, rho=0.95, epsilon=1e-6, max_iter=5000, xtol=0.0,
                  ftol=1e-12, gtol=1e-8, bounds=None, track_trajectory=False,
-                 random_state=None):
+                 random_state=None, lr_schedule=None, lr_decay=0.01):
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.rho = rho
         self.epsilon = epsilon
@@ -256,7 +300,7 @@ class Adadelta(_GradientOptimizer):
         state["s"] = self.rho * state["s"] + (1.0 - self.rho) * g * g
         step = np.sqrt(state["du"] + self.epsilon) / np.sqrt(state["s"] + self.epsilon) * g
         state["du"] = self.rho * state["du"] + (1.0 - self.rho) * step * step
-        return x - self.learning_rate * step
+        return x - self._eta() * step
 
 
 class AdamOptimizer(_GradientOptimizer):
@@ -272,7 +316,9 @@ class AdamOptimizer(_GradientOptimizer):
 
     def __init__(self, learning_rate=0.05, beta1=0.9, beta2=0.999, epsilon=1e-8,
                  amsgrad=False, max_iter=2000, xtol=0.0, ftol=1e-12, gtol=1e-8,
-                 bounds=None, track_trajectory=False, random_state=None):
+                 bounds=None, track_trajectory=False, random_state=None, lr_schedule=None, lr_decay=0.01):
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.beta1 = beta1
         self.beta2 = beta2
@@ -298,7 +344,7 @@ class AdamOptimizer(_GradientOptimizer):
             denom = np.sqrt(state["vmax"] / (1.0 - self.beta2 ** t)) + self.epsilon
         else:
             denom = np.sqrt(state["v"] / (1.0 - self.beta2 ** t)) + self.epsilon
-        return x - self.learning_rate * m_hat / denom
+        return x - self._eta() * m_hat / denom
 
 
 class NADAM(_GradientOptimizer):
@@ -311,7 +357,9 @@ class NADAM(_GradientOptimizer):
 
     def __init__(self, learning_rate=0.05, beta1=0.9, beta2=0.999, epsilon=1e-8,
                  schedule_decay=0.004, max_iter=2000, xtol=0.0, ftol=1e-12, gtol=1e-8,
-                 bounds=None, track_trajectory=False, random_state=None):
+                 bounds=None, track_trajectory=False, random_state=None, lr_schedule=None, lr_decay=0.01):
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.beta1 = beta1
         self.beta2 = beta2
@@ -339,7 +387,7 @@ class NADAM(_GradientOptimizer):
         m_hat = state["m"] / (1.0 - mu_prod * mu_next)
         m_bar = (1.0 - mu_t) * g_hat + mu_next * m_hat
         v_hat = state["v"] / (1.0 - self.beta2 ** t)
-        return x - self.learning_rate * m_bar / (np.sqrt(v_hat) + self.epsilon)
+        return x - self._eta() * m_bar / (np.sqrt(v_hat) + self.epsilon)
 
 
 class AMSGrad(_GradientOptimizer):
@@ -353,7 +401,9 @@ class AMSGrad(_GradientOptimizer):
 
     def __init__(self, learning_rate=0.05, beta1=0.9, beta2=0.999, epsilon=1e-8,
                  max_iter=2000, xtol=0.0, ftol=1e-12, gtol=1e-8, bounds=None,
-                 track_trajectory=False, random_state=None):
+                 track_trajectory=False, random_state=None, lr_schedule=None, lr_decay=0.01):
+        self.lr_schedule = lr_schedule
+        self.lr_decay = lr_decay
         self.learning_rate = learning_rate
         self.beta1 = beta1
         self.beta2 = beta2
@@ -375,4 +425,4 @@ class AMSGrad(_GradientOptimizer):
         state["vmax"] = np.maximum(state["vmax"], state["v"])
         m_hat = state["m"] / (1.0 - self.beta1 ** t)
         denom = np.sqrt(state["vmax"] / (1.0 - self.beta2 ** t)) + self.epsilon
-        return x - self.learning_rate * m_hat / denom
+        return x - self._eta() * m_hat / denom

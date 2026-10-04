@@ -85,7 +85,7 @@ def test_block_matches_scipy_set_and_gray_order():
 
 
 @pytest.mark.parametrize("name", ["sobol", "halton", "faure", "niederreiter"])
-def test_sequence_uniformity(name):
+def test_sequence_marginals_pass_ks_in_six_dimensions(name):
     pts = M.LowDiscrepancy(name, dim=6).generate(4096)
     assert pts.shape == (4096, 6)
     for d in range(6):
@@ -231,6 +231,9 @@ def test_lhs_one_draw_per_stratum():
     for d in range(3):
         counts = np.histogram(lhs[:, d], bins=128, range=(0, 1))[0]
         assert set(counts) == {1}
+
+
+@pytest.mark.slow
 
 
 def test_conditioned_mc_partial_normal_expectation():
@@ -403,3 +406,106 @@ class TestParallelRetrofit:
         r3 = M.simulate(np.mean, lambda r: r.standard_normal(30), n_simulations=4000,
                         random_state=13, n_jobs=3)
         assert r2.estimate == r3.estimate
+
+
+@pytest.mark.parametrize("dim", [65, 300, 1111])
+def test_sobol_blocks_beyond_64_dimensions_match_scipys_joe_kuo_set(dim):
+    ours = M.SobolSequence(dim).generate_block(10)
+    ref = qmc_mod.Sobol(dim, scramble=False).random_base2(10)
+    assert ours.shape == ref.shape and M.SobolSequence(dim).uses_standard_table
+    a, b = np.lexsort(ours.T[::-1]), np.lexsort(ref.T[::-1])
+    assert np.array_equal(ours[a], ref[b])
+
+
+def test_compact_direction_numbers_reproduce_the_first_64_dimensions_bitwise():
+    from stochpylib.montecarlo import _direction_numbers as dn
+    block = M.SobolSequence(64).generate_block(8)
+    ref = qmc_mod.Sobol(64, scramble=False).random_base2(8)
+    a, b = np.lexsort(block.T[::-1]), np.lexsort(ref.T[::-1])
+    assert np.array_equal(block[a], ref[b])
+    assert dn.MAX_TABLE_DIM == 1111 and dn.direction_matrix(1111).shape == (1111, 30)
+    assert dn.direction_matrix(2)[0, 0] == 1 << 29 and dn.direction_matrix(2)[1, 1] == 3 << 28
+
+
+@pytest.mark.parametrize("s,bound", [(1, 0), (2, 0), (3, 1), (4, 3), (5, 5), (6, 8)])
+def test_niederreiter_net_has_the_published_t_bound_and_balanced_projections(s, bound):
+    nied = M.NiederreiterSequence(dim=s)
+    for m in (4, 6, 8, 10):
+        assert nied.t_value(m) <= bound
+    t8 = nied.t_value(8)
+    pts = nied.generate_block(8)
+    for j in range(s):
+        h, _ = np.histogram(pts[:, j], bins=2 ** (8 - t8), range=(0, 1))
+        assert np.all(h == 2 ** t8)
+    assert not nied.uses_standard_table and nied.construction == "niederreiter"
+
+
+def test_niederreiter_first_dimension_is_van_der_corput_and_second_is_the_x_plus_one_matrix():
+    pts = M.NiederreiterSequence(dim=2).generate_block(3)
+    assert np.allclose(pts[:, 0], [0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875])
+    # p = x + 1: series 1/(x+1) = sum x^-r, so row j of C is all ones from column j (upper triangular)
+    n2 = M.NiederreiterSequence(dim=2)
+    assert np.allclose(n2._points_for_indices(np.array([1]))[0], [0.5, 0.5])
+    assert np.allclose(n2._points_for_indices(np.array([2]))[0], [0.25, 0.75])
+
+
+def test_t_value_of_the_sobol_table_and_legacy_recurrence_construction():
+    sob = M.SobolSequence(dim=2)
+    assert sob.t_value(8) == 0
+    legacy = M.NiederreiterSequence(dim=3, construction="recurrence")
+    assert legacy.uses_standard_table is False and legacy.t_value(6) >= 0
+    with pytest.raises(ValueError):
+        M.NiederreiterSequence(dim=2, construction="bogus")
+    with pytest.raises(ValueError):
+        sob.t_value(0)
+
+
+def _garch11_returns(n, seed, omega=0.05, alpha=0.1, beta=0.85):
+    rng = np.random.default_rng(seed)
+    r = np.empty(n)
+    s2 = omega / (1 - alpha - beta)
+    for t in range(n):
+        r[t] = np.sqrt(s2) * rng.standard_normal()
+        s2 = omega + alpha * r[t] ** 2 + beta * s2
+    return r, s2
+
+
+def test_filtered_risk_tracks_current_volatility_while_historical_does_not():
+    r, s2_next = _garch11_returns(2500, 91)
+    r[-1] = 4.0
+    hist = M.risk_analysis(r, alpha=0.99)
+    filt = M.risk_analysis(r, alpha=0.99, method="filtered", n_sims=40_000, random_state=1)
+    assert filt.extras["sigma_forecast"] > 1.5 * np.std(r)
+    assert filt.estimate > 1.3 * hist.estimate
+    assert filt.expected_shortfall > filt.estimate
+    assert filt.extras["horizon"] == 1 and np.isfinite(filt.std_error)
+
+
+def test_filtered_var_matches_the_true_conditional_quantile_for_a_garch_process():
+    from stochpylib.distributions import Normal
+    r, s2_next = _garch11_returns(3000, 92)
+    res = M.risk_analysis(r, alpha=0.99, method="filtered", n_sims=60_000, random_state=2)
+    truth = np.sqrt(s2_next) * float(Normal(0, 1).ppf(0.99))
+    assert abs(res.estimate - truth) < 3 * res.std_error + 0.1 * truth
+
+
+def test_filtered_var_exceedances_are_calibrated_in_a_rolling_backtest():
+    r, _ = _garch11_returns(1300, 93)
+    train, refit = 900, 100
+    exceed, total = 0, 0
+    for start in range(train, 1300, refit):
+        v = M.risk_analysis(r[start - train:start], alpha=0.95, method="filtered", n_sims=8000,
+                            random_state=start).estimate
+        window = r[start:start + refit]
+        exceed += int(np.sum(-window > v))
+        total += len(window)
+    p = 0.05
+    assert abs(exceed - p * total) < 3 * np.sqrt(total * p * (1 - p)) + 1
+
+
+def test_risk_analysis_reports_a_quantile_standard_error_and_validates_the_method():
+    r = np.random.default_rng(94).standard_normal(20_000)
+    res = M.risk_analysis(r, alpha=0.95)
+    assert res.std_error == pytest.approx(0.0188, abs=0.01)
+    with pytest.raises(ValueError):
+        M.risk_analysis(r, method="bogus")

@@ -29,17 +29,39 @@ class ExactInference:
     ``fit(X, y)`` factors ``kern(X) + noise * I``; ``predict`` returns the posterior
     mean and either pointwise standard deviations (``full_cov=False``) or the full
     predictive covariance matrix (``full_cov=True``).
+
+    ``mean_function`` replaces the zero prior mean with an explicit linear basis whose
+    coefficients are estimated by generalized least squares (RW section 2.7): ``None``/
+    ``"zero"``, ``"constant"``, ``"linear"`` or a callable ``h(X) -> (n, q)``. The predictive
+    mean is ``h(x*) beta + k* alpha`` and the variance gains the coefficient-uncertainty term
+    (RW eq. 2.42); ``log_marginal_likelihood_`` is then the profile likelihood on the GLS
+    residuals and ``beta_`` holds the coefficients.
     """
 
-    def __init__(self, kernel, noise=1e-6):
+    def __init__(self, kernel, noise=1e-6, mean_function=None):
         self.kernel = kernel
         self.noise = float(noise)
+        self.mean_function = mean_function
         self.X_train = None
         self.y_train = None
         self.L_ = None
         self.alpha_ = None
+        self.beta_ = None
         self.log_marginal_likelihood_ = None
         self.jitter_used_ = 0.0
+
+    def _basis(self, X):
+        mf = self.mean_function
+        if mf is None or (isinstance(mf, str) and mf == "zero"):
+            return None
+        if callable(mf):
+            H = np.asarray(mf(X), dtype=float)
+            return H[:, None] if H.ndim == 1 else H
+        if mf == "constant":
+            return np.ones((len(X), 1))
+        if mf == "linear":
+            return np.hstack([np.ones((len(X), 1)), X])
+        raise ValueError("mean_function must be None, 'zero', 'constant', 'linear' or a callable")
 
     def fit(self, X, y):
         X = _as_2d(X)
@@ -48,12 +70,27 @@ class ExactInference:
             raise ValueError("X and y must have equal length")
         K = self.kernel(X) + self.noise * np.eye(len(X))
         L, jitter = cholesky_with_jitter(K)
-        alpha = np.linalg.solve(L.T, np.linalg.solve(L, y))
+
+        def solve(B):
+            return np.linalg.solve(L.T, np.linalg.solve(L, B))
+
+        H = self._basis(X)
+        if H is None:
+            self._H = self._KinvH = self._A = None
+            self.beta_ = None
+            resid = y
+        else:
+            self._H = H
+            self._KinvH = solve(H)
+            self._A = H.T @ self._KinvH
+            self.beta_ = np.linalg.solve(self._A, self._KinvH.T @ y)
+            resid = y - H @ self.beta_
+        alpha = solve(resid)
         self.X_train, self.y_train = X, y
         self.L_, self.alpha_, self.jitter_used_ = L, alpha, jitter
         n = len(y)
         self.log_marginal_likelihood_ = float(
-            -0.5 * float(y @ alpha)
+            -0.5 * float(resid @ alpha)
             - float(np.log(np.diag(L)).sum())
             - 0.5 * n * np.log(2 * np.pi)
         )
@@ -66,10 +103,20 @@ class ExactInference:
         mean = K_star @ self.alpha_
         v = np.linalg.solve(self.L_, K_star.T)
         k_ss_diag = self.kernel.diag(X_test) - np.sum(v**2, axis=0)
+        cov = None
+        if self._H is not None:
+            Hs = self._basis(X_test)
+            mean = mean + Hs @ self.beta_
+            R = Hs.T - self._KinvH.T @ K_star.T
+            AinvR = np.linalg.solve(self._A, R)
+            k_ss_diag = k_ss_diag + np.sum(R * AinvR, axis=0)
+            if full_cov:
+                cov = R.T @ AinvR
         if full_cov:
-            cov = self.kernel(X_test, X_test) - v.T @ v
-            cov = 0.5 * (cov + cov.T)
-            second = cov
+            base = self.kernel(X_test, X_test) - v.T @ v
+            if cov is not None:
+                base = base + cov
+            second = 0.5 * (base + base.T)
         else:
             second = np.sqrt(np.clip(k_ss_diag, 0.0, None))
         if not (return_std or full_cov):
@@ -131,7 +178,7 @@ class GPClassification:
 
     - ``"laplace"`` (default): Laplace approximation, RW Algorithm 3.1; supports
       ``link="logit"`` (with the kappa predictive correction) and ``"probit"``.
-    - ``"ep"``: damped expectation propagation (**experimental**, may not converge).
+    - ``"ep"``: expectation propagation, probit link (RW Algorithms 3.5/3.6).
     - ``"vi"``: Jaakkola-Jordan variational bound (logit link only).
 
     Extra keyword arguments are forwarded to the engine constructor::
@@ -167,6 +214,11 @@ class GPClassification:
         self.log_marginal_likelihood_ = getattr(
             engine, "log_marginal_likelihood_", None)
         return self
+
+    def log_marginal_likelihood(self):
+        if self.log_marginal_likelihood_ is None:
+            raise RuntimeError("fit() must be called first")
+        return self.log_marginal_likelihood_
 
     def predict_proba(self, X_test):
         """Posterior P(y=1 | x) for each test point."""

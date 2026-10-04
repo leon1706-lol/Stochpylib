@@ -8,9 +8,11 @@ import math
 import numpy as np
 from scipy import optimize
 
+from stochpylib._neighbors import sorted_window
 from stochpylib.nonparametric._base import NonparametricRegressor
 from stochpylib.nonparametric._common import (
-    _bspline_design, _bspline_knots, _kernel_fn, _pava_weighted, _select_bandwidth,
+    _bspline_design, _bspline_knots, _kernel_fn, _kernel_radius, _pava_weighted,
+    _select_bandwidth,
 )
 
 __all__ = ["LocalPolynomialReg", "IsotonicRegression", "SplineRegression",
@@ -23,6 +25,12 @@ class LocalPolynomialReg(NonparametricRegressor):
     ``statsmodels.nonparametric.kernel_regression.KernelReg(reg_type="lc"/"ll",
     bw=[h])`` exactly at a fixed bandwidth. ``bandwidth="gcv"`` minimizes the
     leave-one-out weighted generalized cross-validation score.
+
+    Each query only touches the data inside the kernel's support (a binary-searched window of the
+    sorted ``x``; the Gaussian is cut where ``K(u)/K(0) < 1e-16``), so a prediction costs
+    ``O(log n + m)`` for ``m`` points in the window; ``n_kernel_evals_`` counts the kernel
+    evaluations of the last ``fit``/``predict``. ``smoother_matrix_`` is the dense ``n x n``
+    smoother of the selected bandwidth.
     """
 
     def __init__(self, degree=1, bandwidth="gcv", kernel="gaussian"):
@@ -30,40 +38,56 @@ class LocalPolynomialReg(NonparametricRegressor):
         self.bandwidth = bandwidth
         self.kernel = kernel
 
-    def _weights_row(self, x0, X, h):
-        K = _kernel_fn(self.kernel)
-        u = (X[:, 0] - x0) / h
-        return K(u)
+    def _prepare(self, X, y):
+        x = X[:, 0]
+        order = np.argsort(x, kind="stable")
+        self._order = order
+        self._rank = np.empty_like(order)
+        self._rank[order] = np.arange(len(order))
+        self._xs = x[order]
+        self._ys = y[order]
 
-    def _fit_at(self, x0, X, y, h):
-        w = self._weights_row(x0, X, h)
+    def _local(self, x0, h):
+        """``(value, smoother row over the window, lo, hi)`` at ``x0``."""
+        xs, ys = self._xs, self._ys
+        lo, hi = sorted_window(xs, [x0], _kernel_radius(self.kernel) * h)
+        lo, hi = int(lo[0]), int(hi[0])
+        xw, yw = xs[lo:hi], ys[lo:hi]
+        self.n_kernel_evals_ += hi - lo
+        w = _kernel_fn(self.kernel)((xw - x0) / h)
         if self.degree == 0:
-            sw = np.sum(w)
-            return float(np.sum(w * y) / sw) if sw > 0 else float(np.mean(y)), w / sw if sw > 0 else w
-        dx = X[:, 0] - x0
-        Z = np.column_stack([np.ones_like(dx), dx])
+            sw = float(np.sum(w))
+            if sw > 0:
+                return float(np.sum(w * yw) / sw), w / sw, lo, hi
+            return float(np.mean(ys)), w, lo, hi
+        Z = np.column_stack([np.ones_like(xw), xw - x0])
         WZ = Z * w[:, None]
+        A = WZ.T @ Z + 1e-12 * np.eye(2)
         try:
-            beta = np.linalg.solve(WZ.T @ Z + 1e-12 * np.eye(2), WZ.T @ y)
+            beta = np.linalg.solve(A, WZ.T @ yw)
+            M = np.linalg.solve(A, WZ.T)
         except np.linalg.LinAlgError:
-            beta = np.linalg.lstsq(WZ.T @ Z, WZ.T @ y, rcond=None)[0]
-        try:
-            M = np.linalg.solve(WZ.T @ Z + 1e-12 * np.eye(2), WZ.T)
-        except np.linalg.LinAlgError:
+            beta = np.linalg.lstsq(WZ.T @ Z, WZ.T @ yw, rcond=None)[0]
             M = np.linalg.pinv(WZ.T @ Z) @ WZ.T
-        s_row = M[0, :]
-        return float(beta[0]), s_row
+        return float(beta[0]), M[0, :], lo, hi
 
     def _fit(self, X, y):
+        self.n_kernel_evals_ = 0
+        self._prepare(X, y)
         x = X[:, 0]
         if self.bandwidth == "gcv":
             h = self._select_gcv(x, y)
         else:
             h = _select_bandwidth(x, self.bandwidth, self.kernel)
         self.bandwidth_ = h
-        S = np.array([self._fit_at(xi, X, y, h)[1] for xi in x])
+        n = len(x)
+        S = np.zeros((n, n))
+        for i in range(n):
+            _, row, lo, hi = self._local(x[i], h)
+            S[i, self._order[lo:hi]] = row
         self.smoother_matrix_ = S
         self.df_ = float(np.trace(S))
+        self._trace_sst = float(np.sum(S * S))
         self._se = self._pointwise_se(S, y)
         self.fitted_ = S @ y
 
@@ -74,11 +98,14 @@ class LocalPolynomialReg(NonparametricRegressor):
             h_grid = np.geomspace(0.2 * h0, 4.0 * h0, 20)
         n = len(x)
         best_h, best_score = float(h_grid[0]), np.inf
-        X2 = x[:, None]
         for h in h_grid:
-            S = np.array([self._fit_at(xi, X2, y, h)[1] for xi in x])
-            fitted = S @ y
-            trace_s = np.trace(S)
+            fitted = np.empty(n)
+            trace_s = 0.0
+            for i in range(n):
+                val, row, lo, hi = self._local(x[i], h)
+                fitted[i] = val
+                pos = self._rank[i]
+                trace_s += row[pos - lo] if lo <= pos < hi else 0.0
             resid = y - fitted
             denom = 1.0 - trace_s / n
             score = np.mean(resid ** 2) / denom ** 2 if denom > 1e-6 else np.inf
@@ -91,7 +118,7 @@ class LocalPolynomialReg(NonparametricRegressor):
         n = len(y)
         fitted = S @ y
         resid = y - fitted
-        df_res = max(n - 2 * np.trace(S) + np.trace(S @ S.T), 1.0)
+        df_res = max(n - 2 * np.trace(S) + float(np.sum(S * S)), 1.0)
         sigma2 = float(np.sum(resid ** 2) / df_res)
         var_row = sigma2 * np.sum(S ** 2, axis=1)
         return np.sqrt(np.clip(var_row, 0, None))
@@ -100,17 +127,17 @@ class LocalPolynomialReg(NonparametricRegressor):
         X = np.asarray(X, dtype=float)
         if X.ndim == 1:
             X = X[:, None]
+        self.n_kernel_evals_ = 0
         h = self.bandwidth_
+        n = len(self.y_)
+        resid = self.y_ - self.fitted_
+        df_res = max(n - 2 * self.df_ + self._trace_sst, 1.0)
+        sigma2 = float(np.sum(resid ** 2) / df_res)
         preds, ses = [], []
         for xi in X[:, 0]:
-            val, s_row = self._fit_at(xi, self.X_, self.y_, h)
+            val, s_row, _, _ = self._local(xi, h)
             preds.append(val)
             if return_std:
-                n = len(self.y_)
-                resid = self.y_ - self.fitted_
-                df_res = max(n - 2 * self.df_ + np.trace(self.smoother_matrix_ @
-                              self.smoother_matrix_.T), 1.0)
-                sigma2 = float(np.sum(resid ** 2) / df_res)
                 ses.append(math.sqrt(max(sigma2 * float(np.sum(s_row ** 2)), 0.0)))
         preds = np.array(preds)
         if return_std:
@@ -240,9 +267,10 @@ class SplineRegression(NonparametricRegressor):
 
 class GPR_Nonparametric(NonparametricRegressor):
     """Facade over :class:`stochpylib.gaussian_processes.GPRegression`
-    (default RBF + white-noise kernel): same nonparametric-smoother surface
-    (``fit``/``predict(return_std=)``), reusing the library's exact GP
-    inference rather than reimplementing it.
+    (default RBF kernel; the observation noise is the GP's own ``noise``, learned along with
+    the kernel hyperparameters when ``optimize=True`` and reported as ``noise_``): same
+    nonparametric-smoother surface (``fit``/``predict(return_std=)``), reusing the library's
+    exact GP inference rather than reimplementing it.
     """
 
     def __init__(self, kernel=None, noise=0.1, optimize=True):
@@ -252,17 +280,17 @@ class GPR_Nonparametric(NonparametricRegressor):
 
     def _fit(self, X, y):
         from stochpylib.gaussian_processes import GPRegression
-        from stochpylib.gaussian_processes.kernels import RBFKernel, WhiteNoiseKernel
+        from stochpylib.gaussian_processes.kernels import RBFKernel
         kernel = self.kernel
         if kernel is None:
             scale = float(np.std(X[:, 0])) or 1.0
-            kernel = RBFKernel(length_scale=scale, variance=float(np.var(y)) or 1.0) + \
-                WhiteNoiseKernel(self.noise)
+            kernel = RBFKernel(length_scale=scale, variance=float(np.var(y)) or 1.0)
         self._gp = GPRegression(kernel=kernel, noise=self.noise)
         self._gp.fit(X, y)
         if self.optimize:
             from stochpylib.gaussian_processes.hyperparams import optimize_hyperparams
-            optimize_hyperparams(self._gp)
+            optimize_hyperparams(self._gp, optimize_noise=True)
+        self.noise_ = float(self._gp.noise)
         self.fitted_ = np.asarray(self._gp.predict(X), dtype=float)
 
     def predict(self, X, return_std=False):
@@ -275,7 +303,10 @@ class GPR_Nonparametric(NonparametricRegressor):
 class QuantileRegression(NonparametricRegressor):
     """Local (kernel-weighted check-loss) or global linear quantile
     regression. ``method="local"`` (default): kernel-weighted linear program
-    at each query point. ``method="linear"`` delegates to
+    at each query point, restricted to the points whose kernel weight is at least ``1e-6`` of
+    the peak (a binary-searched window of the sorted ``x``, so the per-query cost follows the
+    window size, not ``n``; ``n_kernel_evals_`` counts the window sizes of the last
+    ``fit``/``predict``). ``method="linear"`` delegates to
     :func:`stochpylib.statistics.quantile_regression`. A very large
     ``bandwidth`` makes ``"local"`` converge to the global linear fit.
     """
@@ -288,6 +319,7 @@ class QuantileRegression(NonparametricRegressor):
 
     def _fit(self, X, y):
         x = X[:, 0]
+        self.n_kernel_evals_ = 0
         if self.method == "linear":
             from stochpylib.statistics import quantile_regression
             self._lin = quantile_regression(x, y, q=self.q)
@@ -300,20 +332,22 @@ class QuantileRegression(NonparametricRegressor):
         else:
             h = float(self.bandwidth)
         self.bandwidth_ = h
-        self.fitted_ = np.array([self._local_fit(xi, x, y, h) for xi in x])
+        order = np.argsort(x, kind="stable")
+        self._xs, self._ys = x[order], y[order]
+        self.fitted_ = np.array([self._local_fit(xi, h) for xi in x])
 
-    def _local_fit(self, x0, x, y, h):
-        K = _kernel_fn(self.kernel)
-        w_all = K((x - x0) / h)
-        # Drop points with relatively negligible weight: bounds the LP size per query without
-        # biasing the fit.
-        max_w = np.max(w_all)
-        keep = w_all >= 1e-6 * max_w if max_w > 0 else np.ones_like(w_all, dtype=bool)
-        if np.sum(keep) < 5:
-            keep = np.argsort(-w_all)[:min(len(x), 20)]
-        w = np.clip(w_all[keep], 1e-12, None)
-        dx = x[keep] - x0
-        yk = y[keep]
+    def _local_fit(self, x0, h):
+        radius = 1.0 if self.kernel != "gaussian" else float(np.sqrt(2.0 * np.log(1e6)))
+        lo, hi = sorted_window(self._xs, [x0], radius * h)
+        lo, hi = int(lo[0]), int(hi[0])
+        if hi - lo < 5:
+            idx = np.argsort(np.abs(self._xs - x0), kind="stable")[:min(len(self._xs), 20)]
+            xk, yk = self._xs[idx], self._ys[idx]
+        else:
+            xk, yk = self._xs[lo:hi], self._ys[lo:hi]
+        self.n_kernel_evals_ += len(xk)
+        w = np.clip(_kernel_fn(self.kernel)((xk - x0) / h), 1e-12, None)
+        dx = xk - x0
         n = len(dx)
         c = np.concatenate([np.zeros(2), self.q * w, (1 - self.q) * w])
         A_eq = np.column_stack([np.ones(n), dx])
@@ -327,5 +361,6 @@ class QuantileRegression(NonparametricRegressor):
         x = X[:, 0] if X.ndim == 2 else X
         if self.method == "linear":
             return self._lin.extras["_predict"](x)
+        self.n_kernel_evals_ = 0
         h = self.bandwidth_
-        return np.array([self._local_fit(xi, self.X_[:, 0], self.y_, h) for xi in x])
+        return np.array([self._local_fit(xi, h) for xi in x])

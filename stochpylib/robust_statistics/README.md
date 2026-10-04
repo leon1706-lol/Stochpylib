@@ -84,28 +84,17 @@ result types.
 - **Scale estimators report the sigma scale by default** (`normal=True` multiplies the raw
   statistic by its Gaussian consistency constant); pass `normal=False` for the raw statistic.
 
-## Known limitations
+## New in V0.20.5
 
-- **`MCD`/`MVE`/`OGK`'s consistency correction is the plain chi-square factor, not the
-  Pison/Van Aelst/Willems finite-sample refinement** — asymptotically correct, slightly
-  conservative at very small n.
-- **`SiegalRegression`/`TheilSenRegression`'s exact confidence interval is simple-regression
-  only** (`p == 1`); multi-predictor `TheilSenRegression` reports `std_errors_` as `nan`.
-- **`RANSACRegression`'s default `residual_threshold` comes from a Theil-Sen pilot fit's
-  MAD**, not `MAD(y)` directly — for data where the response's own range reflects the
-  regression slope rather than just noise, `MAD(y)` badly overstates the inlier band; pass
-  `residual_threshold=` explicitly for full control.
-- **`OGK` is not affine equivariant** by construction (a known property of the
-  Gnanadesikan-Kettenring pairwise approach), unlike `MCD`/`MVE`.
-- **`Sn_Estimator` is O(n^2)** (row-chunked); **`Qn_Estimator`/Hodges-Lehmann/two-sample
-  R-estimator confidence intervals fall back to an O(n log n) monotone bisection above
-  n = 1000** rather than materializing the full pairwise multiset.
-- **`R_Estimator(score="normal")`'s two-sample shift falls back to `median(x) - median(y)`**
-  when the pooled-rank statistic's bracket isn't sign-changing (rare, only for pathological
-  or heavily tied data).
-- **No autodiff or general M-estimator framework** — every `psi` family in `M_Estimator`/
-  `MMRegression`/`HuberRegression` is a closed-form implementation, not a user-suppliable
-  arbitrary loss.
+- **`MCD`/`MVE`/`OGK(finite_sample=True)`** apply a simulation-calibrated finite-sample consistency factor; the exhaustive subset search runs up to `_EXHAUSTIVE_MAX_SUBSETS = 5000` and beyond that the full **FAST-MCD / FAST-LTS nested extension** is used (with `exact_fit_` detection).
+- **`TheilSenRegression` / `SiegelRegression`** give bootstrap `std_errors_` / `conf_int_` for any number of predictors; **`R_Estimator`** finds its exact root over the candidate set.
+- **`Sn_Estimator`** in `O(n log n)`, **`Qn_Estimator`** and the Hodges-Lehmann estimators by exact order-statistic selection (no bisection fallback); **`M_Estimator`/`MMRegression`/`HuberRegression`** accept a callable `psi` (or `{psi, rho, weight, psi_prime}`), and `HuberRegression(scale="huber")` updates its scale.
+
+## Notes
+
+- `RANSACRegression`'s default `residual_threshold` comes from a Theil-Sen pilot fit's MAD; pass `residual_threshold=` explicitly when the response's own spread reflects the slope.
+- `OGK` is not affine equivariant by construction (the Gnanadesikan-Kettenring pairwise approach), unlike `MCD`/`MVE`.
+- Above 5000 candidate subsets the subset search is the reference FAST algorithm (random starts with concentration steps), which is the standard practice, not an exhaustive enumeration.
 
 Spec: vault `Modules/robust_statistics.md` (private). Tests:
 `tests/robust_statistics/tests.py` (oracles: `scipy.stats`, `statsmodels`, brute-force

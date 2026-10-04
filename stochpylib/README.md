@@ -27,9 +27,9 @@ shared result object. Twenty-three subpackages live today (794/794 spec names):
 | `nonparametric/` | 31 | Density estimation, resampling/rank tests, dependence measures, local regression | [README](nonparametric/README.md) |
 | `optimization/` | 32 | Gradient/quasi-Newton methods, metaheuristics, stochastic approximation, constrained solvers | [README](optimization/README.md) |
 | `experimental_design/` | 29 | Classical/optimal/space-filling designs, response surfaces, sensitivity analysis | [README](experimental_design/README.md) |
-| `spatial_statistics/` | 32 | Variograms, kriging, random fields, point processes, spatial autocorrelation | [README](spatial_statistics/README.md) |
-| `viz/` | 35 | SVG-native statistical plots, matplotlib optional | [README](viz/README.md) |
-| `utils/` | 38 | Seeding, parallel/GPU/JIT backends, reproducibility, data cleaning, interop | [README](utils/README.md) |
+| `spatial_statistics/` | 32 | Variograms, kriging (incl. LMC cokriging and space-time), random fields, point processes on box/polygon windows, spatial autocorrelation | [README](spatial_statistics/README.md) |
+| `viz/` | 35 | SVG-native statistical plots (tooltips, interactive HTML, 3-D), matplotlib optional | [README](viz/README.md) |
+| `utils/` | 38 | Seeding, parallel/GPU/JIT backends, native autodiff, reproducibility, data cleaning, interop | [README](utils/README.md) |
 
 Package-level files:
 
@@ -39,6 +39,12 @@ Package-level files:
 - `_parallel.py` — the shared `n_jobs=`/`backend=` chunking, pooling and
   thread/process dispatch behind `utils.ParallelSimulation` and the
   `montecarlo`/`financial_stochastics`/`advanced_mcmc` retrofit.
+- `_autodiff.py` — the native forward-mode automatic-differentiation engine (jets with exact
+  first and second derivatives); its public face is `utils.grad/jacobian/hessian/value_and_grad`,
+  and it powers `gradient="auto"` across the optimisation, MCMC, Bayesian, survival and
+  numerical-methods modules.
+- `_neighbors.py` — native chunked nearest-neighbour and range-count search (replaces
+  `scipy.spatial`); used by `information_theory`.
 - `cli.py` — the `spl` console command: `--help` library inventory (generated
   from each module's `__all__`), `--version [--list]` with PyPI awareness,
   `--test` embedded self-check, and the `update` / `info` / `show` / `demo` /
@@ -46,7 +52,7 @@ Package-level files:
 - `cli_pypi.py` — offline-safe PyPI metadata access (fetch, 24 h cache,
   version parsing, install-mode detection) behind `--version` and `update`.
 - `cli_demo.py` — the twenty-three live mini-examples behind `spl demo <module>`.
-- `selftest.py` — the 291-check self-check suite shipped inside the wheel,
+- `selftest.py` — the 297-check self-check suite shipped inside the wheel,
   runnable from any pip install without pytest or a source checkout.
 
 Target API for every planned module lives in the private Obsidian vault

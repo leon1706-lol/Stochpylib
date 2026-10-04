@@ -76,6 +76,13 @@ _KERNEL_MU2 = {
 }
 
 
+def _kernel_radius(kernel, rel=1e-16):
+    """Radius (in units of the bandwidth) beyond which ``K(u) / K(0) < rel``: the support edge of
+    the compact kernels, ``sqrt(2 ln(1/rel))`` for the Gaussian."""
+    _kernel_fn(kernel)
+    return float(np.sqrt(2.0 * np.log(1.0 / rel))) if kernel == "gaussian" else 1.0
+
+
 def _kernel_fn(kernel):
     if kernel not in _KERNELS:
         raise ValueError(f"unknown kernel {kernel!r}; choose from {sorted(_KERNELS)}")

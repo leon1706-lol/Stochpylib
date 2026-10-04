@@ -1210,6 +1210,41 @@ def run(verbose=False):
         _ut_sys.modules.update(_saved_nb_ut)
     st.check("UTILS: JIT_compile falls back to Python when numba is absent", _fallback_ok_ut)
 
+    from stochpylib.utils import grad as _ad_grad, hessian as _ad_hessian
+
+    _x_ad = np.array([0.3, 0.2])
+    _f_ad = lambda z: np.sin(z[0]) * np.exp(z[1])
+    st.check("AUTODIFF: grad is exact",
+             np.allclose(_ad_grad(_f_ad, _x_ad), [np.cos(0.3) * np.exp(0.2), np.sin(0.3) * np.exp(0.2)],
+                         rtol=0, atol=1e-12))
+    _s_ad, _c_ad, _e_ad = np.sin(0.3), np.cos(0.3), np.exp(0.2)
+    st.check("AUTODIFF: hessian is exact",
+             np.allclose(_ad_hessian(_f_ad, _x_ad), [[-_s_ad * _e_ad, _c_ad * _e_ad],
+                                                    [_c_ad * _e_ad, _s_ad * _e_ad]], rtol=0, atol=1e-12))
+
+    from stochpylib.statistics import ks_test as _st_ks
+
+    _ks_exact = _st_ks(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), np.array([2.5, 3.5, 4.5, 6.0, 7.0, 8.0]))
+    st.check("STATISTICS: exact two-sample KS p-value (n=5, m=6)",
+             abs(_ks_exact.pvalue - 5.0 / 14.0) < 1e-12 and abs(_ks_exact.statistic - 0.5) < 1e-12)
+
+    from stochpylib.gaussian_processes import ExpectationPropagation as _gp_ep, RBFKernel as _gp_rbf
+
+    _x_ep = np.linspace(-2.0, 2.0, 20)[:, None]
+    _p_ep = _gp_ep(_gp_rbf(1.0)).fit(_x_ep, (_x_ep[:, 0] > 0).astype(float)).predict_proba(
+        np.array([[1.5], [-1.5]]))
+    st.check("GP: expectation propagation separates a 1-D probit problem",
+             _p_ep[0] > 0.8 and _p_ep[1] < 0.2 and abs(_p_ep[0] + _p_ep[1] - 1.0) < 0.05)
+
+    _mvn_t = MultivariateNormal([0.0, 0.0], [[1.0, 0.5], [0.5, 1.0]])
+    _t_vec = np.array([0.2, 0.1])
+    st.check("DISTRIBUTIONS: multivariate normal mgf/cf closed forms",
+             abs(_mvn_t.mgf(_t_vec) - np.exp(0.035)) < 1e-12 and abs(abs(_mvn_t.cf(_t_vec)) - np.exp(-0.035)) < 1e-12)
+
+    from stochpylib.montecarlo import NiederreiterSequence as _mc_nied
+
+    st.check("MONTECARLO: Niederreiter 3-D net has t-value 1 (m = 6)", _mc_nied(dim=3).t_value(6) == 1)
+
     from stochpylib.cli_pypi import install_mode, update_available, version_key
     st.check("CLI: version_key numeric ordering",
              version_key("0.10.2") > version_key("0.9.9")

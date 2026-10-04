@@ -20,7 +20,7 @@ numerically integrated tau.
 """
 
 import numpy as np
-from scipy import integrate
+from scipy import integrate, special
 
 from stochpylib._rng import as_generator as _rng
 from stochpylib.copulas._base import BaseCopula
@@ -442,6 +442,15 @@ class FrankCopula(_ArchimedeanBase):
         return brentq_on_bracket(lambda th: self.tau_of_theta(th) - tau,
                                  -39.5, 39.5, xtol=1e-9)
 
+    def _mixing_sampler(self, rng, n):
+        # Marshall-Olkin for theta > 0: V ~ Logarithmic(1 - e^-theta) has Laplace transform psi.
+        # Negative theta is a valid copula only for d = 2 (conditional inversion).
+        if self.theta_ <= 0:
+            if self.dimension > 2:
+                raise ValueError("Frank with theta < 0 is a copula only in dimension 2")
+            return None
+        return rng.logseries(-np.expm1(-self.theta_), size=n).astype(float)
+
 
 class JoeCopula(_ArchimedeanBase):
     """Joe — upper tail dependence, generally stronger body asymmetry."""
@@ -453,7 +462,7 @@ class JoeCopula(_ArchimedeanBase):
         return (1.0 + 1e-9, 60.0)
 
     def _psi(self, t):
-        em = np.maximum(1.0 - np.exp(-np.minimum(t, _EXP_MAX)), _EPS)
+        em = np.maximum(-np.expm1(-np.minimum(t, _EXP_MAX)), 1e-300)
         return 1.0 - em ** (1.0 / self.theta_)
 
     def _psi_inv(self, u):
@@ -476,6 +485,24 @@ class JoeCopula(_ArchimedeanBase):
         g = np.maximum(1.0 - e, _EPS)
         # psi'' = gamma * g^(gamma-2) * e * [g - (gamma-1) e]
         return inv_th * e * g ** (inv_th - 2.0) * (g - (inv_th - 1.0) * e)
+
+    def _mixing_sampler(self, rng, n):
+        """Sibuya(alpha = 1/theta) mixing variable (Laplace transform ``1 - (1 - e^-t)^alpha``),
+        by inversion of ``S(k) = P(V > k) = Gamma(k + 1 - alpha) / (Gamma(1 - alpha) k!)``: an
+        exact log-survival table up to ``k = 2**20`` and the ``S(k) ~ k^-alpha / Gamma(1 - alpha)``
+        asymptote beyond it (the law is extremely heavy-tailed for large theta)."""
+        alpha = 1.0 / self.theta_
+        k_max = 1 << 20
+        k = np.arange(1, k_max + 1, dtype=float)
+        log_s = special.gammaln(k + 1.0 - alpha) - special.gammaln(1.0 - alpha) \
+            - special.gammaln(k + 1.0)
+        log_w = np.log(1.0 - rng.random(n))
+        idx = np.searchsorted(-log_s, -log_w, side="left")
+        out = (idx + 1).astype(float)
+        beyond = log_w < log_s[-1]
+        if np.any(beyond):
+            out[beyond] = np.exp((-log_w[beyond] - special.gammaln(1.0 - alpha)) / alpha)
+        return out
 
     def tail_dependence(self):
         self._require_fit()
@@ -529,6 +556,10 @@ class AliMikhailHaqCopula(_ArchimedeanBase):
             (1.0 - self.theta_) * et * (et + self.theta_)
             / (et - self.theta_) ** 3)
         return out
+
+    def _mixing_sampler(self, rng, n):
+        # V ~ Geometric(1 - theta) on {1, 2, ...} has Laplace transform psi.
+        return rng.geometric(1.0 - self.theta_, size=n).astype(float)
 
 
 class BB1Copula(_ArchimedeanBase):
@@ -623,7 +654,7 @@ class BB7Copula(_ArchimedeanBase):
     theta >= 1, delta > 0;
     generator ``phi(u) = (1-(1-u)^theta)^(-delta) - 1``,
     Laplace transform ``psi(y) = 1 - (1-(1+y)^(-1/delta))^(1/theta)``.
-    Tail limits are extrapolated numerically from C(u,u).
+    Tail dependence is exact: ``lambda_U = 2 - 2^(1/theta)``, ``lambda_L = 2^(-1/delta)``.
     """
 
     _n_params = 2
@@ -643,9 +674,9 @@ class BB7Copula(_ArchimedeanBase):
         return (round(float(self.delta_), 12),)
 
     def _psi(self, t):
-        y = 1.0 + np.minimum(np.maximum(t, 0.0), _EXP_MAX)
-        inner = np.maximum(1.0 - y ** (-1.0 / self.delta_), _EPS)
-        return 1.0 - inner ** (1.0 / self.theta_)
+        y = 1.0 + np.maximum(t, 0.0)
+        with np.errstate(divide="ignore"):
+            return -np.expm1(np.log1p(-y ** (-1.0 / self.delta_)) / self.theta_)
 
     def _psi_inv(self, u):
         uu = np.maximum(u, _EPS)
@@ -699,20 +730,10 @@ class BB7Copula(_ArchimedeanBase):
         _, self.theta_, self.delta_ = best
 
     def tail_dependence(self):
-        """Numerically extrapolated limits of C(u,u)/u and (1-2u+C(u,u))/u."""
+        """Exact limits (Joe 1997): ``lambda_U = 2 - 2^(1/theta)``, ``lambda_L = 2^(-1/delta)``."""
         self._require_fit()
-        lam_l = self._tail_limit(lower=True)
-        lam_u = self._tail_limit(lower=False)
-        return {"upper": lam_u, "lower": lam_l}
-
-    def _tail_limit(self, lower, m=400000):
-        ks = np.array([2.0, 3.0, 4.0, 5.0])
-        vals = []
-        for k in ks:
-            u = 10.0 ** (-k)
-            c = float(self.cdf([[u, u]])[0])
-            vals.append(c / u if lower else (1.0 - 2.0 * u + c) / u)
-        return float(np.clip(vals[-1], 0.0, 1.0))
+        return {"upper": 2.0 - 2.0 ** (1.0 / self.theta_),
+                "lower": 2.0 ** (-1.0 / self.delta_)}
 
 
 class PlackettCopula(BaseCopula):
@@ -769,6 +790,15 @@ class PlackettCopula(BaseCopula):
         self._require_fit()
         return float(self._tau_numeric(self.theta_))
 
+    def spearman_rho(self):
+        """Closed form (Plackett 1965): ``(theta + 1)/(theta - 1) - 2 theta ln(theta)/(theta - 1)^2``;
+        zero at ``theta = 1``."""
+        self._require_fit()
+        th = self.theta_
+        if abs(th - 1.0) < 1e-6:
+            return 0.0
+        return float((th + 1.0) / (th - 1.0) - 2.0 * th * np.log(th) / (th - 1.0) ** 2)
+
     def _h_u(self, w, v):
         """Conditional ``P(U <= w | V = v)`` from the closed-form density."""
         w = np.clip(np.asarray(w, dtype=float), _EPS, 1.0 - _EPS)
@@ -808,41 +838,19 @@ class PlackettCopula(BaseCopula):
             / np.maximum(disc ** 1.5, 1e-300)
 
     def sample(self, n, random_state=None):
-        """Exact sequential sampling via the derivative-based conditional
-
-        ``P(V <= w | U = u) = dC/du (u, w) / dC/du (u, 1)``,
-
-        evaluated in closed form and inverted on a fixed w-grid. (Solving
-        ``C(u, v) = p`` instead would be the wrong transform.)
-        """
+        """Exact conditional-inversion sampling: ``P(V <= v | U = u) = dC/du(u, v)`` is a quadratic in
+        ``v`` and is solved in closed form (Johnson 1987), O(n) with no grid."""
         self._require_fit()
         n = self._validate_sample_n(n)
         rng = _rng(random_state)
         th = self.theta_
-        out = np.empty((n, 2))
-        out[:, 0] = rng.random(n)
-        m = 4096
-        grid = np.linspace(0.0, 1.0, m)
-        w_grid = np.clip(grid[1:-1], _EPS, 1.0 - _EPS)
-
-        def dc_du(u, w):
-            if abs(th - 1.0) < 1e-12:
-                return np.full_like(np.asarray(w, dtype=float), w)
-            s = 1.0 + (th - 1.0) * (u + w)
-            disc = np.maximum(s * s - 4.0 * th * (th - 1.0) * u * w, 1e-300)
-            return 0.5 * (1.0 - (s - 2.0 * th * w) / np.sqrt(disc))
-
-        rows_u = np.repeat(out[:, 0], len(w_grid))
-        rows_w = np.tile(w_grid, n)
-        num = dc_du(rows_u, rows_w)
-        denom = dc_du(rows_u, np.ones_like(rows_u))
-        cond = np.clip(num / np.maximum(denom, 1e-300), 0.0, 1.0)
-        cond = cond.reshape(n, len(w_grid))
-        cond[:, -1] = 1.0
-        targets = rng.random(n)
-        chunk = max(1, min(n, 4_000_000 // m))
-        for start in range(0, n, chunk):
-            stop = min(start + chunk, n)
-            for j in range(start, stop):
-                out[j, 1] = float(np.interp(targets[j], cond[j], grid[1:-1]))
-        return out
+        u = rng.random(n)
+        t = rng.random(n)
+        if abs(th - 1.0) < 1e-12:
+            return np.column_stack([u, t])
+        a = t * (1.0 - t)
+        b = th + a * (th - 1.0) ** 2
+        c = 2.0 * a * (u * th ** 2 + 1.0 - u) + th * (1.0 - 2.0 * a)
+        d = np.sqrt(th) * np.sqrt(th + 4.0 * a * u * (1.0 - u) * (1.0 - th) ** 2)
+        v = np.clip((c - (1.0 - 2.0 * t) * d) / (2.0 * b), 0.0, 1.0)
+        return np.column_stack([u, v])

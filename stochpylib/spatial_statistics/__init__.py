@@ -12,8 +12,9 @@ mean/std, ``statistics.TestResult`` for the autocorrelation and nearest-neighbou
 ``spatial_statistics.GaussianRandomField`` is a separate, covariance-driven class from
 ``levy_processes.GaussianRandomField`` (FFT spectral synthesis) -- see its docstring.
 Nothing wraps ``scipy.stats``; it is the test suite's oracle only. ``SARModel``/``CARModel``
-(lattice models) and ``SpatialWeights``/``SpatialFunction`` are documented extras beyond the
-32 spec names.
+(lattice models), ``SpatialWeights``/``SpatialFunction``, ``ObservationWindow`` (box and polygon
+windows for point patterns) and ``SpaceTimeVariogram``/``SpaceTimeKriging`` are documented extras
+beyond the 32 spec names.
 """
 
 from stochpylib.spatial_statistics._result import SpatialFunction
@@ -56,6 +57,8 @@ from stochpylib.spatial_statistics.point_processes import (
 )
 from stochpylib.spatial_statistics.tests import GearyC, MoransI, NNDistanceTest, SpatialAutocorrelation
 from stochpylib.spatial_statistics.lattice import CARModel, SARModel
+from stochpylib.spatial_statistics.windows import ObservationWindow
+from stochpylib.spatial_statistics.spacetime import SpaceTimeKriging, SpaceTimeVariogram
 
 __all__ = [
     "BrownianSheet",
@@ -75,6 +78,7 @@ __all__ = [
     "MoransI",
     "NNDistanceTest",
     "Nugget",
+    "ObservationWindow",
     "OrdinaryKriging",
     "OrnsteinUhlenbeckField",
     "PairCorrelation",
@@ -85,6 +89,8 @@ __all__ = [
     "Semivariogram",
     "Sill",
     "SimpleKriging",
+    "SpaceTimeKriging",
+    "SpaceTimeVariogram",
     "SpatialAutocorrelation",
     "SpatialCovariance",
     "SpatialFunction",
@@ -96,4 +102,4 @@ __all__ = [
     "VariogramFitting",
 ]
 
-assert len(__all__) == len(set(__all__)) == 36
+assert len(__all__) == len(set(__all__)) == 39

@@ -514,6 +514,9 @@ def test_smc_log_evidence_matches_gaussian_closed_form():
     assert smc.betas_[-1] == 1.0 and np.all(np.diff(smc.betas_) >= 0)
 
 
+@pytest.mark.slow
+
+
 def test_particle_mcmc_matches_exact_kalman_likelihood_mh():
     rng = np.random.default_rng(31)
     T = 50
@@ -702,8 +705,7 @@ def test_gelman_rubin_and_psrf_hand_computed():
     g = am.GelmanRubin(x)
     assert np.isfinite(g) and g > 1.0
 
-    with pytest.raises(ValueError):
-        am.GelmanRubin(x[:1])
+    assert np.isfinite(am.GelmanRubin(x[:1])) and np.isfinite(am.PSRF(x[:1]))
 
 
 def test_geweke_iid_versus_trend():
@@ -1065,12 +1067,13 @@ _BASE_SAMPLE_SAMPLERS = [
 
 
 def test_base_sample_subclasses_cover_the_expected_set():
-    # Samplers that override sample() themselves (HMC/NUTS/MALA) are out of scope; this pins the
-    # exact in-scope set so a new sampler can't land outside it silently.
+    # Samplers that override sample() themselves (NeutraHMC) are out of scope; this pins the exact
+    # in-scope set so a new sampler can't land outside it silently.
     assert set(_BASE_SAMPLE_SAMPLERS) == {
         "AdaptiveMetropolis", "EllipticalSliceSampling", "GibbsSampler",
-        "IndependenceSampler", "MALA", "MMALA", "MetropolisHastings",
-        "Polar_Slice", "RiemannianHMC", "RobustAdaptiveMetropolis", "SliceSampling",
+        "HamiltonianMonteCarlo", "IndependenceSampler", "MALA", "MMALA",
+        "MetropolisHastings", "NoUTurnSampler", "Polar_Slice", "RiemannianHMC",
+        "RobustAdaptiveMetropolis", "SliceSampling",
     }
 
 
@@ -1094,6 +1097,7 @@ def _make_pair(name, kwargs):
 
 
 @pytest.mark.parametrize("name", sorted(_BASE_SAMPLE_SAMPLERS))
+@pytest.mark.slow
 def test_parallel_sample_matches_serial_for_every_base_sampler(name):
     kwargs = dict(n_samples=150, n_warmup=60, n_chains=3)
     sampler1, sampler2, init = _make_pair(name, kwargs)
@@ -1117,3 +1121,180 @@ def test_backend_process_runs_with_a_picklable_target():
     sampler = am.MetropolisHastings(logp_std_normal, n_samples=100, n_warmup=40, n_chains=2)
     sampler.sample(np.zeros(2), random_state=21, n_jobs=2, backend="process")
     assert sampler.chains_.shape == (2, 100, 2)
+
+
+@pytest.mark.parametrize("cls", [am.HamiltonianMonteCarlo, am.NoUTurnSampler])
+def test_hmc_and_nuts_parallel_chains_are_bit_identical_with_their_diagnostics(cls):
+    a = cls(_log_prob3, n_samples=60, n_warmup=60, n_chains=2)
+    a.sample(np.zeros(3), random_state=61)
+    b = cls(_log_prob3, n_samples=60, n_warmup=60, n_chains=2)
+    b.sample(np.zeros(3), random_state=61, n_jobs=2, backend="thread")
+    assert np.array_equal(a.chains_, b.chains_)
+    assert a.divergences_ == b.divergences_
+    assert np.array_equal(a.divergences_per_chain_, b.divergences_per_chain_)
+    if cls is am.NoUTurnSampler:
+        assert a.tree_depths_.shape == (2, 60)
+        assert np.array_equal(a.tree_depths_, b.tree_depths_)
+
+
+def test_hmc_process_backend_keeps_per_chain_stats():
+    from tests.utils._workers import logp_std_normal
+    s = am.NoUTurnSampler(logp_std_normal, n_samples=40, n_warmup=40, n_chains=2)
+    s.sample(np.zeros(2), random_state=62, n_jobs=2, backend="process")
+    assert s.tree_depths_.shape == (2, 40) and len(s.chain_stats_) == 2
+
+
+def test_divergences_total_matches_across_modes_on_a_funnel():
+    def funnel(theta):
+        v, x = theta
+        return -0.5 * v ** 2 / 9.0 - 0.5 * x ** 2 * np.exp(-v) - 0.5 * v
+
+    serial = am.NoUTurnSampler(funnel, n_samples=80, n_warmup=80, n_chains=2, step_size=1.0,
+                               adapt_step_size=False)
+    serial.sample(np.zeros(2), random_state=63)
+    par = am.NoUTurnSampler(funnel, n_samples=80, n_warmup=80, n_chains=2, step_size=1.0,
+                            adapt_step_size=False)
+    par.sample(np.zeros(2), random_state=63, n_jobs=2, backend="thread")
+    assert serial.divergences_ == par.divergences_ == int(par.divergences_per_chain_.sum())
+
+
+def test_neutra_hmc_accepts_n_jobs_theta_init_and_reports_divergences():
+    s = am.NeutraHMC(_log_prob2, _grad2, n_samples=60, n_warmup=60, n_chains=2, flow_layers=2,
+                     flow_iter=60)
+    s.sample(np.array([1.0, -1.0]), random_state=64, n_jobs=2, backend="thread")
+    assert s.chains_.shape == (2, 60, 2) and isinstance(s.divergences_, int)
+
+
+def _planar_flow(seed=70, layers=3):
+    flow = am.NormalizingFlows(_log_prob2, 2, n_layers=layers, n_iter=1)
+    flow.params_ = flow._init_params(np.random.default_rng(seed))
+    for layer in flow.params_:
+        layer["u"] = flow._project_u(layer["u"] * 8.0, layer["w"] * 8.0)
+        layer["w"] = layer["w"] * 8.0
+        layer["u"] = flow._project_u(layer["u"], layer["w"])
+    return flow
+
+
+def test_planar_flow_inverse_recovers_the_base_point_and_log_prob_matches_sampling():
+    flow = _planar_flow()
+    z = np.random.default_rng(71).standard_normal((30, 2))
+    y = np.array([flow.forward(zi)[0] for zi in z])
+    np.testing.assert_allclose(flow.inverse(y), z, atol=1e-10)
+    np.testing.assert_allclose(flow.inverse(y[0]), z[0], atol=1e-10)
+    theta, logq = flow.sample(40, random_state=72, return_log_prob=True)
+    np.testing.assert_allclose(flow.log_prob(theta), logq, atol=1e-8)
+    assert np.isscalar(flow.log_prob(theta[0]))
+
+
+@pytest.mark.slow
+
+
+def test_planar_flow_log_prob_integrates_to_one_on_a_grid():
+    flow = _planar_flow(seed=73)
+    g = np.linspace(-14, 14, 561)
+    X, Y = np.meshgrid(g, g)
+    dens = np.exp(flow.log_prob(np.column_stack([X.ravel(), Y.ravel()])))
+    assert dens.sum() * (g[1] - g[0]) ** 2 == pytest.approx(1.0, abs=2e-2)
+
+
+def test_flow_fit_reports_convergence_and_keeps_the_best_restart():
+    flow = am.NormalizingFlows(_log_prob2, 2, n_layers=2, n_iter=80, n_mc=32, n_restarts=2)
+    flow.fit(random_state=74)
+    assert flow.restart_elbos_.shape == (2,) and isinstance(flow.converged_, (bool, np.bool_))
+    assert flow.elbo_history_.shape == (80,)
+
+
+def test_advi_log_prob_matches_the_gaussian_density_in_each_bound_space():
+    advi = am.ADVI(lambda t: -0.5 * np.sum((t - 1.0) ** 2), 2, n_iter=300)
+    advi.fit(random_state=75)
+    theta = np.array([[1.0, 1.0], [0.0, 2.0]])
+    expect = sps.multivariate_normal(advi.mean_, np.diag(advi.std_ ** 2)).logpdf(theta)
+    np.testing.assert_allclose(advi.log_prob(theta), expect, atol=1e-10)
+    pos = am.ADVI(lambda t: -0.5 * (t[0] - 2.0) ** 2 - np.log(t[0]) * 0.0, 1, n_iter=300,
+                  lower=0.0)
+    pos.fit(random_state=76)
+    t = np.array([[0.5], [2.0]])
+    zeta = np.log(t[:, 0])
+    expect = sps.norm(pos.mean_[0], pos.std_[0]).logpdf(zeta) - zeta
+    np.testing.assert_allclose(pos.log_prob(t), expect, atol=1e-10)
+    assert pos.log_prob(np.array([[-1.0]]))[0] == -np.inf
+
+
+@pytest.mark.slow
+
+
+def test_riemannian_hmc_dense_and_diagonal_metrics_sample_a_correlated_gaussian():
+    sig = np.array([[2.0, 0.8], [0.8, 1.0]])
+    prec = np.linalg.inv(sig)
+    lp = lambda t: -0.5 * (t @ prec @ t)
+    for metric in (None, "diagonal_softabs"):
+        s = am.RiemannianHMC(lp, n_samples=500, n_warmup=100, n_chains=1, step_size=0.4,
+                             n_leapfrog=2, metric=metric, adapt_step_size=False)
+        s.sample(np.zeros(2), random_state=77)
+        x = s.get_samples()
+        mcse = np.sqrt(np.diag(sig)) / np.sqrt(np.atleast_1d(am.ESS(s.chains_, "mean")))
+        assert np.all(np.abs(x.mean(0)) < 5 * mcse)
+        assert np.all(np.abs(np.diag(np.cov(x.T)) / np.diag(sig) - 1.0) < 0.4)
+        assert s.target.hessian_method_ == "autodiff"
+    with pytest.raises(ValueError):
+        am.RiemannianHMC(lp, metric="bogus")
+
+
+@pytest.mark.slow
+
+
+def test_diagonal_softabs_riemannian_hmc_handles_a_ten_dimensional_target():
+    scales = np.arange(1.0, 11.0)
+    lp = lambda t: -0.5 * np.sum(t ** 2 / scales)
+    s = am.RiemannianHMC(lp, n_samples=250, n_warmup=120, step_size=0.5, n_leapfrog=3,
+                         metric="diagonal_softabs")
+    s.sample(np.zeros(10), random_state=78)
+    ratio = s.get_samples().var(0) / scales
+    assert np.all((ratio > 0.4) & (ratio < 2.2))
+
+
+def test_mmala_softabs_metric_uses_one_factorisation_and_samples_correctly():
+    sig = np.array([[2.0, 0.8], [0.8, 1.0]])
+    prec = np.linalg.inv(sig)
+    s = am.MMALA(lambda t: -0.5 * float(t @ prec @ t), n_samples=1500, n_warmup=500)
+    s.sample(np.zeros(2), random_state=79)
+    np.testing.assert_allclose(np.diag(np.cov(s.get_samples().T)), np.diag(sig), rtol=0.3)
+    G, Ginv, logdet = s._metric_bundle(np.zeros(2))
+    np.testing.assert_allclose(G @ Ginv, np.eye(2), atol=1e-8)
+    assert logdet == pytest.approx(np.linalg.slogdet(G)[1], abs=1e-8)
+
+
+def test_gelman_rubin_psrf_and_trace_analysis_work_on_a_single_chain():
+    x = np.random.default_rng(80).standard_normal((1, 4000, 2))
+    assert np.all(np.abs(am.GelmanRubin(x) - 1.0) < 0.02)
+    ta = am.TraceAnalysis(x)
+    assert all(np.isfinite(row["rhat"]) for row in ta.summary())
+    g = ta.geweke()
+    assert g.statistic.shape == (1, 2) and g.pvalue.shape == (1, 2)
+    multi = am.TraceAnalysis(np.random.default_rng(81).standard_normal((3, 800, 2)))
+    assert multi.geweke().statistic.shape == (3, 2)
+
+
+def test_raftery_lewis_accepts_matrices_and_pooled_chains():
+    rng = np.random.default_rng(82)
+    x = rng.standard_normal((6000, 2))
+    many = am.raftery_lewis(x)
+    assert isinstance(many, list) and len(many) == 2
+    single = am.raftery_lewis(x[:, 1])
+    assert many[1].n_total == single.n_total and many[1].thin == single.thin
+    pooled = am.raftery_lewis(rng.standard_normal((3, 2000, 2)))
+    assert len(pooled) == 2 and all(isinstance(r, am.RafteryLewisResult) for r in pooled)
+    assert isinstance(am.raftery_lewis(x[:, :1]), am.RafteryLewisResult)
+
+
+def test_trace_analysis_and_flow_to_figure_carry_the_arrays():
+    chains = np.random.default_rng(83).standard_normal((2, 300, 2))
+    ta = am.TraceAnalysis(chains)
+    np.testing.assert_allclose(ta.to_figure("trace").data["chains"], chains)
+    ac = ta.to_figure("autocorr").data["autocorr"]
+    np.testing.assert_allclose(ac, ta.autocorr())
+    np.testing.assert_allclose(ta.to_figure("running_mean").data["running_mean"], ta.running_mean())
+    with pytest.raises(ValueError):
+        ta.to_figure("bogus")
+    flow = am.NormalizingFlows(_log_prob2, 2, n_layers=1, n_iter=25, n_mc=16).fit(random_state=84)
+    np.testing.assert_allclose(flow.to_figure().data["elbo"], flow.elbo_history_)

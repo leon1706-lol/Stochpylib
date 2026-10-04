@@ -9,30 +9,19 @@ are for — see `AGENTS.md`).
 
 -----
 
-## V0.20.4
+## V0.20.5 — done
 
+Every known limitation is closed, Probleme #20 is rewritten, and the AGENTS.md verification
+tasks and CI-suite tests are in (see `development/CHANGELOG.md`, Phase 40). The tag
+`v0.20.5` has not been created or pushed — that step waits for the owner.
 
-- cut down on code comments by deleting unecesary comments
-- cuting somewhat important comments to one or two short sentences
-- only leaving important commants
-- only touch code files no md documentation files 
-- add to agent md the convention of how to write clean code commands 
+## Open
 
-
-# Next candidate (after V0.20.0 actually ships)
-
-The design spec is fully implemented (794/794). Open-ended directions for whatever comes
-next (no decision made — ask, or pick one and say so):
-
-- **Retrofit `n_jobs=` onto `HamiltonianMonteCarlo`/`NoUTurnSampler`/`NeutraHMC`.** These
-  override `MCMCSampler.sample()` for divergence-tracking bookkeeping and don't yet forward
-  `n_jobs=`/`backend=` the way the eleven base-`sample()` samplers do.
 - **Real hardware validation of `GPUBackend("cupy")`.** CI can only exercise it through an
-  injected fake module (no GPU on hosted runners); real correctness against actual CUDA
-  hardware has never been checked.
-- **PyPI release.** The published package (`0.6.4`) badly lags the repository (`0.20.0`);
-  tagging and publishing per `development/infrastructure.md`'s release process would close
-  that gap for real users installing from PyPI.
+  injected fake module (hosted runners have no GPU); it needs a CUDA machine.
+- **Push the `v0.20.5` tag** so PyPI catches up (`git tag v0.20.5` then `git push origin v0.20.5`;
+  `publish.yml` builds, smoke-tests and publishes through the Trusted Publisher).
+- Anything else you want next — no decision made; ask, or pick one and say so.
 
 -----
 
@@ -47,7 +36,7 @@ next (no decision made — ask, or pick one and say so):
   — an I/O/scheduling artifact of this box, not a code performance issue; budget generous
   timeouts and prefer background runs (`run_in_background`) for anything beyond a single
   module. `pytest --collect-only -q tests/` (no execution, just AST collection) completes
-  fast even though a full run doesn't — use it to get an exact test count (currently 2939).
+  fast even though a full run doesn't — use it to get an exact test count.
 - **Don't poll for background results.** A `run_in_background` command delivers its own
   completion notification automatically the moment it finishes — repeatedly calling
   `ReadNotifications`/checking process CPU in a tight loop while waiting burns tokens for

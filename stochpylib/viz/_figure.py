@@ -33,6 +33,7 @@ class Line:
     dash: str = None
     marker: str = None
     alpha: float = 1.0
+    tooltip: object = None
     kind: str = field(default="line", init=False)
 
 
@@ -45,6 +46,7 @@ class Scatter:
     size: float = 4.0
     marker: str = "o"
     alpha: float = 1.0
+    tooltip: object = None
     kind: str = field(default="scatter", init=False)
 
 
@@ -58,6 +60,7 @@ class Bars:
     label: str = None
     orient: str = "v"
     alpha: float = 1.0
+    tooltip: object = None
     kind: str = field(default="bars", init=False)
 
 
@@ -81,6 +84,7 @@ class Step:
     width: float = 1.5
     where: str = "post"
     alpha: float = 1.0
+    tooltip: object = None
     kind: str = field(default="step", init=False)
 
 
@@ -129,6 +133,7 @@ class Heatmap:
     label: str = None
     color: str = None
     alpha: float = 1.0
+    tooltip: object = None
     kind: str = field(default="heatmap", init=False)
 
 
@@ -171,7 +176,83 @@ class Circle:
     kind: str = field(default="circle", init=False)
 
 
+@dataclass
+class Surface3D:
+    """A gridded surface ``Z[i, j]`` over ``(X[i, j], Y[i, j])``, drawn as painter-sorted quads."""
+
+    X: np.ndarray
+    Y: np.ndarray
+    Z: np.ndarray
+    cmap: str = "viridis"
+    wireframe: bool = False
+    azim: float = -60.0
+    elev: float = 30.0
+    color: str = None
+    label: str = None
+    alpha: float = 1.0
+    kind: str = field(default="surface3d", init=False)
+
+
+@dataclass
+class Scatter3D:
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray
+    color: str = None
+    label: str = None
+    size: float = 4.0
+    azim: float = -60.0
+    elev: float = 30.0
+    alpha: float = 1.0
+    kind: str = field(default="scatter3d", init=False)
+
+
 _LINELIKE = (Line, Step)
+
+
+def view_basis(azim, elev):
+    """Orthonormal screen basis ``(right, up, towards-viewer)`` for a camera at azimuth ``azim`` and
+    elevation ``elev`` (degrees; matplotlib's convention): ``c = (cos e cos a, cos e sin a, sin e)``,
+    ``right = (-sin a, cos a, 0)``, ``up = (-sin e cos a, -sin e sin a, cos e)``."""
+    a, e = np.radians(float(azim)), np.radians(float(elev))
+    c = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
+    r = np.array([-np.sin(a), np.cos(a), 0.0])
+    up = np.array([-np.sin(e) * np.cos(a), -np.sin(e) * np.sin(a), np.cos(e)])
+    return r, up, c
+
+
+def normalize_3d(points, bounds):
+    """Map each axis of ``points (m, 3)`` from ``bounds (3, 2)`` onto ``[-1, 1]`` (constant axes -> 0)."""
+    P = np.atleast_2d(np.asarray(points, dtype=float))
+    lo, hi = bounds[:, 0], bounds[:, 1]
+    span = np.where(hi > lo, hi - lo, 1.0)
+    return np.where(hi > lo, 2.0 * (P - lo) / span - 1.0, 0.0)
+
+
+def project_3d(points, azim=-60.0, elev=30.0, bounds=None):
+    """Orthographic projection of ``points (m, 3)`` (data coordinates) onto the screen.
+
+    Each axis is first scaled to ``[-1, 1]`` over ``bounds`` (default: the points' own range); returns
+    ``(u, v, nearness)`` -- screen coordinates and the signed distance towards the viewer (larger = nearer,
+    the painter's-algorithm sort key)."""
+    P = np.atleast_2d(np.asarray(points, dtype=float))
+    if bounds is None:
+        bounds = np.column_stack([P.min(axis=0), P.max(axis=0)])
+    r, up, c = view_basis(azim, elev)
+    Pn = normalize_3d(P, np.asarray(bounds, dtype=float))
+    return Pn @ r, Pn @ up, Pn @ c
+
+
+def _bounds_3d(artist):
+    if isinstance(artist, Surface3D):
+        pts = np.column_stack([artist.X.ravel(), artist.Y.ravel(), artist.Z.ravel()])
+    else:
+        pts = np.column_stack([artist.x, artist.y, artist.z])
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    return np.column_stack([pts.min(axis=0), pts.max(axis=0)])
+
+
+_CUBE = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)])
 
 
 def _finite_extent(*arrays):
@@ -225,6 +306,10 @@ def _artist_extent(artist):
     elif isinstance(artist, Circle):
         xe = _finite_extent(np.array([artist.x - artist.r, artist.x + artist.r]))
         ye = _finite_extent(np.array([artist.y - artist.r, artist.y + artist.r]))
+    elif isinstance(artist, (Surface3D, Scatter3D)):
+        r, up, _ = view_basis(artist.azim, artist.elev)
+        xe = _finite_extent(_CUBE @ r)
+        ye = _finite_extent(_CUBE @ up)
     else:
         return None
     return xe, ye
@@ -248,6 +333,8 @@ class Axes:
         self.xticklabels = None  # (positions, labels) override for categorical axes
         self.yticklabels = None
         self.colorbar = None
+        self.projection = "2d"
+        self.zlabel = None
         self.artists = []
         self._color_i = 0
 
@@ -322,6 +409,20 @@ class Axes:
     def circle(self, x, y, r, **kw):
         return self._add(Circle(float(x), float(y), float(r), **kw))
 
+    def surface(self, X, Y, Z, **kw):
+        X, Y, Z = (np.asarray(a, dtype=float) for a in (X, Y, Z))
+        if Z.ndim != 2 or X.shape != Z.shape or Y.shape != Z.shape:
+            raise ValueError("surface X, Y, Z must be 2-D arrays of the same shape")
+        self.projection = "3d"
+        return self._add(Surface3D(X, Y, Z, **kw))
+
+    def scatter3d(self, x, y, z, **kw):
+        x, y, z = (np.asarray(a, dtype=float).ravel() for a in (x, y, z))
+        if not (x.shape == y.shape == z.shape):
+            raise ValueError("x, y and z must have the same shape")
+        self.projection = "3d"
+        return self._add(Scatter3D(x, y, z, **kw))
+
     def set(self, **kw):
         for k, v in kw.items():
             setattr(self, k, v)
@@ -381,6 +482,28 @@ class Figure:
     def to_svg(self):
         from stochpylib.viz._svg import render_svg
         return render_svg(self)
+
+    def enable_tooltips(self):
+        """Give every line / scatter / bar / step / heatmap artist without one an automatic hover tooltip
+        (the point's coordinates or value, an SVG ``<title>`` that every browser shows on hover)."""
+        for ax in self.axes:
+            for a in ax.artists:
+                if isinstance(a, (Line, Scatter, Bars, Step, Heatmap)) and a.tooltip is None:
+                    a.tooltip = True
+        return self
+
+    def to_html(self, path=None, interactive=True):
+        """A self-contained HTML page with the SVG inline; ``interactive=True`` adds ~60 lines of inline
+        JavaScript (no external scripts): wheel zoom about the cursor, drag to pan, double-click to
+        reset, and a floating tooltip from each element's ``<title>``. Returns the HTML (and writes it
+        to ``path`` when given)."""
+        from stochpylib.viz._svg import html_page
+
+        page = html_page(self.to_svg(), interactive=bool(interactive), title=self.title)
+        if path is not None:
+            with open(str(path), "w", encoding="utf-8") as fh:
+                fh.write(page)
+        return page
 
     def _repr_svg_(self):
         return self.to_svg()

@@ -79,22 +79,18 @@ across four submodules:
   implemented as the general i.i.d.-entry non-Hermitian (Ginibre-type) ensemble, which
   the spec otherwise lacks, and documented as such in the vault.
 
-## Known limitations
+## New in V0.20.5
 
-- `TracyWidomDistribution` tables cover `[-10, 8]` (β=4: `[-7.07, 5.66]`) with cdf
-  accuracy ~1e-6; `ppf` clips to that range for `q` below ~1e-12 or above `1 - 1e-12`.
-- `LargestEigenvalue` implements the soft-edge scaling for Hermitian Gaussian/Wigner
-  ensembles, beta-Hermite ensembles with `beta` in {1, 2, 4}, and real Wishart /
-  beta-Laguerre(1) with identity covariance; other cases need explicit
-  `center`/`scale`/`beta`. Finite-`n` corrections are `O(n^(-2/3))`, so use `n >= 200`
-  for a meaningful Tracy-Widom comparison.
-- `JacobiEnsemble` supports `beta` in {1, 2} (real/complex Wishart construction); the
-  Wachter `limit_density` assumes `n < min(m1, m2)`.
-- `SpectralEdge.hard_edge_*` cover the square real Wishart case (`p = n`, identity
-  covariance) only — Edelman's closed form is specific to it.
-- `HaarMeasure` eigenangles are exactly uniform only for `U(n)`; `O(n)` carries atoms at
-  `±1` and `Sp(n)` shows repulsion from `0`/`π` — mathematics, not a sampler defect.
-- No plotting: `histogram_vs_density()` returns arrays to plot with any library.
+- **Tracy-Widom tails** are grafted beyond the tables (`ppf` is finite for every `q` in (0, 1), continuous to 1e-8); `rvs` never returns NaN.
+- **`LargestEigenvalue`** for complex Wishart, beta-Laguerre (beta in {1, 2, 4}), `InverseWishart` (reciprocal of the smallest Wishart eigenvalue) and BBP-spiked covariance (`bbp_threshold_`, Gaussian fluctuations above it).
+- **`JacobiEnsemble`** for beta in {1, 2, 4} and `n == m2`; **`SpectralEdge.hard_edge_cdf(a=, beta=2)`** for rectangular complex Wishart via the Bessel-kernel Fredholm determinant.
+- **`HaarMeasure.eigenangle_density`** (Weyl integration formula for U(n), SO(n), Sp(n)) and **`to_figure()`** on the spectral laws.
+
+## Notes
+
+- `HaarMeasure` eigenangles are exactly uniform only for `U(n)`; `O(n)` carries atoms at +-1 and `Sp(n)` repels from 0 and pi -- mathematics, not a sampler defect.
+- The real rectangular hard edge (`beta = 1`, `a > 0`) is not determinantal and is not covered; general-beta Jacobi (beta not in {1, 2, 4}) is likewise not available.
+- Finite-`n` corrections to Tracy-Widom scalings are `O(n^(-2/3))` (larger for beta = 4); use `n >= 200` for a meaningful comparison.
 
 Spec: vault `Modules/random_matrix.md` (private). Tests:
 `tests/random_matrix/tests.py` (oracles) and `tests/random_matrix/e2e.py` (API sweep).

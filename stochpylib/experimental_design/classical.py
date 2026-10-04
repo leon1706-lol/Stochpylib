@@ -8,6 +8,7 @@ first factor changes fastest); call :meth:`Design.randomized` for a randomized r
 
 import itertools
 import math
+import warnings
 
 import numpy as np
 
@@ -117,8 +118,9 @@ class FractionalFactorial(DesignGenerator):
     Give either explicit ``generators`` -- ``"E=ABC F=BCD"`` (the base factors are the
     letters before the first added one), ``["ABC", "BCD"]`` (one word per added factor over
     the base letters) or pyDOE-style ``"a b c abc"`` -- or
-    ``(n_factors, p)``, in which case the generators are **searched**: maximum resolution
-    first, then minimum aberration (smallest word-length pattern). With ``p`` omitted and
+    ``(n_factors, p)``, in which case the generators are **searched** exactly (branch and bound):
+    maximum resolution first, then minimum aberration (lexicographically smallest word-length
+    pattern); ``exact_`` is False only if the node budget ran out. With ``p`` omitted and
     ``resolution`` given, the smallest fraction reaching that resolution is chosen.
     ``design_.properties`` carries the ``defining_relation``, ``resolution``,
     ``word_length_pattern`` and ``aliases`` (every main effect and two-factor interaction
@@ -126,7 +128,7 @@ class FractionalFactorial(DesignGenerator):
     """
 
     kind = "fractional factorial"
-    _EXHAUSTIVE_LIMIT = 200_000
+    _MAX_NODES = 5_000_000
 
     def __init__(self, n_factors=None, p=None, generators=None, resolution=None, max_order=3,
                  random_state=None):
@@ -181,29 +183,60 @@ class FractionalFactorial(DesignGenerator):
         return mask
 
     @classmethod
-    def _search(cls, k, p, rng):
+    def _search(cls, k, p, rng=None):
+        """Exact minimum-aberration search by branch and bound; returns ``(generators, exact)``.
+
+        Candidate words are tried longest first (a good incumbent early), each combination once, and the
+        first word is fixed to the canonical mask of its length (base factors are interchangeable). Adding a generator only adds words, so the partial
+        word-length counts are componentwise lower bounds of the final ones and a partial pattern that is
+        already lexicographically worse than the incumbent can be pruned. ``exact`` is False when the node
+        budget ``_MAX_NODES`` ran out (the best fraction found is then returned with a warning)."""
         b = k - p
         if b < 2 or p < 1:
             raise ValueError(f"2^({k}-{p}) is not a valid fraction")
-        words = [w for w in range(1, 1 << b) if _popcount(w) >= 2]
+        words = sorted((w for w in range(1, 1 << b) if w.bit_count() >= 2), key=lambda w: (-w.bit_count(), w))
         if len(words) < p:
             raise ValueError(f"2^({k}-{p}) needs more generators than {b} base factors allow")
-        n_combos = math.comb(len(words), p)
-        if n_combos <= cls._EXHAUSTIVE_LIMIT:
-            combos = itertools.combinations(words, p)
-        else:
-            combos = (tuple(sorted(rng.choice(words, p, replace=False).tolist()))
-                      for _ in range(20_000))
-        best, best_key = None, None
-        for combo in combos:
-            full = [w | (1 << (b + j)) for j, w in enumerate(combo)]
-            dcs = _subgroup(full)
-            wlp = _wlp(dcs, k)
-            res = min(_popcount(w) for w in dcs)
-            key = (-res,) + wlp
-            if best_key is None or key < best_key:
-                best_key, best = key, combo
-        return best
+        state = {"best": None, "key": None, "nodes": 0, "exhausted": False}
+
+        def worse_than_incumbent(counts):
+            key = state["key"]
+            if key is None:
+                return False
+            for x, y in zip(counts, key):
+                if x != y:
+                    return x > y
+            return False
+
+        def rec(start, chosen, group, counts):
+            if state["nodes"] >= cls._MAX_NODES:
+                state["exhausted"] = True
+                return
+            if len(chosen) == p:
+                key = tuple(counts)
+                if state["key"] is None or key < state["key"]:
+                    state["key"], state["best"] = key, tuple(chosen)
+                return
+            for i in range(start, len(words) - (p - len(chosen) - 1)):
+                if not chosen and words[i] != (1 << words[i].bit_count()) - 1:
+                    continue
+                state["nodes"] += 1
+                full = words[i] | (1 << (b + len(chosen)))
+                new = [full] + [full ^ g for g in group]
+                new_counts = list(counts)
+                for w in new:
+                    new_counts[w.bit_count() - 1] += 1
+                if worse_than_incumbent(new_counts):
+                    continue
+                rec(i + 1, chosen + [words[i]], group + new, new_counts)
+                if state["exhausted"]:
+                    return
+
+        rec(0, [], [], [0] * k)
+        if state["exhausted"]:
+            warnings.warn(f"2^({k}-{p}) generator search hit the node budget; the fraction found is "
+                          "good but not proven minimum aberration", RuntimeWarning)
+        return state["best"], not state["exhausted"]
 
     def _columns(self, rng):
         if self.generators is not None:
@@ -220,7 +253,7 @@ class FractionalFactorial(DesignGenerator):
                 b = k - cand
                 if (1 << b) - b - 1 < cand:
                     continue
-                gens = self._search(k, cand, rng)
+                gens, _ = self._search(k, cand)
                 full = [w | (1 << (k - cand + j)) for j, w in enumerate(gens)]
                 if min(_popcount(w) for w in _subgroup(full)) >= int(self.resolution):
                     p = cand
@@ -230,7 +263,7 @@ class FractionalFactorial(DesignGenerator):
         else:
             raise ValueError("give p or resolution alongside n_factors")
         b = k - p
-        gens = self._search(k, p, rng)
+        gens, self.exact_ = self._search(k, p)
         names = _factor_names(k)
         return names, [1 << i for i in range(b)] + list(gens)
 
@@ -323,8 +356,51 @@ def _paley_prime_power(q):
     return np.eye(q + 1) + S
 
 
+def _paley_ii(q):
+    """Paley construction II: ``q = 1 (mod 4)`` a prime power gives a Hadamard matrix of order
+    ``2(q + 1)`` from the symmetric conference matrix ``C = [[0, 1'], [1, Q]]``:
+    ``H = [[C + I, C - I], [C - I, -C - I]]``."""
+    add, _ = _gf_tables(q)
+    neg = _gf_neg(q)
+    sq = _gf_squares(q)
+    Q = np.empty((q, q))
+    for a in range(q):
+        for b in range(q):
+            d = int(add[a, neg[b]])
+            Q[a, b] = 0.0 if d == 0 else (1.0 if d in sq else -1.0)
+    C = np.zeros((q + 1, q + 1))
+    C[0, 1:] = 1.0
+    C[1:, 0] = 1.0
+    C[1:, 1:] = Q
+    I = np.eye(q + 1)
+    return np.block([[C + I, C - I], [C - I, -C - I]])
+
+
+# symmetric +-1 sequences (first 12 entries; a_i = a_{23-i}) of length 23 whose periodic autocorrelations
+# sum to zero; the four circulants give Williamson's Hadamard matrix of order 92
+_WILLIAMSON_23 = (
+    (-1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1),
+    (1, -1, -1, 1, -1, -1, 1, 1, 1, -1, -1, -1),
+    (-1, 1, 1, -1, -1, 1, -1, 1, -1, 1, -1, -1),
+    (-1, -1, -1, 1, 1, 1, -1, -1, 1, 1, -1, -1),
+)
+
+
+def _williamson_92():
+    n = 23
+    mats = []
+    for half in _WILLIAMSON_23:
+        full = np.array([half[0]] + [half[min(i, n - i)] for i in range(1, n)], dtype=float)
+        mats.append(np.array([np.roll(full, k) for k in range(n)]))
+    A, B, C, D = mats
+    return np.block([[A, B, C, D], [-B, A, -D, C], [-C, D, A, -B], [-D, -C, B, A]])
+
+
 def _hadamard(N):
-    """A normalized Hadamard matrix of order N (first column all +1), or None."""
+    """A normalized Hadamard matrix of order N (first column all +1), or None.
+
+    Tries Sylvester (powers of two), Paley I (``N - 1`` a prime power, 3 mod 4), Paley II
+    (``N / 2 - 1`` a prime power, 1 mod 4), Williamson (N = 92) and doubling of a smaller order."""
     if N == 1:
         return np.ones((1, 1))
     if N == 2:
@@ -341,7 +417,11 @@ def _hadamard(N):
         pm = _is_prime_power(q)
         if pm is not None and q % 4 == 3:
             H = _paley_prime(q) if _is_prime(q) else _paley_prime_power(q)
-        else:
+        elif N % 2 == 0 and _is_prime_power(N // 2 - 1) is not None and (N // 2 - 1) % 4 == 1:
+            H = _paley_ii(N // 2 - 1)
+        elif N == 92:
+            H = _williamson_92()
+        if H is None:
             half = _hadamard(N // 2)
             if half is not None:
                 H = np.block([[half, half], [half, -half]])
@@ -353,11 +433,11 @@ def _hadamard(N):
 class Plackett_Burman(DesignGenerator):
     """Plackett-Burman two-level screening design for up to ``N - 1`` factors in ``N`` runs.
 
-    ``N`` is the smallest constructible multiple of 4 above ``n_factors``: powers of two
-    (Sylvester), ``q + 1`` for a prime power ``q = 3 (mod 4)`` (Paley; for prime ``q`` this
-    is the cyclic construction and reproduces Plackett & Burman's published generator rows
-    for N = 12, 20, 24), and doublings of either. Orders such as 36 and 52 have no
-    construction here and are skipped to the next constructible N.
+    ``N`` is the smallest multiple of 4 above ``n_factors`` with a construction: powers of two
+    (Sylvester), ``q + 1`` for a prime power ``q = 3 (mod 4)`` (Paley I; for prime ``q`` this is the
+    cyclic construction and reproduces Plackett & Burman's published generator rows for N = 12, 20,
+    24), ``2(q + 1)`` for ``q = 1 (mod 4)`` (Paley II: 36, 52, 76, 100), Williamson's N = 92, and
+    doublings -- every multiple of 4 up to 100.
     """
 
     kind = "Plackett-Burman"
@@ -438,28 +518,69 @@ _BB_BLOCKS = {
 }
 
 
-class BoxBehnken(DesignGenerator):
-    """Box-Behnken three-level response-surface design for 3 to 7 factors.
+def _cyclic_blocks(v, base):
+    return [tuple(sorted((d + i) % v for d in base)) for i in range(v)]
 
-    Each block runs a two-level factorial on its factors with every other factor at its
-    centre; no run sits at a corner of the cube. Run counts before centre points are 12,
-    24, 40, 48 and 56 for k = 3..7.
+
+def _affine_plane_blocks(q):
+    """Lines of AG(2, q) over points ``(x, y) -> q x + y`` (q^2 points, q^2 + q lines of size q)."""
+    add, mul = _gf_tables(q)
+    lines = set()
+    for a in range(q):
+        for b in range(q):
+            for c in range(q):
+                pts = tuple(sorted(x * q + y for x in range(q) for y in range(q)
+                                   if int(add[add[mul[a, x], mul[b, y]], c]) == 0))
+                if len(pts) == q:
+                    lines.add(pts)
+    return sorted(lines)
+
+
+def _bb_blocks(k):
+    """Block structure (tuples of factor indices) for a Box-Behnken design with k factors.
+
+    k = 6, 7 use Box & Behnken's tables; k = 9 and 16 the affine planes AG(2, 3) and AG(2, 4); k = 11 and 13 the
+    cyclic difference sets {1, 3, 4, 5, 9} mod 11 and {0, 1, 3, 9} mod 13 (projective plane of order 3);
+    every other k uses all factor pairs. Every pair of factors shares a block (a BIBD with lambda = 1, or 2
+    for k = 11), so every interaction and quadratic effect is estimable."""
+    if k in _BB_BLOCKS:
+        return _BB_BLOCKS[k]
+    if k == 9:
+        return _affine_plane_blocks(3)
+    if k == 16:
+        return _affine_plane_blocks(4)
+    if k == 11:
+        return _cyclic_blocks(11, (1, 3, 4, 5, 9))
+    if k == 13:
+        return _cyclic_blocks(13, (0, 1, 3, 9))
+    return list(itertools.combinations(range(k), 2))
+
+
+class BoxBehnken(DesignGenerator):
+    """Box-Behnken three-level response-surface design for any number of factors ``k >= 3``.
+
+    Each block runs a two-level factorial on its factors with every other factor at its centre
+    (a half fraction when a block has five factors); no run sits at a corner of the cube. Blocks come
+    from Box & Behnken's tables (k = 6, 7), balanced incomplete block designs (k = 9, 11, 13, 16) or all
+    factor pairs. Run counts before centre points are 12, 24, 40, 48, 56 for k = 3..7.
     """
 
     kind = "Box-Behnken"
 
     def __init__(self, n_factors, center=3):
         self.n_factors = int(n_factors)
-        if not 3 <= self.n_factors <= 7:
-            raise ValueError("BoxBehnken is tabulated for 3 to 7 factors")
+        if self.n_factors < 3:
+            raise ValueError("BoxBehnken needs at least 3 factors")
         self.center = int(center)
 
     def _generate(self, rng):
         k = self.n_factors
-        blocks = _BB_BLOCKS.get(k) or list(itertools.combinations(range(k), 2))
+        blocks = _bb_blocks(k)
         runs = []
         for block in blocks:
             for signs in itertools.product((-1.0, 1.0), repeat=len(block)):
+                if len(block) == 5 and np.prod(signs) < 0:
+                    continue
                 r = np.zeros(k)
                 r[list(block)] = signs
                 runs.append(r)
@@ -560,10 +681,11 @@ class LatinSquare(_SquareDesign):
 class GraecoLatin(_SquareDesign):
     """``n x n`` Graeco-Latin square: two superimposed, mutually orthogonal Latin squares.
 
-    Every ordered pair of (Latin, Greek) symbols occurs exactly once. Built over GF(q) for
-    prime powers and by Kronecker products of those for composite orders, so every n not
-    congruent to 2 mod 4 is covered; n = 2 and 6 are impossible and n = 10, 14, ... are not
-    constructed (a ValueError says so). ``latin_``/``greek_`` are the two layouts.
+    Every ordered pair of (Latin, Greek) symbols occurs exactly once. Built over GF(q) for prime
+    powers and by Kronecker products of those for composite orders (every n not congruent to 2 mod
+    4); n = 10, 14 and 18 come from stored Parker / Bose-Shrikhande-Parker cyclic constructions and
+    other n = 2 mod 4 from a budgeted search for the same structure. n = 2 and 6 are impossible
+    (a ValueError says so). ``latin_``/``greek_`` are the two layouts.
     """
 
     kind = "Graeco-Latin square"

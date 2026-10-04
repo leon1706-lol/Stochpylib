@@ -10,6 +10,7 @@ of ``scipy.optimize.least_squares(method="lm")``.
 
 import numpy as np
 
+from stochpylib import _autodiff
 from stochpylib.optimization._base import Optimizer
 from stochpylib.optimization._common import (
     _backtracking_armijo, _converged, _modified_cholesky_solve, _numeric_jacobian,
@@ -455,7 +456,8 @@ class LevenbergMarquardt(Optimizer):
     def _jacobian(self, x):
         if self._jac_fn is not None:
             return np.atleast_2d(np.asarray(self._jac_fn(x, *self._args), dtype=float))
-        return np.atleast_2d(_numeric_jacobian(self._residual, x))
+        Jad = _autodiff.try_jacobian(lambda z: self._res_fn(z, *self._args), x)
+        return Jad if Jad is not None else np.atleast_2d(_numeric_jacobian(self._residual, x))
 
     def _minimize(self, obj, x0, rng):
         x = x0

@@ -188,8 +188,8 @@ class BetaCopula(_GridCopulaBase):
         return np.einsum(expr, *(factors + [self.node_cdf_]))
 
     def sample(self, n, random_state=None):
-        """Cell by mass, then i.i.d. Beta(k_j+1, M+1-k_j) coordinates
-        (documented approximation of the Bernstein conditional)."""
+        """Exact sampler for the Bernstein copula: its density is the cell-mass mixture of products
+        of ``Beta(k_j + 1, M - k_j)`` densities, so draw a cell by mass and then independent betas."""
         self._require_fit()
         n = self._validate_sample_n(n)
         rng = _rng(random_state)
@@ -199,5 +199,5 @@ class BetaCopula(_GridCopulaBase):
         cell = rng.choice(flat_p.size, size=n, p=flat_p)
         idx = np.unravel_index(cell, (m,) * d)
         return np.column_stack([
-            rng.beta(idx[j] + 1.0, m - idx[j] + 1.0) for j in range(d)
+            rng.beta(idx[j] + 1.0, m - idx[j]) for j in range(d)
         ])

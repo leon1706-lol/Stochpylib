@@ -139,6 +139,9 @@ def SpatialAutocorrelation(values, weights, statistic="moran", local=False, perm
                             random_state=None, alternative="two-sided"):
     """Unified front end: global or local Moran/Geary/Getis-Ord spatial autocorrelation.
 
+    Local statistics get *conditional* permutation p-values: for each location the other values are
+    shuffled while its own is held fixed (Anselin 1995), two-sided against the expected value by default.
+
     ``statistic="getis_ord"`` (General G / Gi*) is classically defined for non-negative
     attribute values; it is still computed on mixed-sign data, but its usual
     interpretation (and the analytic ``expected`` moment) assumes ``values >= 0``.
@@ -193,20 +196,28 @@ def SpatialAutocorrelation(values, weights, statistic="moran", local=False, perm
     pvalue = None
     if permutations > 0:
         rng = _rng(random_state)
-        sims = np.empty((int(permutations), n))
-        for s in range(int(permutations)):
-            perm_z = zc[rng.permutation(n)] if statistic != "getis_ord" else z[rng.permutation(n)]
+        B = int(permutations)
+        base = z if statistic == "getis_ord" else zc
+        row_sum = np.sum(W, axis=1)
+        pvalue = np.empty(n)
+        for i in range(n):
+            others = np.delete(base, i)
+            R = np.empty((B, n))
+            R[:, np.arange(n) != i] = others[np.argsort(rng.random((B, n - 1)), axis=1)]
+            R[:, i] = base[i]
             if statistic == "moran":
-                sims[s] = (perm_z / m2) * (W @ perm_z)
+                sims_i = (base[i] / m2) * (R @ W[i])
             elif statistic == "geary":
-                diff2 = (perm_z[:, None] - perm_z[None, :]) ** 2
-                sims[s] = np.sum(W * diff2, axis=1) / m2
+                sims_i = np.sum(W[i][None, :] * (base[i] - R) ** 2, axis=1) / m2
             else:
-                row_sum = np.sum(W, axis=1)
-                sims[s] = (W @ perm_z) / np.where(row_sum > 0, row_sum, 1.0)
-        dev = np.abs(sims - Ii[None, :])
-        obs_dev = np.zeros(n)
-        pvalue = (1.0 + np.sum(dev >= obs_dev[None, :], axis=0)) / (1.0 + permutations)
+                sims_i = (R @ W[i]) / (row_sum[i] if row_sum[i] > 0 else 1.0)
+            if alternative == "greater":
+                extreme = np.sum(sims_i >= Ii[i])
+            elif alternative == "less":
+                extreme = np.sum(sims_i <= Ii[i])
+            else:
+                extreme = np.sum(np.abs(sims_i - EIi[i]) >= abs(Ii[i] - EIi[i]) - 1e-12)
+            pvalue[i] = (1.0 + extreme) / (1.0 + B)
         extras["p_sim"] = pvalue
     return TestResult(Ii, pvalue, None, "no local spatial association", name, alternative,
                        extras=extras)
@@ -214,13 +225,18 @@ def SpatialAutocorrelation(values, weights, statistic="moran", local=False, perm
 
 def NNDistanceTest(points, window, method="clark_evans", edge="donnelly", n_simulations=0,
                     random_state=None):
-    """Nearest-neighbour distance test: Clark-Evans R, or the G-function CSR envelope test."""
-    from stochpylib.spatial_statistics._common import _box_window, _pairwise
+    """Nearest-neighbour distance test: Clark-Evans R, or the G-function CSR envelope test.
+
+    ``window`` is an ``ObservationWindow`` or a ``((lo, hi), ...)`` box; Donnelly's edge correction uses
+    its area and perimeter."""
+    from stochpylib.spatial_statistics._common import _pairwise
+    from stochpylib.spatial_statistics.windows import ObservationWindow
 
     X = np.asarray(points, dtype=float)
     if X.ndim == 1:
         X = X[:, None]
-    W, vol = _box_window(window)
+    win = ObservationWindow.coerce(window)
+    W, vol = win.bounds, win.volume
     n = len(X)
     lam = n / vol
 
@@ -236,7 +252,7 @@ def NNDistanceTest(points, window, method="clark_evans", edge="donnelly", n_simu
             # variance of r_obs upward under CSR; correct both for the z-test but keep R = r_obs /
             # r_expected uncorrected.
             A = float(vol)
-            perim = 2.0 * ((W[0, 1] - W[0, 0]) + (W[1, 1] - W[1, 0]))
+            perim = win.perimeter
             r_null = 0.5 * np.sqrt(A / n) + (0.0514 + 0.041 / np.sqrt(n)) * perim / n
             se = np.sqrt(0.070 * A / n ** 2 + 0.037 * perim * np.sqrt(A) / n ** 2.5)
         else:
@@ -260,7 +276,7 @@ def NNDistanceTest(points, window, method="clark_evans", edge="donnelly", n_simu
             rng = _rng(random_state)
             devs = np.empty(int(n_simulations))
             for s in range(int(n_simulations)):
-                pts = rng.uniform(W[:, 0], W[:, 1], size=(n, W.shape[0]))
+                pts = win.sample_uniform(n, rng)
                 dp = _pairwise(pts)
                 np.fill_diagonal(dp, np.inf)
                 nnp = np.sort(dp.min(axis=1))

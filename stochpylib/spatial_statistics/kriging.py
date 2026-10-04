@@ -16,7 +16,9 @@ from scipy.interpolate import PchipInterpolator
 from stochpylib.experimental_design._common import _pearson, _ranks
 from stochpylib.experimental_design.response_surface import _hermite
 from stochpylib.spatial_statistics._common import _as_coords, _as_values, _pairwise
-from stochpylib.spatial_statistics.variogram import ExperimentalVariogram, VariogramFitting
+from stochpylib.spatial_statistics.variogram import (
+    ExperimentalVariogram, Semivariogram, Variogram, VariogramFitting,
+)
 
 __all__ = [
     "Kriging", "SimpleKriging", "OrdinaryKriging", "UniversalKriging", "CoKriging",
@@ -57,8 +59,9 @@ class Kriging:
 
     ``variogram=None`` auto-fits one (``ExperimentalVariogram`` -> best of
     spherical/exponential/gaussian by AIC). ``n_neighbors`` restricts each prediction to a
-    local system over its k nearest data points; otherwise one global system is factored once
-    in ``fit``.
+    local system over its k nearest data points and ``max_dist`` to the data within that distance
+    (the two combine; at least the two nearest points are always used, so a target far from every
+    datum still gets a defined prediction); with neither, one global system is factored once in ``fit``.
     """
 
     def __init__(self, variogram=None, n_neighbors=None, max_dist=None):
@@ -75,14 +78,32 @@ class Kriging:
         self.X_, self.z_ = X, z
         self.variogram_ = self.variogram if self.variogram is not None else _auto_variogram(X, z)
         self._p = self._drift_matrix(X[:1]).shape[1]
-        if self.n_neighbors is None:
+        if not self._local():
             self._prepare_global()
         return self
+
+    def _local(self):
+        return self.n_neighbors is not None or self.max_dist is not None
+
+    def _neighbours(self, X0):
+        """Index arrays of the data used for each target: nearest ``n_neighbors`` within ``max_dist``."""
+        X = self.X_
+        D = self.variogram_.distance(X0, X)
+        k = len(X) if self.n_neighbors is None else min(int(self.n_neighbors), len(X))
+        order = np.argsort(D, axis=1)
+        out = []
+        for i in range(len(X0)):
+            idx = order[i]
+            if self.max_dist is not None:
+                near = idx[D[i, idx] <= float(self.max_dist)]
+                idx = near if len(near) >= min(2, len(X)) else idx[:min(2, len(X))]
+            out.append(idx[:k])
+        return out
 
     def _prepare_global(self):
         X = self.X_
         n = len(X)
-        Gamma = self.variogram_(_pairwise(X))
+        Gamma = self.variogram_.matrix(X)
         F = self._drift_matrix(X)
         p = F.shape[1]
         A = np.zeros((n + p, n + p))
@@ -94,23 +115,20 @@ class Kriging:
 
     def _solve_local(self, X0):
         X = self.X_
-        k = min(int(self.n_neighbors), len(X))
-        D = _pairwise(X0, X)
-        idxs = np.argsort(D, axis=1)[:, :k]
         m = len(X0)
         W = np.zeros((len(X), m))
         Lam = np.zeros((self._p, m))
-        for i in range(m):
-            sub = idxs[i]
+        for i, sub in enumerate(self._neighbours(X0)):
             Xi = X[sub]
-            Gamma = self.variogram_(_pairwise(Xi))
+            k = len(sub)
+            Gamma = self.variogram_.matrix(Xi)
             F = self._drift_matrix(Xi)
             p = F.shape[1]
             A = np.zeros((k + p, k + p))
             A[:k, :k] = Gamma
             A[:k, k:] = F
             A[k:, :k] = F.T
-            g0 = self.variogram_(_pairwise(Xi, X0[i:i + 1])).ravel()
+            g0 = self.variogram_.matrix(Xi, X0[i:i + 1]).ravel()
             f0 = self._drift_matrix(X0[i:i + 1]).ravel()
             sol = np.linalg.solve(A, np.concatenate([g0, f0]))
             W[sub, i] = sol[:k]
@@ -118,9 +136,9 @@ class Kriging:
         return W, Lam
 
     def _solve(self, X0):
-        if self.n_neighbors is not None:
+        if self._local():
             return self._solve_local(X0)
-        Gamma0 = self.variogram_(_pairwise(self.X_, X0))
+        Gamma0 = self.variogram_.matrix(self.X_, X0)
         F0 = self._drift_matrix(X0).T
         RHS = np.vstack([Gamma0, F0])
         sol = self._A_inv @ RHS
@@ -138,7 +156,7 @@ class Kriging:
         mean = (w * self.z_[:, None]).sum(axis=0)
         if not return_std:
             return mean
-        Gamma0 = self.variogram_(_pairwise(self.X_, X0))
+        Gamma0 = self.variogram_.matrix(self.X_, X0)
         F0 = self._drift_matrix(X0).T
         var = np.sum(w * Gamma0, axis=0) + np.sum(lam * F0, axis=0)
         return mean, np.sqrt(np.maximum(var, 0.0))
@@ -214,7 +232,7 @@ class UniversalKriging(Kriging):
             beta, *_ = np.linalg.lstsq(F, z, rcond=None)
             self.variogram_ = _auto_variogram(X, z - F @ beta)
         self._p = self._drift_matrix(X[:1]).shape[1]
-        if self.n_neighbors is None:
+        if not self._local():
             self._prepare_global()
         return self
 
@@ -235,13 +253,13 @@ class SimpleKriging:
         self.mean_ = float(np.mean(z)) if self.mean is None else float(self.mean)
         self._r_ = z - self.mean_
         if self.n_neighbors is None:
-            C = self.variogram_.covariance(_pairwise(X))
+            C = self.variogram_.covariance_matrix(X)
             self._C_inv = np.linalg.inv(C)
         return self
 
     def _solve(self, X0):
         if self.n_neighbors is None:
-            C0 = self.variogram_.covariance(_pairwise(self.X_, X0))
+            C0 = self.variogram_.covariance_matrix(self.X_, X0)
             return self._C_inv @ C0
         X, r = self.X_, self._r_
         k = min(int(self.n_neighbors), len(X))
@@ -252,8 +270,8 @@ class SimpleKriging:
         for i in range(m):
             sub = idxs[i]
             Xi = X[sub]
-            C = self.variogram_.covariance(_pairwise(Xi))
-            c0 = self.variogram_.covariance(_pairwise(Xi, X0[i:i + 1])).ravel()
+            C = self.variogram_.covariance_matrix(Xi)
+            c0 = self.variogram_.covariance_matrix(Xi, X0[i:i + 1]).ravel()
             W[sub, i] = np.linalg.solve(C, c0)
         return W
 
@@ -267,7 +285,7 @@ class SimpleKriging:
         mean = self.mean_ + (W * self._r_[:, None]).sum(axis=0)
         if not return_std:
             return mean
-        C0 = self.variogram_.covariance(_pairwise(self.X_, X0))
+        C0 = self.variogram_.covariance_matrix(self.X_, X0)
         var = self.variogram_.sill - np.sum(W * C0, axis=0)
         return mean, np.sqrt(np.maximum(var, 0.0))
 
@@ -290,26 +308,69 @@ class SimpleKriging:
         return f"SimpleKriging(n={n})"
 
 
-class CoKriging:
-    """Ordinary cokriging of a primary variable using one secondary variable.
+class _CovarianceFunction(Variogram):
+    """A bounded variogram defined by a covariance function ``C(h)`` (``gamma = C(0) - C(h)``)."""
 
-    Uses the Markov Model 1 (intrinsic collocated cokriging) simplification: the
-    cross-covariance is ``rho * sqrt(sill1 * sill2) * corr1(h)``, i.e. proportional to the
-    primary's own correlation function, and the secondary shares the primary's spatial
-    structure scaled to its own sill. This guarantees a valid (positive semi-definite) model
-    with no separate cross-variogram fit, at the cost of assuming the two variables share a
-    spatial range (a standard, well-documented geostatistical simplification -- Journel 1999).
-    ``rho`` is estimated from the primary and its nearest secondary neighbour at each site.
+    def __init__(self, cov, sill):
+        self._cov, self._sill = cov, float(sill)
+
+    def _gamma(self, h):
+        return self._sill - self._cov(h)
+
+    @property
+    def nugget(self):
+        return 0.0
+
+    @property
+    def sill(self):
+        return self._sill
+
+    @property
+    def range(self):
+        return float("nan")
+
+    @property
+    def is_bounded(self):
+        return True
+
+
+def _psd_project(M):
+    M = 0.5 * (M + M.T)
+    w, V = np.linalg.eigh(M)
+    return (V * np.maximum(w, 0.0)) @ V.T
+
+
+class CoKriging:
+    """Ordinary cokriging of a primary variable from one or more secondary variables.
+
+    ``model="mm1"`` (default; ``fit(coords1, z1, coords2, z2)``, one secondary): Markov Model 1
+    (intrinsic collocated cokriging) -- the cross-covariance is ``rho * sqrt(sill1 * sill2) * corr1(h)``,
+    proportional to the primary's own correlation function, which is valid by construction (Journel
+    1999); ``rho`` is estimated from the primary and its nearest secondary neighbour at each site.
+
+    ``model="lmc"`` (``fit_multi(primary, secondaries)``, any number of secondaries): the general linear
+    model of coregionalization ``C_ab(h) = sum_k B_k[a, b] rho_k(h) + B_0[a, b] 1{h = 0}``. The basic
+    correlation functions ``rho_k`` (``n_structures`` of the primary's fitted model type, ranges between
+    a third of and the fitted range) are shared, and the coregionalization matrices ``B_k`` are fitted to
+    the binned direct and cross covariances by the Goulard-Voltz weighted least-squares iteration with a
+    positive-semidefinite projection after each update (Goulard & Voltz 1992), so the joint covariance is
+    valid. Unbiasedness constrains the primary weights to sum to 1 and every secondary's to 0.
     """
 
-    def __init__(self, variogram=None, cross_variogram=None):
+    def __init__(self, variogram=None, cross_variogram=None, model="mm1", n_structures=2):
+        if model not in ("mm1", "lmc"):
+            raise ValueError("model must be 'mm1' or 'lmc'")
         self.variogram = variogram
-        self.cross_variogram = cross_variogram  # accepted for API symmetry; unused (see above)
+        self.cross_variogram = cross_variogram  # accepted for API symmetry; the LMC fits its own cross terms
+        self.model = model
+        self.n_structures = int(n_structures)
 
     def _corr1(self, h):
         return self.variogram_.covariance(h) / self.variogram_.sill
 
     def fit(self, coords1, z1, coords2, z2):
+        if self.model == "lmc":
+            return self.fit_multi((coords1, z1), [(coords2, z2)])
         X1 = _as_coords(coords1)
         y1 = _as_values(z1, len(X1))
         X2 = _as_coords(coords2)
@@ -341,8 +402,115 @@ class CoKriging:
         self._cross_scale = cross_scale
         return self
 
+    def _binned_covariances(self, data, edges):
+        V = len(data)
+        means = [z.mean() for _, z in data]
+        n_bins = len(edges) - 1
+        Chat = np.zeros((V, V, n_bins + 1))
+        count = np.zeros((V, V, n_bins + 1))
+        for a in range(V):
+            for b in range(a, V):
+                (Xa, za), (Xb, zb) = data[a], data[b]
+                D = _pairwise(Xa, Xb)
+                prod = np.outer(za - means[a], zb - means[b])
+                if a == b:
+                    keep = ~np.eye(len(Xa), dtype=bool)
+                    Chat[a, a, 0] = float(np.var(za))
+                    count[a, a, 0] = len(za)
+                else:
+                    keep = np.ones_like(D, dtype=bool)
+                    zero = D < 1e-12
+                    if zero.any():
+                        Chat[a, b, 0] = Chat[b, a, 0] = float(prod[zero].mean())
+                        count[a, b, 0] = count[b, a, 0] = float(zero.sum())
+                    keep &= ~zero
+                idx = np.digitize(D, edges) - 1
+                for k in range(n_bins):
+                    m = keep & (idx == k)
+                    if m.any():
+                        Chat[a, b, k + 1] = Chat[b, a, k + 1] = float(prod[m].mean())
+                        count[a, b, k + 1] = count[b, a, k + 1] = float(m.sum())
+        return Chat, count
+
+    def fit_multi(self, primary, secondaries):
+        """Fit the linear model of coregionalization to the primary ``(coords, values)`` and a list of
+        secondary ``(coords, values)`` pairs."""
+        data = []
+        for coords, vals in [primary] + list(secondaries):
+            X = _as_coords(coords)
+            data.append((X, _as_values(vals, len(X))))
+        self.model = "lmc"
+        self._data = data
+        V = len(data)
+        self.variogram_ = self.variogram if self.variogram is not None else _auto_variogram(*data[0])
+        R = float(self.variogram_.range) if np.isfinite(float(self.variogram_.range)) else 1.0
+        all_h = _pairwise(np.vstack([X for X, _ in data]))
+        hmax = min(0.5 * float(all_h.max()), 3.0 * R)
+        edges = np.linspace(0.0, hmax, 13)
+        Chat, count = self._binned_covariances(data, edges)
+        centers = 0.5 * (edges[1:] + edges[:-1])
+        ranges = np.geomspace(R / 3.0, R, max(1, self.n_structures)) if self.n_structures > 1 else [R]
+        model_name = getattr(self.variogram_, "model", "exponential")
+        if model_name in ("linear", "power", "nugget", "matern"):
+            model_name = "exponential"
+        self._structures = [Semivariogram(model=model_name, nugget=0.0, sill=1.0, range=float(r))
+                            for r in ranges]
+        rho0 = np.zeros(len(centers) + 1)
+        rho0[0] = 1.0
+        basis = np.vstack([rho0] + [np.concatenate([[1.0], st.covariance(centers)]) for st in self._structures])
+        K = len(basis)
+        var = np.array([Chat[a, a, 0] for a in range(V)])
+        B = [np.diag(var / K) for _ in range(K)]
+        Wt = count
+        for _ in range(300):
+            change = 0.0
+            for k in range(K):
+                resid = Chat - sum(B[l][:, :, None] * basis[l][None, None, :] for l in range(K) if l != k)
+                num = np.sum(Wt * basis[k][None, None, :] * resid, axis=2)
+                den = np.sum(Wt * basis[k][None, None, :] ** 2, axis=2)
+                M = np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
+                new = _psd_project(M)
+                change = max(change, float(np.max(np.abs(new - B[k]))))
+                B[k] = new
+            if change < 1e-10:
+                break
+        self.coregionalization_ = B
+        self._sill_primary = float(sum(Bk[0, 0] for Bk in B))
+        self._build_system()
+        return self
+
+    def _cross_cov(self, a, b, h):
+        h = np.asarray(h, dtype=float)
+        out = np.where(h < 1e-12, self.coregionalization_[0][a, b], 0.0)
+        for Bk, st in zip(self.coregionalization_[1:], self._structures):
+            out = out + Bk[a, b] * st.covariance(h)
+        return out
+
+    def _block_cov(self, a, Xa, b, Xb):
+        return self._cross_cov(a, b, _pairwise(Xa, Xb))
+
+    def _build_system(self):
+        data = self._data
+        V = len(data)
+        sizes = [len(X) for X, _ in data]
+        N = sum(sizes)
+        offs = np.concatenate([[0], np.cumsum(sizes)])
+        A = np.zeros((N + V, N + V))
+        for a in range(V):
+            for b in range(V):
+                A[offs[a]:offs[a + 1], offs[b]:offs[b + 1]] = self._block_cov(a, data[a][0], b, data[b][0])
+            A[offs[a]:offs[a + 1], N + a] = 1.0
+            A[N + a, offs[a]:offs[a + 1]] = 1.0
+        # collocated variables under a rank-deficient coregionalization make the joint covariance singular
+        A[np.arange(N), np.arange(N)] += 1e-9 * max(float(np.trace(A[:N, :N])) / N, 1e-12)
+        self._A_inv = np.linalg.inv(A)
+        self._offs, self._N, self._V = offs, N, V
+        self.variogram_lmc_ = _CovarianceFunction(lambda h: self._cross_cov(0, 0, h), self._sill_primary)
+
     def predict(self, X, return_std=False):
         X0 = _as_coords(X)
+        if self.model == "lmc":
+            return self._predict_lmc(X0, return_std)
         c1_0 = self.variogram_.covariance(_pairwise(self.X1_, X0))
         c2_0 = self._cross_scale * self._corr1(_pairwise(self.X2_, X0))
         m = X0.shape[0]
@@ -357,8 +525,20 @@ class CoKriging:
         var = self.variogram_.sill - np.sum(w1 * c1_0, axis=0) - np.sum(w2 * c2_0, axis=0) - lam1
         return mean, np.sqrt(np.maximum(var, 0.0))
 
+    def _predict_lmc(self, X0, return_std):
+        data, offs, N, V = self._data, self._offs, self._N, self._V
+        c = np.vstack([self._block_cov(a, data[a][0], 0, X0) for a in range(V)])
+        RHS = np.vstack([c, np.eye(V)[0][:, None] * np.ones((1, len(X0)))])
+        sol = self._A_inv @ RHS
+        z = np.concatenate([zz for _, zz in data])
+        mean = (sol[:N] * z[:, None]).sum(axis=0)
+        if not return_std:
+            return mean
+        var = self._sill_primary - np.sum(sol[:N] * c, axis=0) - sol[N]
+        return mean, np.sqrt(np.maximum(var, 0.0))
+
     def __repr__(self):
-        return f"CoKriging(rho_={getattr(self, 'rho_', None)!r})"
+        return f"CoKriging(model={self.model!r}, rho_={getattr(self, 'rho_', None)!r})"
 
 
 class IndicatorKriging:

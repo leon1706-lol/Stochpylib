@@ -163,29 +163,38 @@ class WignerMatrix(MatrixEnsemble):
 
 
 class WishartMatrix(MatrixEnsemble):
-    """Real Wishart matrix ``W = X.T @ X`` with ``X`` an ``n x p`` matrix of ``N(0, Sigma)`` rows.
+    """Wishart matrix ``W = X^H X`` with ``X`` an ``n x p`` matrix of ``N(0, Sigma)`` rows
+    (``beta=1``, real: ``W = X.T @ X``) or ``CN(0, Sigma)`` rows (``beta=2``, complex Hermitian).
 
-    Sampled through :class:`stochpylib.distributions.Wishart` (``df = n``, ``scale = Sigma``).
-    ``normalized_eigenvalues()`` divides by ``n`` and, for ``Sigma = I``, converges to
-    ``MarchenkoPastur(gamma = p / n)``.
+    The real case is sampled through :class:`stochpylib.distributions.Wishart` (``df = n``,
+    ``scale = Sigma``). ``normalized_eigenvalues()`` divides by ``n`` and, for ``Sigma = I``, converges to
+    ``MarchenkoPastur(gamma = p / n)`` for both ``beta``.
     """
 
-    beta = 1
-
-    def __init__(self, p, n, sigma=None):
+    def __init__(self, p, n, sigma=None, beta=1):
         if p < 1 or n < 1:
             raise ValueError("p and n must be >= 1")
+        if beta not in (1, 2):
+            raise ValueError("beta must be 1 (real) or 2 (complex)")
+        self.beta = int(beta)
         self.p, self.n = int(p), int(n)
         self.sigma = np.eye(self.p) if sigma is None else np.asarray(sigma, dtype=float)
         if self.sigma.shape != (self.p, self.p):
             raise ValueError("sigma must be p x p")
-        self._dist = _WishartDist(df=self.n, scale=self.sigma)
+        self._dist = _WishartDist(df=self.n, scale=self.sigma) if self.beta == 1 else None
 
     @property
     def gamma(self):
         return self.p / self.n
 
     def sample(self, random_state=None):
+        if self.beta == 2:
+            rng = _rng(random_state)
+            Z = (rng.standard_normal((self.n, self.p))
+                 + 1j * rng.standard_normal((self.n, self.p))) / np.sqrt(2.0)
+            X = Z @ np.linalg.cholesky(self.sigma).conj().T
+            W = X.conj().T @ X
+            return 0.5 * (W + W.conj().T)
         return np.asarray(self._dist.rvs(1, random_state=random_state), dtype=float).reshape(
             self.p, self.p)
 
@@ -196,7 +205,7 @@ class WishartMatrix(MatrixEnsemble):
         return MarchenkoPastur(self.gamma, sigma=1.0)
 
     def __repr__(self):
-        return f"WishartMatrix(p={self.p}, n={self.n})"
+        return f"WishartMatrix(p={self.p}, n={self.n}, beta={self.beta})"
 
 
 class InverseWishart(WishartMatrix):

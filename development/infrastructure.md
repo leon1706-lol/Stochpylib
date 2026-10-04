@@ -26,7 +26,7 @@ cd Stochpylib
 pip install -e ".[dev]"     # runtime deps + pytest
 pytest tests/ -v            # full suite must be green before you change anything
 spl --version               # verify the editable install
-spl --test                  # embedded self-check (291 checks), no pytest needed
+spl --test                  # embedded self-check (297 checks), no pytest needed
 ```
 
 The full suite is heavy (statistical convergence tests; tens of minutes on a
@@ -43,7 +43,7 @@ Registered by every install (PyPI wheel or `pip install -e .`) via
 | `spl` / `spl --help` | Full library inventory: modules with public-name counts, public functions, all distribution classes (generated dynamically from the package's `__all__`, never stale), the common interface, quick-start snippet |
 | `spl --version` | Installed version (pip metadata, falling back to the in-code `__version__`) plus the latest version on PyPI — 4 s timeout, 24 h on-disk cache, offline-safe, `STOCHPYLIB_SKIP_UPDATE_CHECK=1` disables all PyPI traffic |
 | `spl --version --list` | Lists every version ever published on PyPI in release order; installed marked `* installed`, newest marked `latest`. Always fetches fresh (never from the cache) |
-| `spl --test` | The embedded self-check suite (`stochpylib/selftest.py`, 291 checks): package sanity, per-module spec conformance, one closed-form spot check per distribution family, MC convergence sanity, cross-module workflows, offline CLI-helper logic. Exits non-zero on any failure; works after any plain `pip install` |
+| `spl --test` | The embedded self-check suite (`stochpylib/selftest.py`, 297 checks): package sanity, per-module spec conformance, one closed-form spot check per distribution family, MC convergence sanity, cross-module workflows, offline CLI-helper logic. Exits non-zero on any failure; works after any plain `pip install` |
 | `spl update [--vers X] [--yes] [--dry-run] [--force]` | Switches the pip-installed package to any published version (default: latest). Validates the target against PyPI's release list, refuses editable/source installs without `--force`, prints the exact pip command, prompts unless `--yes`; `--dry-run` executes nothing |
 | `spl info` | Environment report: install mode, python/platform, numpy/scipy versions, module inventory with public-name counts |
 | `spl show <Name>` | Qualified path + signature + docstring of any public name; close-match suggestions and non-zero exit on a miss |
@@ -55,7 +55,7 @@ Registered by every install (PyPI wheel or `pip install -e .`) via
 Three workflows in `.github/workflows/`:
 
 - **`ci.yml`** — every push/PR:
-  - `test` — matrix Python 3.10–3.13 × ubuntu/windows (`fail-fast: false`); full
+  - `test` — matrix Python 3.10–3.14 × ubuntu/windows (`fail-fast: false`); full
     `pytest tests/ -v`, then `spl --version`/`spl --test` install smoke-check.
   - `module-smoke` (`smoke (<module>)`, ubuntu, py3.12, one cell per module in
     `stochpylib.__all__`) — the module's oracle suite, its end-to-end API sweep, `spl demo <module>`.
@@ -65,7 +65,7 @@ Three workflows in `.github/workflows/`:
   - `utils-optional` (ubuntu + windows) — installs CPU torch/pandas/numba/jax; runs the
     real-backend checks (`tests/utils/backend_optional.py`) plus `utils`'s suites again
     (cupy/CUDA has no hosted-runner equivalent, so it stays untested here).
-  - `cross-suite` (ubuntu) — `pytest tests/library tests/docs tests/cli`.
+  - `cross-suite` (ubuntu) — `pytest tests/library tests/docs tests/cli`, then `spl --test`.
   - `update-stats-badge` (ubuntu, push to `main` only, after every job above is green) —
     recomputes `development/stats.json` (`development/scripts/update_stats.py`) and commits
     it (`[skip ci]`) if it changed; README's `tests`/`public names` badges are shields.io

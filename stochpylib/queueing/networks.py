@@ -87,23 +87,80 @@ class OpenNetwork(JacksonNetwork):
 
 
 class ProductFormNetwork:
-    """Base class for product-form queueing networks."""
+    """Base class for product-form queueing networks: exact load-dependent mean-value analysis
+    (Reiser & Lavenberg 1980) for a single closed class."""
 
-    pass
+    N = 0
+    D = None
+    c = None
+    types = None
+
+    def _mva(self):
+        """Marginal-probability MVA. Station ``k`` serves at rate ``alpha_k(j) / D_k`` with ``j``
+        customers present, ``alpha_k(j) = min(j, c_k)`` (``j`` for an infinite-server/IS station);
+        ``R_k(n) = D_k sum_j (j / alpha_k(j)) p_k(j-1 | n-1)``, ``X(n) = n / sum_k R_k(n)`` and
+        ``p_k(j | n) = X(n) D_k p_k(j-1 | n-1) / alpha_k(j)``, ``p_k(0 | n) = 1 - sum_j p_k(j | n)``."""
+        D, K, N = self.D, len(self.D), self.N
+        alpha = np.empty((K, N + 1))
+        for k in range(K):
+            j = np.arange(N + 1, dtype=float)
+            alpha[k] = j if self.types[k] == 3 else np.minimum(j, self.c[k])
+        prev = np.zeros((K, N + 1))
+        prev[:, 0] = 1.0
+        L = np.zeros((N + 1, K))
+        R = np.zeros((N + 1, K))
+        X = np.zeros(N + 1)
+        U = np.zeros((N + 1, K))
+        P = {0: prev.copy()}
+        for n in range(1, N + 1):
+            j = np.arange(1, n + 1, dtype=float)
+            for k in range(K):
+                R[n, k] = D[k] * np.sum(j / alpha[k, 1:n + 1] * prev[k, :n])
+            total = float(np.sum(R[n]))
+            X[n] = n / total if total > 0 else 0.0
+            cur = np.zeros((K, N + 1))
+            for k in range(K):
+                cur[k, 1:n + 1] = X[n] * D[k] * prev[k, :n] / alpha[k, 1:n + 1]
+                cur[k, 0] = max(0.0, 1.0 - cur[k, 1:n + 1].sum())
+            L[n] = X[n] * R[n]
+            U[n] = X[n] * D / np.where(np.array(self.types) == 3, 1.0, self.c)
+            prev = cur
+            P[n] = cur
+        self.marginal_probabilities_ = P
+        self.throughputs_ = np.repeat(X[:, None], K, axis=1)
+        self.utilizations_ = U
+        self.response_times_ = R
+        self.queue_lengths_ = L
+        self.system_throughput_ = float(X[N])
+        self.total_response_time_ = float(np.sum(R[N]))
+        return {
+            "throughput": self.throughputs_,
+            "response_time": R,
+            "queue_length": L,
+            "utilization": U,
+            "system_throughput": self.system_throughput_,
+            "total_response_time": self.total_response_time_,
+        }
 
 
 class ClosedNetwork(ProductFormNetwork):
-    """Closed network with fixed population and mean-value analysis::
+    """Closed network with fixed population and exact mean-value analysis::
 
-        cn = ClosedNetwork(population=5, service_demands=[.5, .3])
+        cn = ClosedNetwork(population=5, service_demands=[.5, .3], n_servers=[1, 2])
         mva = cn.mean_value_analysis()
         mva["system_throughput"]
+
+    ``service_demands`` are visit ratio times mean service time per station; a station with
+    ``n_servers = c`` serves at rate ``min(j, c) / D`` with ``j`` customers present (exact
+    load-dependent MVA). ``throughputs_[n]`` repeats the reference throughput ``X(n)`` (the demands
+    already contain the visit ratios) and ``utilizations_[n, k] = X(n) D_k / c_k``.
     """
 
     def __init__(self, population, service_demands, n_servers=None):
         self.N = int(population)
         self.D = np.asarray(service_demands, dtype=float).ravel()
         self.K = len(self.D)
+        self.types = [1] * self.K
         if n_servers is None:
             self.c = np.ones(self.K, dtype=int)
         else:
@@ -111,28 +168,7 @@ class ClosedNetwork(ProductFormNetwork):
                 np.asarray(n_servers, int), (self.K,)).copy()
 
     def mean_value_analysis(self):
-        D, K, N = self.D, self.K, self.N
-        L = np.zeros((N + 1, K))
-        X = np.zeros((N + 1, K))
-        R = np.zeros((N + 1, K))
-        for nn in range(1, N + 1):
-            for k in range(K):
-                R[nn, k] = D[k] * (1 + L[nn - 1, k])
-            denom = float(np.sum(R[nn]))
-            X[nn] = nn / denom if denom > 0 else 0.0
-            L[nn] = X[nn] * R[nn]
-        self.throughputs_ = X
-        self.response_times_ = R
-        self.queue_lengths_ = L
-        self.system_throughput_ = float(X[N].max()) if K > 0 else 0.0
-        self.total_response_time_ = float(np.sum(R[N]))
-        return {
-            "throughput": X,
-            "response_time": R,
-            "queue_length": L,
-            "system_throughput": self.system_throughput_,
-            "total_response_time": self.total_response_time_,
-        }
+        return self._mva()
 
 
 class GordonNewell(ClosedNetwork):
@@ -143,11 +179,16 @@ class GordonNewell(ClosedNetwork):
 
 
 class BCMP(ProductFormNetwork):
-    """BCMP theorem supporting type-1 (FCFS) and type-3 (IS) stations::
+    """BCMP single-class closed network over station types 1 (FCFS), 2 (processor sharing),
+    3 (infinite server / delay) and 4 (LCFS preemptive-resume)::
 
-        bcmp = BCMP(population=4, service_demands=[.5, .2],
-                    station_types=[1, 3])
+        bcmp = BCMP(population=4, service_demands=[.5, .2, .1],
+                    station_types=[1, 3, 2], n_servers=[2, 1, 1])
         result = bcmp.mean_value_analysis()
+
+    For one customer class types 1, 2 and 4 share the same product-form marginal (the multi-server
+    ``min(j, c)`` load dependence), type 3 serves every customer in parallel. Results are those of
+    :class:`ClosedNetwork` (``throughputs_``, ``utilizations_``, ``queue_lengths_``, ...).
     """
 
     def __init__(self, population, service_demands,
@@ -156,43 +197,12 @@ class BCMP(ProductFormNetwork):
         self.D = np.asarray(service_demands, dtype=float).ravel()
         self.K = len(self.D)
         self.types = list(station_types) if station_types else [1] * self.K
-        if any(t not in (1, 3) for t in self.types):
-            raise ValueError("only types 1 (FCFS) and 3 (IS) supported")
+        if len(self.types) != self.K or any(t not in (1, 2, 3, 4) for t in self.types):
+            raise ValueError("station_types must be 1 (FCFS), 2 (PS), 3 (IS) or 4 (LCFS-PR), "
+                             "one per station")
         self.c = (np.ones(self.K, dtype=int) if n_servers is None
                   else np.broadcast_to(np.asarray(n_servers, int),
                                        (self.K,)).copy())
 
     def mean_value_analysis(self):
-        K, N, D = self.K, self.N, self.D
-        L = np.zeros((N + 1, K))
-        R = np.zeros((N + 1, K))
-        X_sys = np.zeros(N + 1)
-        for nn in range(1, N + 1):
-            for k in range(K):
-                if self.types[k] == 3:
-                    R[nn, k] = D[k]
-                else:
-                    R[nn, k] = D[k] * (1 + L[nn - 1, k])
-            denom = float(np.sum(R[nn]))
-            X_sys[nn] = nn / denom if denom > 0 else 0.0
-            X_row = X_sys[nn]
-            for k in range(K):
-                if self.types[k] == 3:
-                    L[nn, k] = X_row * R[nn, k]
-                else:
-                    L[nn, k] = X_row * R[nn, k]
-        self.throughputs_ = np.array([
-            [X_sys[nn] * L[nn, k] / max(L[nn].sum(), 1e-12)
-             if L[nn].sum() > 0 else 0.0
-             for k in range(K)] for nn in range(N + 1)])
-        self.response_times_ = R
-        self.queue_lengths_ = L
-        self.system_throughput_ = float(X_sys[N])
-        self.total_response_time_ = float(np.sum(R[N]))
-        return {
-            "throughput": self.throughputs_,
-            "response_time": R,
-            "queue_length": L,
-            "system_throughput": self.system_throughput_,
-            "total_response_time": self.total_response_time_,
-        }
+        return self._mva()

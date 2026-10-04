@@ -274,7 +274,7 @@ Every class in `stochpylib/distributions/` exposes the same 13-method surface â€
 `.ks_test()` â€” because the rest of the library (Monte Carlo applications,
 survival wrappers, `viz.plot_pdf`/`plot_qqplot`/etc.) is built against this surface, not
 against individual classes. The one sanctioned deviation: the 7 multivariate classes
-expose `.pdf()` instead of `.pmf()` and omit scalar-argument `.mgf()/.cf()`,
+expose `.pdf()` instead of `.pmf()` (their `.mgf()/.cf()` take vector arguments),
 asserted as such in `tests/library/tests.py`. Generic numerical fallbacks in
 `_base.py` guarantee the surface exists for every class; closed forms override
 where they exist and are cross-checked against `scipy.stats` as the test oracle.
@@ -287,6 +287,16 @@ where they exist and are cross-checked against `scipy.stats` as the test oracle.
   makes `random_state=None` reproducible library-wide; an AST guard pins that no
   `np.random.default_rng`/`.seed`/`RandomState(` call with a non-constant or missing
   argument exists outside that one helper.
+- **Derivatives**: `stochpylib/_autodiff.py` is a native forward-mode engine (jets carrying value,
+  gradient and, for `hessian`, an exact second-order block; `AutodiffError` on any call it cannot
+  trace). `LogDensity`, `Objective`, the BDF/Newton solvers, survival/state-space/statistics Hessians
+  and the Bayesian VI path accept `gradient="auto"|"fd"|"autodiff"`: `auto` (the default) tries autodiff on
+  the raw user callable, records `gradient_method_` and falls back to finite differences; a supplied
+  analytic gradient always wins. Public face: `utils.grad/jacobian/hessian/value_and_grad`.
+  `stochpylib/_neighbors.py` is the native kNN / range-count helper (no `scipy.spatial`).
+- **Layering**: the private infrastructure modules (`_rng`, `_parallel`, `_autodiff`, `_neighbors`)
+  never import a public module at module level (`tests/library` guards it); `_parallel` imports
+  `montecarlo` lazily inside a function on purpose.
 - **Result objects**: Monte Carlo estimators return `MCResult` (`.estimate`,
   `.std_error`, `.confidence_interval()`); specialized results subclass it
   (`RiskResult` adds expected shortfall). Forecasting returns `ForecastResult`

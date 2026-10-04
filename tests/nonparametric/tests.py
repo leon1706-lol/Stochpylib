@@ -441,7 +441,7 @@ def test_cramer_von_mises_one_sample_matches_scipy_statistic():
     cvm = CramerVonMises().fit(x, distributions.Normal(0, 1))
     ref = stats.cramervonmises(x, "norm")
     assert cvm.statistic_ == pytest.approx(ref.statistic)
-    assert cvm.pvalue_ == pytest.approx(ref.pvalue, abs=0.01)
+    assert cvm.pvalue_ == pytest.approx(ref.pvalue, rel=1e-6)
 
 
 def test_cramer_von_mises_two_sample_matches_scipy_asymptotic():
@@ -580,6 +580,9 @@ def test_brownian_correlation_hurst_half_equals_distance_correlation():
     assert bc.estimate_ == pytest.approx(dc.estimate_, abs=1e-10)
 
 
+@pytest.mark.slow
+
+
 def test_hoeffding_d_detects_dependence_and_zero_under_independence():
     rng = np.random.default_rng(23)
     x = rng.uniform(-2, 2, 150)
@@ -670,18 +673,26 @@ def test_spline_regression_smoothing_matches_scipy_exactly():
 
 def test_gpr_nonparametric_matches_gp_regression_directly():
     from stochpylib.gaussian_processes import GPRegression
-    from stochpylib.gaussian_processes.kernels import RBFKernel, WhiteNoiseKernel
+    from stochpylib.gaussian_processes.kernels import RBFKernel
 
     x = np.sort(_RNG.uniform(0, 10, 60))
     y = np.sin(x) + _RNG.normal(0, 0.1, 60)
     gp = GPR_Nonparametric(noise=0.1, optimize=False).fit(x, y)
     scale = float(np.std(x)) or 1.0
-    kernel = RBFKernel(length_scale=scale, variance=float(np.var(y)) or 1.0) + \
-        WhiteNoiseKernel(0.1)
+    kernel = RBFKernel(length_scale=scale, variance=float(np.var(y)) or 1.0)
     gpr_ref = GPRegression(kernel=kernel, noise=0.1).fit(x[:, None], y)
     mu_mine = gp.predict(x[:5][:, None])
     mu_ref, _ = gpr_ref.predict(x[:5][:, None])
     assert np.allclose(mu_mine, mu_ref)
+    assert gp.noise_ == pytest.approx(0.1)
+
+
+def test_gpr_nonparametric_learns_the_noise_level():
+    rng = np.random.default_rng(1500)
+    x = np.sort(rng.uniform(0, 10, 150))
+    y = np.sin(x) + rng.normal(0, 0.3, 150)
+    gp = GPR_Nonparametric(noise=0.5, optimize=True).fit(x, y)
+    assert abs(np.sqrt(gp.noise_) - 0.3) < 0.08
 
 
 def test_gpr_nonparametric_forecast_shapes():
@@ -739,3 +750,166 @@ def test_quickstart_example_runs():
     b = a ** 2 + rng.normal(0, 0.3, 120)
     dc = DistanceCorrelation(random_state=2).fit(a, b)
     assert dc.pvalue_ < 0.05
+
+
+def _ad_null_sample(rng, n, reps):
+    u = np.sort(rng.random((reps, n)), axis=1)
+    i = np.arange(1, n + 1)
+    return -n - np.sum((2 * i - 1) / n * (np.log(u) + np.log1p(-u[:, ::-1])), axis=1)
+
+
+@pytest.mark.parametrize("n", [5, 10, 50])
+def test_anderson_darling_case0_pvalue_matches_monte_carlo_null(n):
+    from stochpylib.nonparametric.tests import _ad_cdf
+    rng = np.random.default_rng(1501 + n)
+    reps = 100_000
+    a2 = _ad_null_sample(rng, n, reps)
+    for q in (0.1, 0.5, 0.9, 0.99):
+        z = float(np.quantile(a2, q))
+        se = np.sqrt(q * (1 - q) / reps)
+        assert abs(_ad_cdf(n, z) - q) < 4 * se + 1.5e-3
+
+
+def test_anderson_darling_case0_pvalue_is_uniform_under_the_null():
+    rng = np.random.default_rng(1502)
+    n = 25
+    ps = [AndersenDarling(dist=lambda v: np.clip(v, 0, 1)).fit(rng.random(n)).pvalue_
+          for _ in range(300)]
+    assert stats.kstest(ps, "uniform").pvalue > 0.01
+
+
+@pytest.mark.parametrize("n", [8, 25, 120])
+def test_cramer_von_mises_finite_sample_pvalue_matches_scipy_for_small_n(n):
+    rng = np.random.default_rng(1503 + n)
+    for _ in range(5):
+        x = rng.normal(0.2, 1.1, n)
+        mine = CramerVonMises().fit(x, distributions.Normal(0, 1))
+        ref = stats.cramervonmises(x, "norm")
+        assert mine.pvalue_ == pytest.approx(ref.pvalue, rel=1e-6, abs=1e-9)
+
+
+def test_rank_correlation_gamma_with_ties_matches_brute_force_pair_counts():
+    import itertools
+
+    def brute(x, y):
+        nc = nd = 0
+        for i, j in itertools.combinations(range(len(x)), 2):
+            sgn = (x[i] - x[j]) * (y[i] - y[j])
+            nc += sgn > 0
+            nd += sgn < 0
+        return (nc - nd) / (nc + nd)
+
+    x = np.array([1, 1, 2, 2, 3, 3, 4, 4.0])
+    y = np.array([1, 1, 2, 3, 3, 4, 4, 4.0])
+    assert RankCorrelation(method="gamma").fit(x, y).estimate_ == pytest.approx(brute(x, y))
+    rng = np.random.default_rng(1504)
+    for _ in range(3):
+        x = rng.integers(0, 5, 50).astype(float)
+        y = x + rng.integers(0, 3, 50)
+        g = RankCorrelation(method="gamma").fit(x, y).estimate_
+        assert g == pytest.approx(brute(x, y)) and -1.0 <= g <= 1.0
+
+
+def test_logspline_adaptive_knots_improve_a_bimodal_fit_and_report_the_search():
+    rng = np.random.default_rng(1505)
+    x = np.concatenate([rng.normal(-2, 0.5, 250), rng.normal(1.5, 1.0, 400)])
+    xt = np.concatenate([rng.normal(-2, 0.5, 3000), rng.normal(1.5, 1.0, 4800)])
+    fixed = LogsplineEstimator().fit(x)
+    coarse = LogsplineEstimator(n_knots=3).fit(x)
+    adapt = LogsplineEstimator(knots="adaptive", max_knots=8).fit(x)
+    assert adapt.converged_ and fixed.converged_
+    assert adapt.n_knots_ == len(adapt.knots_) <= 8
+    assert dict(adapt.bic_path_)[adapt.n_knots_] == min(b for _, b in adapt.bic_path_)
+    grid = np.linspace(*adapt.support(), 4000)
+    assert abs(np.trapezoid(adapt.pdf(grid), grid) - 1.0) < 0.02
+
+    def heldout(m):
+        return float(np.mean(np.log(np.maximum(m.pdf(xt), 1e-300))))
+
+    assert heldout(adapt) >= heldout(fixed) - 0.01
+    assert heldout(adapt) > heldout(coarse) + 0.005
+    truth = lambda v: 250 / 650 * stats.norm.pdf(v, -2, 0.5) + 400 / 650 * stats.norm.pdf(v, 1.5, 1.0)
+    ise = lambda m: np.trapezoid((m.pdf(grid) - truth(grid)) ** 2, grid)
+    assert ise(adapt) < 0.02
+    with pytest.raises(ValueError):
+        LogsplineEstimator(knots="bogus")
+
+
+def test_logspline_newton_with_step_halving_matches_scipy_maximum_likelihood():
+    rng = np.random.default_rng(1506)
+    x = rng.gamma(3.0, 2.0, 400)
+    ls = LogsplineEstimator(n_knots=5).fit(x)
+    grid = np.linspace(*ls.support(), 800)
+    B_data = _bspline_design(x, ls._knots, 3)
+    B_grid = _bspline_design(grid, ls._knots, 3)
+
+    def nll(theta):
+        eta = B_grid @ theta
+        m = eta.max()
+        return -(np.mean(B_data @ theta) - (m + np.log(np.trapezoid(np.exp(eta - m), grid))))
+
+    ref = optimize.minimize(nll, np.zeros(len(ls.theta_)), method="BFGS",
+                            options={"gtol": 1e-10})
+    assert nll(ls.theta_) <= ref.fun + 1e-9
+
+
+def test_local_polynomial_prediction_cost_follows_the_window_not_n():
+    rng = np.random.default_rng(1507)
+    x = np.sort(rng.uniform(0, 100, 2000))
+    y = np.sin(x / 8) + rng.normal(0, 0.1, 2000)
+    lp = LocalPolynomialReg(degree=1, bandwidth="gcv").fit(x, y)
+    n_eval_fit = lp.n_kernel_evals_
+    lp.predict(np.array([50.0]))
+    assert lp.n_kernel_evals_ <= 2 * 8.7 * lp.bandwidth_ * 2000 / 100 + 5
+    assert lp.n_kernel_evals_ < 2000 * 0.6
+    assert n_eval_fit < 21 * 2000 * 2000 * 0.7
+    full = LocalPolynomialReg(degree=1, bandwidth=0.7, kernel="epanechnikov").fit(x[:300], y[:300])
+    q = np.linspace(0, 30, 20)
+    dense = np.array([
+        _dense_local_linear(x[:300], y[:300], xi, 0.7, "epanechnikov") for xi in q])
+    assert np.max(np.abs(full.predict(q) - dense)) < 1e-10
+
+
+def _dense_local_linear(x, y, x0, h, kernel):
+    from stochpylib.nonparametric._common import _kernel_fn
+    w = _kernel_fn(kernel)((x - x0) / h)
+    Z = np.column_stack([np.ones_like(x), x - x0])
+    WZ = Z * w[:, None]
+    return float(np.linalg.solve(WZ.T @ Z + 1e-12 * np.eye(2), WZ.T @ y)[0])
+
+
+def test_quantile_regression_local_window_matches_dense_computation_and_stays_small():
+    rng = np.random.default_rng(1508)
+    x = np.sort(rng.uniform(0, 50, 600))
+    y = np.sin(x / 6) + rng.normal(0, 0.3, 600)
+    qr = QuantileRegression(q=0.5, bandwidth=1.0).fit(x, y)
+    qr.predict(np.array([25.0]))
+    assert qr.n_kernel_evals_ < 600 / 3
+    q_in = np.array([10.0, 25.0, 40.0])
+    pred = qr.predict(q_in)
+    for xi, p_hat in zip(q_in, pred):
+        w = np.exp(-0.5 * ((x - xi) / 1.0) ** 2)
+        keep = w >= 1e-6 * w.max()
+        dx = x[keep] - xi
+        ww = np.clip(w[keep], 1e-12, None)
+        n = keep.sum()
+        c = np.concatenate([np.zeros(2), 0.5 * ww, 0.5 * ww])
+        A = np.hstack([np.column_stack([np.ones(n), dx]), np.eye(n), -np.eye(n)])
+        res = optimize.linprog(c, A_eq=A, b_eq=y[keep], bounds=[(None, None)] * 2
+                               + [(0, None)] * (2 * n), method="highs")
+        assert p_hat == pytest.approx(res.x[0], abs=5e-3)
+
+
+def test_nearest_neighbor_density_is_a_proper_density_with_consistent_moments():
+    rng = np.random.default_rng(1509)
+    x = rng.normal(0, 1, 1500)
+    nn = NearestNeighborDensity(k=15).fit(x)
+    lo, hi = nn.support()
+    grid = np.linspace(lo, hi, 20001)
+    pdf = nn.pdf(grid)
+    assert abs(np.trapezoid(pdf, grid) - 1.0) < 1e-3
+    assert nn.pdf(lo - 1.0) == 0.0 and nn.pdf(hi + 1.0) == 0.0
+    mean = np.trapezoid(grid * pdf, grid)
+    var = np.trapezoid((grid - mean) ** 2 * pdf, grid)
+    assert nn.mean() == pytest.approx(mean, abs=2e-3)
+    assert nn.var() == pytest.approx(var, abs=5e-3)

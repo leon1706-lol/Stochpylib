@@ -13,6 +13,7 @@ answers. All randomness is seeded; statistical assertions are set at >= 3 standa
 """
 
 import itertools
+import math
 
 import numpy as np
 import pytest
@@ -213,8 +214,7 @@ def test_plackett_burman_reproduces_the_published_generator_rows():
     assert _signs(Plackett_Burman(23).generate().points[0]) == "+++++-+-++--++--+-+----"
     assert Plackett_Burman(7).generate().n_runs == 8
     assert Plackett_Burman(9).generate().n_runs == 12
-    # N = 36 has no construction here and is skipped to the next constructible order
-    assert Plackett_Burman(33).generate().n_runs == 40
+    assert Plackett_Burman(33).generate().n_runs == 36
 
 
 def _quadratic_prediction_variance(X, points):
@@ -273,8 +273,8 @@ def test_box_behnken_runs_levels_and_quadratic_estimability(k, n_edge):
     assert np.all(nonzero == nonzero[0])
 
 
-def test_box_behnken_rejects_unsupported_sizes():
-    for k in (2, 8):
+def test_box_behnken_rejects_fewer_than_three_factors():
+    for k in (1, 2):
         with pytest.raises(ValueError):
             BoxBehnken(k)
 
@@ -302,7 +302,7 @@ def test_latin_square_property_and_anova_matches_statsmodels():
                           (np.arange(4)[:, None] + np.arange(4)) % 4)
 
 
-@pytest.mark.parametrize("n", [3, 4, 5, 7, 8, 9, 12])
+@pytest.mark.parametrize("n", [3, 4, 5, 7, 8, 9, 12, 15])
 def test_graeco_latin_squares_are_mutually_orthogonal(n):
     g = GraecoLatin(n, random_state=n)
     d = g.generate()
@@ -311,9 +311,9 @@ def test_graeco_latin_squares_are_mutually_orthogonal(n):
     assert d.n_runs == n * n and d.n_factors == 4
 
 
-def test_graeco_latin_rejects_orders_2_mod_4_and_anova_matches_statsmodels():
-    for n in (2, 6, 10):
-        with pytest.raises(ValueError):
+def test_graeco_latin_rejects_the_impossible_orders_and_anova_matches_statsmodels():
+    for n in (2, 6):
+        with pytest.raises(ValueError, match="Euler"):
             GraecoLatin(n).generate()
     g = GraecoLatin(5, random_state=1)
     d = g.generate()
@@ -1132,3 +1132,234 @@ def test_quickstart_example_runs():
                                                            bounds=[(-3.14, 3.14)] * 3)
     lo, hi = S.first_order_[0].confidence_interval()
     assert lo < 0.33 and hi > 0.29
+
+
+@pytest.mark.parametrize("N", list(range(52, 101, 4)))
+def test_plackett_burman_hadamard_orders_up_to_100_including_paley_ii_and_williamson(N):
+    d = Plackett_Burman(N - 1).generate()
+    assert d.n_runs == N
+    H = np.column_stack([np.ones(N), d.points])
+    assert np.array_equal(H.T @ H, N * np.eye(N))
+
+
+@pytest.mark.parametrize("k,n_edge", [(8, 112), (9, 96), (10, 180), (11, 176), (12, 264), (13, 208),
+                                      (16, 320)])
+def test_box_behnken_beyond_seven_factors_uses_balanced_block_designs(k, n_edge):
+    d = BoxBehnken(k, center=3).generate()
+    assert d.properties["n_edge"] == n_edge and d.n_runs == n_edge + 3
+    assert set(np.unique(d.points)) == {-1.0, 0.0, 1.0}
+    F, _ = d.model_matrix("quadratic")
+    assert np.linalg.matrix_rank(F) == F.shape[1]
+    pairs = {(i, j) for i, j in itertools.combinations(range(k), 2)
+             if np.any((d.points[:, i] != 0) & (d.points[:, j] != 0))}
+    assert len(pairs) == k * (k - 1) // 2
+    nonzero = (d.points != 0).sum(0)
+    assert np.all(nonzero == nonzero[0])
+
+
+def test_box_behnken_blocks_form_balanced_incomplete_block_designs():
+    from stochpylib.experimental_design.classical import _bb_blocks
+
+    for k, lam in ((9, 1), (11, 2), (13, 1), (16, 1)):
+        blocks = _bb_blocks(k)
+        counts = {}
+        for b in blocks:
+            for pair in itertools.combinations(sorted(b), 2):
+                counts[pair] = counts.get(pair, 0) + 1
+        assert len(counts) == k * (k - 1) // 2 and set(counts.values()) == {lam}
+
+
+@pytest.mark.parametrize("n", [10, 14, 18])
+def test_graeco_latin_squares_of_order_2_mod_4_are_constructed(n):
+    g = GraecoLatin(n, random_state=n)
+    d = g.generate()
+    assert _is_latin(g.latin_) and _is_latin(g.greek_) and _are_orthogonal(g.latin_, g.greek_)
+    assert d.n_runs == n * n and len({(a, b) for a, b in zip(g.latin_.ravel(), g.greek_.ravel())}) == n * n
+
+
+def _wlp_brute_force(k, p):
+    from stochpylib.experimental_design.classical import _subgroup, _wlp
+
+    b = k - p
+    words = [w for w in range(1, 1 << b) if bin(w).count("1") >= 2]
+    best = None
+    for combo in itertools.combinations(words, p):
+        full = [w | (1 << (b + j)) for j, w in enumerate(combo)]
+        key = _wlp(_subgroup(full), k)
+        if best is None or key < best:
+            best = key
+    return best
+
+
+@pytest.mark.parametrize("k,p", [(5, 2), (6, 2), (6, 3), (7, 3), (7, 4), (8, 3), (8, 4), (9, 3), (9, 4),
+                                 (10, 3), (10, 4)])
+def test_fractional_factorial_branch_and_bound_equals_exhaustive_minimum_aberration(k, p):
+    b = k - p
+    n_words = len([w for w in range(1, 1 << b) if bin(w).count("1") >= 2])
+    if math.comb(n_words, p) > 60_000:
+        pytest.skip("brute force too large for a unit test")
+    g = FractionalFactorial(k, p=p)
+    d = g.generate()
+    assert g.exact_ and d.properties["word_length_pattern"] == _wlp_brute_force(k, p)
+
+
+def test_fractional_factorial_search_beats_the_old_random_search_beyond_the_exhaustive_limit():
+    from stochpylib.experimental_design.classical import _subgroup, _wlp
+
+    k, p = 11, 6
+    g = FractionalFactorial(k, p=p)
+    d = g.generate()
+    assert g.exact_
+    b = k - p
+    words = [w for w in range(1, 1 << b) if bin(w).count("1") >= 2]
+    rng = np.random.default_rng(0)
+    best = None
+    for _ in range(20_000):
+        combo = tuple(sorted(rng.choice(words, p, replace=False).tolist()))
+        key = _wlp(_subgroup([w | (1 << (b + j)) for j, w in enumerate(combo)]), k)
+        if best is None or key < best:
+            best = key
+    assert d.properties["word_length_pattern"] <= best
+
+
+def test_fractional_factorial_search_reports_an_exhausted_node_budget(monkeypatch):
+    monkeypatch.setattr(FractionalFactorial, "_MAX_NODES", 5)
+    g = FractionalFactorial(9, p=4)
+    with pytest.warns(RuntimeWarning, match="node budget"):
+        d = g.generate()
+    assert g.exact_ is False and d.n_runs == 32
+
+
+@pytest.mark.parametrize("algorithm", ["fedorov", "coordinate", "annealing"])
+def test_exchange_algorithms_find_the_exact_quadratic_d_optimal_design(algorithm):
+    g = D_OptimalDesign(9, 1, model="quadratic", levels=3, n_starts=3, algorithm=algorithm, random_state=1)
+    d = g.generate()
+    assert sorted(d.points[:, 0].tolist()) == [-1.0] * 3 + [0.0] * 3 + [1.0] * 3
+    assert d.properties["algorithm"] == algorithm
+    assert g.efficiency_bound_ == pytest.approx(1.0, abs=1e-9)
+
+
+def test_continuous_d_optimum_has_equal_weights_and_satisfies_the_equivalence_theorem():
+    g = D_OptimalDesign(9, 1, model="quadratic", levels=3, random_state=1)
+    g.generate()
+    w, value = g.continuous_optimum()
+    assert np.allclose(w, 1 / 3, atol=1e-8)
+    F = g._G_cand[0]
+    M = (F * w[:, None]).T @ F
+    assert np.max(np.einsum("mp,pq,mq->m", F, np.linalg.inv(M), F)) == pytest.approx(F.shape[1], abs=1e-6)
+    assert value == pytest.approx(np.linalg.det(M) ** (1 / F.shape[1]))
+
+
+def test_efficiency_bound_is_at_most_one_and_algorithms_agree_on_a_two_factor_design():
+    scores = {}
+    for algorithm in ("fedorov", "coordinate", "annealing"):
+        g = D_OptimalDesign(10, 2, model="quadratic", levels=5, n_starts=4, algorithm=algorithm,
+                            random_state=3)
+        d = g.generate()
+        assert 0.9 < g.efficiency_bound_ <= 1.0
+        scores[algorithm] = d.properties["criterion"]
+    assert max(scores.values()) - min(scores.values()) < 0.1
+    a = A_OptimalDesign(9, 1, model="quadratic", levels=5, random_state=1)
+    a.generate()
+    assert 0.95 < a.efficiency_bound_ <= 1.0
+    gd = G_OptimalDesign(9, 1, model="quadratic", levels=3, random_state=1)
+    gd.generate()
+    assert gd.efficiency_bound_ == pytest.approx(gd.design_.properties["G_efficiency"], abs=1e-6)
+    i_opt = I_OptimalDesign(6, 1, model="quadratic", levels=5, random_state=0)
+    i_opt.generate()
+    assert i_opt.efficiency_bound_ is None
+    with pytest.raises(ValueError):
+        D_OptimalDesign(6, 1, algorithm="bogus")
+
+
+def test_minimax_fill_distance_is_exact_in_one_and_two_dimensions():
+    from stochpylib.experimental_design.space_filling import _exact_fill_distance
+
+    assert _exact_fill_distance(np.array([[0.5, 0.5]])) == pytest.approx(math.sqrt(0.5), abs=1e-12)
+    grid = np.array([[0.25, 0.25], [0.25, 0.75], [0.75, 0.25], [0.75, 0.75]])
+    assert _exact_fill_distance(grid) == pytest.approx(math.sqrt(2) * 0.25, abs=1e-12)
+    assert _exact_fill_distance(np.array([[0.1], [0.5], [0.9]])) == pytest.approx(0.2, abs=1e-12)
+    X = np.random.default_rng(0).random((12, 2))
+    g = np.linspace(0, 1, 301)
+    P = np.array([(a, b) for a in g for b in g])
+    brute = max(np.sqrt(((P[s:s + 5000, None, :] - X[None]) ** 2).sum(-1).min(1)).max()
+                for s in range(0, len(P), 5000))
+    exact = _exact_fill_distance(X)
+    assert brute - 1e-12 <= exact < brute + 4e-3
+    d = MinimaxDesign(9, 2, random_state=0).generate()
+    assert d.properties["fill_distance_exact"] is True
+    assert d.properties["fill_distance"] >= d.properties["fill_distance_reference"] - 1e-12
+    assert MinimaxDesign(9, 3, random_state=0).generate().properties["fill_distance_exact"] is False
+
+
+def _gamma_moment(k, theta, r):
+    return float(np.prod([(k + i) * theta for i in range(r)]))
+
+
+def _beta_moment(a, b, r):
+    return float(np.prod([(a + i) / (a + b + i) for i in range(r)]))
+
+
+def test_polynomial_chaos_uses_laguerre_and_jacobi_families_exactly():
+    from stochpylib.distributions import Beta, Gamma
+
+    g, b = Gamma(3.0, 2.0), Beta(2.0, 5.0)
+    for dist, mom in ((g, lambda r: _gamma_moment(3.0, 2.0, r)), (b, lambda r: _beta_moment(2.0, 5.0, r)),
+                      (Exponential(2.0), lambda r: _gamma_moment(1.0, 0.5, r))):
+        pce = PolynomialChaos(degree=2, distributions=[dist]).fit_function(lambda X: X[:, 0] ** 2)
+        assert pce.mean_ == pytest.approx(mom(2), rel=1e-12)
+        assert pce.var_ == pytest.approx(mom(4) - mom(2) ** 2, rel=1e-10)
+        reg = PolynomialChaos(degree=2, distributions=[dist]).fit_function(
+            lambda X: X[:, 0] ** 2, method="regression", n_samples=300, random_state=0)
+        assert reg.mean_ == pytest.approx(mom(2), rel=1e-8)
+        assert reg.var_ == pytest.approx(mom(4) - mom(2) ** 2, rel=1e-6)
+    pce = PolynomialChaos(degree=2, distributions=[g, b]).fit_function(lambda X: X[:, 0] * X[:, 1])
+    m0, m1 = _gamma_moment(3.0, 2.0, 1) * _beta_moment(2.0, 5.0, 1), None
+    var = _gamma_moment(3.0, 2.0, 2) * _beta_moment(2.0, 5.0, 2) - m0 ** 2
+    assert pce.mean_ == pytest.approx(m0, rel=1e-12) and pce.var_ == pytest.approx(var, rel=1e-10)
+    assert pce.sobol_first_.sum() < 1.0 and pce.sobol_total_.min() > 0.0
+
+
+def test_polynomial_chaos_basis_is_orthonormal_under_the_input_density():
+    from stochpylib.distributions import Beta, Gamma
+    from stochpylib.experimental_design.response_surface import _jacobi, _laguerre
+
+    xs = np.asarray(Gamma(3.0, 1.0).rvs(400_000, random_state=1))
+    P = _laguerre(xs, 3, 2.0)
+    G = P @ P.T / len(xs)
+    assert np.allclose(G, np.eye(4), atol=0.05)
+    xb = np.asarray(Beta(2.0, 5.0).rvs(400_000, random_state=2))
+    Q = _jacobi(2.0 * xb - 1.0, 3, 4.0, 1.0)
+    assert np.allclose(Q @ Q.T / len(xb), np.eye(4), atol=0.03)
+
+
+def _concentrated_loglik(X, y, length, noise=1e-8):
+    from stochpylib.gaussian_processes import MaternKernel
+
+    lo, span = X.min(0), X.max(0) - X.min(0)
+    Z = (X - lo) / span
+    ys = (y - y.mean()) / y.std()
+    K = MaternKernel(nu=2.5, length_scale=length, variance=1.0)(Z) + noise * np.eye(len(Z))
+    Ki1 = np.linalg.solve(K, np.ones(len(Z)))
+    beta = (Ki1 @ ys) / (Ki1 @ np.ones(len(Z)))
+    r = ys - beta
+    sigma2 = r @ np.linalg.solve(K, r) / len(Z)
+    return -0.5 * (len(Z) * np.log(sigma2) + np.linalg.slogdet(K)[1] + len(Z)), sigma2
+
+
+def test_kriging_hyperparameters_maximise_the_concentrated_likelihood():
+    rng = np.random.default_rng(0)
+    X = rng.random((20, 1))
+    y = np.sin(6 * X[:, 0]) + 0.1 * X[:, 0]
+    kr = KrigingSurrogate(trend="constant").fit(X, y)
+    grid = np.exp(np.linspace(np.log(0.05), np.log(5.0), 400))
+    vals = np.array([_concentrated_loglik(X, y, l)[0] for l in grid])
+    fitted = float(kr.kernel_.get_params()["length_scale"])
+    step = grid[1] / grid[0]
+    assert grid[vals.argmax()] / step <= fitted <= grid[vals.argmax()] * step
+    assert kr.loglik_ >= vals.max() - 1e-3
+    assert kr.loglik_ == pytest.approx(_concentrated_loglik(X, y, fitted)[0], abs=1e-6)
+    assert float(kr.kernel_.get_params()["variance"]) == pytest.approx(_concentrated_loglik(X, y, fitted)[1], rel=1e-6)
+    mu = kr.predict(np.array([[0.3], [0.7]]))
+    assert np.allclose(mu, np.sin(6 * np.array([0.3, 0.7])) + 0.1 * np.array([0.3, 0.7]), atol=1e-2)
+    assert KrigingSurrogate(trend="constant", optimize=False).fit(X, y).loglik_ is None

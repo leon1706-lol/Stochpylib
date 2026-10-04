@@ -10,7 +10,7 @@ parameter tree.
 
 ## Files
 
-- `kernels/` — RBF (incl. ARD), Matérn closed forms (nu in {0.5, 1.5, 2.5}),
+- `kernels/` ([README](kernels/README.md)) — RBF (incl. ARD), Matérn closed forms (nu in {0.5, 1.5, 2.5}),
   Periodic, Linear, Polynomial, RationalQuadratic, WhiteNoise, SpectralMixture,
   NeuralNetwork (RW eq. 4.29–4.31), ArcCosine — all callable and composable.
 - `kernel_ops.py` — `KernelSum`/`KernelProduct`/`KernelPower`/`KernelComposition`
@@ -39,16 +39,17 @@ parameter tree.
   pointwise std (full covariance with `full_cov=True`); forecasts wrap in the
   shared `ForecastResult`; everything runs on native numpy/scipy.
 
-## Known limitations
+## New in V0.20.5
 
-- EP is experimental ([20]) — documented convergence issues, not recommended
-  for production use.
-- GP regression means revert to the prior under long-horizon extrapolation —
-  trust the growing predictive std, not the point forecast.
-- Sparse approximations converge to exact as inducing points cover the domain;
-  small M on long ranges underfits silently (check the log-ML).
-- DeepGP is a composition recipe with shared-kernel hyperparameters, not an
-  independently parameterized multi-layer model.
+- **`ExpectationPropagation`** rewritten (Rasmussen & Williams Algs. 3.5/3.6, closed-form probit moments, `log_marginal_likelihood()`); `VariationalInference` and `LaplacePropagation` corrected and given marginal likelihoods, so `optimize_hyperparams` works on every classifier.
+- **`ExactInference(mean_function=...)`**: constant/linear/callable trends by GLS with the trend-uncertainty term in the predictive variance; `optimize_hyperparams` uses analytic gradients and can fit the noise.
+- **Sparse GPs** fix the FITC/VFE marginal likelihood and select inducing points automatically (`inducing_points="auto"`, greedy pivoted Cholesky, `trace_residual_`); an under-sized user `Z` warns.
+- **`DeepGP`**: a MAP latent-layer deep GP (a kernel per layer, hidden inputs optimised jointly with autodiff gradients, MC-propagated predictions).
+
+## Notes
+
+- Zero-mean (or `mean_function`) GP predictions revert to the prior under long-horizon extrapolation -- trust the growing predictive std.
+- `DeepGP` is a MAP (point-estimate) latent model, not a full variational posterior over the hidden layers.
 
 Spec: vault `Modules/gaussian_processes.md` (private). Tests:
 `tests/gaussian_processes/tests.py`.

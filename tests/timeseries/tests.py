@@ -195,6 +195,9 @@ def test_var1_recovery_and_statsmodels_exact():
     assert np.allclose(smv.coefs[0], varm.coef_matrices_[0], rtol=1e-8)
 
 
+@pytest.mark.slow
+
+
 def test_varma_smoke():
     rng = np.random.default_rng(50)
     inn = rng.multivariate_normal([0, 0], [[1.0, 0.3], [0.3, 0.8]], size=1200)
@@ -367,6 +370,9 @@ def test_exotic_volatility_models_fit_smoke(name):
     assert np.all(model.sigma2_ > 0)
     fc = model.forecast(5)
     assert len(np.atleast_1d(fc.mean)) == 5
+
+
+@pytest.mark.slow
 
 
 def test_mgarch_and_dcc_shapes_and_bounds():
@@ -709,6 +715,9 @@ def test_forecast_result_contract():
     assert isinstance(res, ForecastResult)
     lo, hi = res.confidence_interval(0.99)
     assert np.all(lo <= res.mean) and np.all(hi >= res.mean)
+
+
+@pytest.mark.slow
 
 
 def test_selftest_suite_includes_timeseries_checks():

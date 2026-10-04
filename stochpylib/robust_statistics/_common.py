@@ -21,6 +21,8 @@ _MAD_CONST = 1.0 / special.ndtri(0.75)
 _IQR_CONST = 2.0 * special.ndtri(0.75)
 _QN_CONST = 1.0 / (np.sqrt(2.0) * special.ndtri(5.0 / 8.0))
 _SN_CONST = 1.1926                              # Rousseeuw & Croux (1993)
+_EXHAUSTIVE_MAX_SUBSETS = 5000    # enumerate every h-subset up to this many, else FAST-MCD/LTS
+_NESTED_MIN_N = 600               # Rousseeuw & Van Driessen (1999) switch to nested extension
 
 
 def _mad(x, center=None, normal=True):
@@ -46,66 +48,84 @@ def _himed(a):
     return float(a[n // 2])
 
 
+def _kth_sorted_rows(val, lo, hi, k, gather_limit=1_000_000):
+    """Exact ``k``-th smallest (1-based) of the union of implicit sorted rows.
+
+    Row ``i`` holds ``val(i, j)`` for ``j`` in ``[lo[i], hi[i])``, non-decreasing in ``j``.
+    Each round takes the weighted median of the row medians as pivot, counts the elements
+    below/at the pivot per row by a vectorised binary search and discards at least a quarter of
+    the remaining elements (Frederickson-Johnson style); once at most ``gather_limit`` remain
+    they are gathered and partitioned. Works on index arrays only -- the full multiset is never
+    materialised.
+    """
+    rows = np.arange(len(lo))
+    lo = np.asarray(lo, dtype=np.int64).copy()
+    hi = np.asarray(hi, dtype=np.int64).copy()
+    k = int(k)
+    while True:
+        size = hi - lo
+        total = int(size.sum())
+        if total <= gather_limit:
+            vals = np.concatenate([val(np.full(int(sz), r), np.arange(l, h))
+                                   for r, l, h, sz in zip(rows, lo, hi, size) if sz > 0])
+            return float(np.partition(vals, k - 1)[k - 1])
+        live = size > 0
+        mid = lo[live] + size[live] // 2
+        mvals = val(rows[live], mid)
+        order = np.argsort(mvals, kind="stable")
+        cum = np.cumsum(size[live][order])
+        pivot = float(mvals[order][np.searchsorted(cum, 0.5 * total)])
+
+        def split(strict):
+            a, b = lo.copy(), hi.copy()
+            while True:
+                act = a < b
+                if not act.any():
+                    return a
+                m = (a + b) // 2
+                v = val(rows, np.minimum(m, np.maximum(hi - 1, lo)))
+                go = (v < pivot) if strict else (v <= pivot)
+                a = np.where(act & go, m + 1, a)
+                b = np.where(act & ~go, m, b)
+
+        below = split(True)
+        upto = split(False)
+        n_lt = int((below - lo).sum())
+        n_le = int((upto - lo).sum())
+        if n_lt < k <= n_le:
+            return pivot
+        if k <= n_lt:
+            hi = below
+        else:
+            k -= n_le
+            lo = upto
+
+
 def _kth_pairwise(x, k, kind="diff", max_explicit=1000):
     """k-th smallest (1-based) of the implicit pairwise multiset.
 
     ``kind="diff"``: {x_j - x_i : i < j} (n(n-1)/2 values, used by Qn/Sn).
     ``kind="walsh"``: {(x_i + x_j)/2 : i <= j} (n(n+1)/2 values, Hodges-Lehmann).
-    Exact for n <= max_explicit (materialize the multiset); a monotone
-    bisection on the pair value above that (O(n log n) per probe via a
-    sorted two-pointer count).
+    Exact for any n: the multiset is materialised for ``n <= max_explicit``, otherwise
+    selected by :func:`_kth_sorted_rows` without ever building it.
     """
     x = np.sort(np.asarray(x, dtype=float))
     n = len(x)
+    if kind not in ("diff", "walsh"):
+        raise ValueError("kind must be 'diff' or 'walsh'")
     if n <= max_explicit:
         if kind == "diff":
             iu = np.triu_indices(n, k=1)
             vals = x[iu[1]] - x[iu[0]]
-        elif kind == "walsh":
+        else:
             iu = np.triu_indices(n, k=0)
             vals = (x[iu[0]] + x[iu[1]]) / 2.0
-        else:
-            raise ValueError("kind must be 'diff' or 'walsh'")
         return float(np.partition(vals, k - 1)[k - 1])
-
     if kind == "diff":
-        lo, hi = 0.0, float(x[-1] - x[0])
-
-        def count_le(t):
-            j = 0
-            c = 0
-            for i in range(n):
-                j = max(j, i + 1)
-                while j < n and x[j] - x[i] <= t:
-                    j += 1
-                c += j - i - 1
-            return c
-    elif kind == "walsh":
-        lo, hi = float(x[0]), float(x[-1])
-
-        def count_le(t):
-            two_t = 2.0 * t
-            j = n - 1
-            c = 0
-            for i in range(n):
-                if j < i:
-                    j = i
-                while j >= i and x[i] + x[j] > two_t:
-                    j -= 1
-                c += max(j - i + 1, 0)
-            return c
-    else:
-        raise ValueError("kind must be 'diff' or 'walsh'")
-
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-        if count_le(mid) >= k:
-            hi = mid
-        else:
-            lo = mid
-        if hi - lo <= 1e-13 * max(1.0, abs(hi)):
-            break
-    return hi
+        lo, hi = np.arange(n) + 1, np.full(n, n)
+        return _kth_sorted_rows(lambda i, j: x[np.minimum(j, n - 1)] - x[i], lo, hi, k)
+    lo, hi = np.arange(n), np.full(n, n)
+    return _kth_sorted_rows(lambda i, j: (x[i] + x[np.minimum(j, n - 1)]) / 2.0, lo, hi, k)
 
 
 def _huber_psi(u, c=1.345):
@@ -262,7 +282,64 @@ _PSI = {
 }
 
 
+class _UserPsi:
+    """Normalised user-supplied psi: ``psi(u)`` callable or a dict with ``psi`` and optionally
+    ``weight``/``psi_prime``/``rho``. Missing weight is ``psi(u) / u`` (limit ``psi'(0)`` at 0);
+    a missing derivative comes from native autodiff (psi acts elementwise, so the gradient of
+    ``sum psi(u)`` is ``psi'(u)``), then a central difference."""
+
+    def __init__(self, obj):
+        spec = {"psi": obj} if callable(obj) else dict(obj)
+        if not callable(spec.get("psi")):
+            raise ValueError("a custom psi needs a callable 'psi'")
+        self._psi = spec["psi"]
+        self._weight = spec.get("weight")
+        self._psi_prime = spec.get("psi_prime")
+        self.rho = spec.get("rho")
+        self.c = None
+
+    def psi(self, u, c=None):
+        return np.asarray(self._psi(np.asarray(u, dtype=float)), dtype=float)
+
+    def psi_prime(self, u, c=None):
+        u = np.asarray(u, dtype=float)
+        if self._psi_prime is not None:
+            return np.asarray(self._psi_prime(u), dtype=float)
+        from stochpylib import _autodiff
+        flat = u.ravel()
+        res = _autodiff.autodiff_status(lambda: _autodiff.grad(lambda v: np.sum(self._psi(v)), flat))
+        if res[0] == "ok" and np.all(np.isfinite(res[1])):
+            return res[1].reshape(u.shape)
+        return _numeric_psi_prime(lambda uu, cc: self.psi(uu), u, None)
+
+    def weight(self, u, c=None):
+        u = np.asarray(u, dtype=float)
+        if self._weight is not None:
+            return np.asarray(self._weight(u), dtype=float)
+        psi = self.psi(u)
+        w = np.ones_like(u)
+        nz = np.abs(u) > 1e-8
+        w[nz] = psi[nz] / u[nz]
+        if (~nz).any():
+            w[~nz] = float(self.psi_prime(np.zeros(1))[0])
+        return w
+
+
+def _resolve_psi(name):
+    """Registry spec for a psi name, or a :class:`_UserPsi` for a callable/dict."""
+    if isinstance(name, str):
+        if name not in _PSI:
+            raise ValueError(f"psi must be one of {sorted(_PSI)}, a callable or a dict")
+        return None
+    if isinstance(name, _UserPsi):
+        return name
+    return _UserPsi(name)
+
+
 def _psi_prime_of(name, u, c):
+    user = _resolve_psi(name)
+    if user is not None:
+        return user.psi_prime(u)
     spec = _PSI[name]
     if spec["psi_prime"] is not None:
         if name == "hampel":
@@ -275,6 +352,9 @@ def _psi_prime_of(name, u, c):
 
 
 def _psi_weight(name, u, c=None):
+    user = _resolve_psi(name)
+    if user is not None:
+        return user.weight(u)
     spec = _PSI[name]
     c = spec["c"] if c is None else c
     if name == "hampel":
@@ -283,11 +363,32 @@ def _psi_weight(name, u, c=None):
 
 
 def _psi_value(name, u, c=None):
+    user = _resolve_psi(name)
+    if user is not None:
+        return user.psi(u)
     spec = _PSI[name]
     c = spec["c"] if c is None else c
     if name == "hampel":
         return spec["psi"](u, *c) if isinstance(c, tuple) else spec["psi"](u, *spec["c"])
     return spec["psi"](u, c)
+
+
+def _huber_regression_scale(resid, df_resid, d=2.5, tol=1e-8, max_iter=30):
+    """Huber's proposal 2 scale for regression residuals (``statsmodels`` ``HuberScale``):
+    fixed-point iteration ``s^2 <- s^2 sum chi(r / s) / (n h)`` from the MAD."""
+    resid = np.asarray(resid, dtype=float)
+    nobs = len(resid)
+    h = (df_resid / nobs) * (d ** 2 + (1.0 - d ** 2) * float(special.ndtr(d)) - 0.5
+                             - d / np.sqrt(2.0 * np.pi) * np.exp(-0.5 * d ** 2))
+    s = _mad(resid)
+    hist = [np.inf, s]
+    while abs(hist[-2] - hist[-1]) > tol and len(hist) - 1 < max_iter:
+        cur = hist[-1]
+        inside = np.abs(resid / cur) < d
+        chi = np.where(inside, (resid / cur) ** 2 / 2.0, d ** 2 / 2.0)
+        hist.append(float(np.sqrt(np.sum(chi) / (nobs * h) * cur ** 2)))
+    s = hist[-1]
+    return float(s)
 
 
 def _tukey_rho_norm(u, c=1.547645):
@@ -449,9 +550,8 @@ def _ols(Xd, y, w=None):
 def _kth_cross_diff(x, y, k, max_explicit=2_000_000):
     """k-th smallest (1-based) of {x_i - y_j : all i, j} (size m*n).
 
-    Used by the two-sample Hodges-Lehmann/R-estimator confidence intervals.
-    Exact for m*n <= max_explicit; a monotone bisection via vectorized
-    ``searchsorted`` above that.
+    Used by the two-sample Hodges-Lehmann/R-estimator confidence intervals. Exact for any size:
+    materialised for m*n <= max_explicit, otherwise selected by :func:`_kth_sorted_rows`.
     """
     x = np.sort(np.asarray(x, dtype=float))
     y = np.sort(np.asarray(y, dtype=float))
@@ -459,22 +559,9 @@ def _kth_cross_diff(x, y, k, max_explicit=2_000_000):
     if m * n <= max_explicit:
         vals = (x[:, None] - y[None, :]).ravel()
         return float(np.partition(vals, k - 1)[k - 1])
-
-    lo, hi = float(x[0] - y[-1]), float(x[-1] - y[0])
-
-    def count_le(t):
-        thresh = x - t
-        return int(np.sum(n - np.searchsorted(y, thresh, side="left")))
-
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-        if count_le(mid) >= k:
-            hi = mid
-        else:
-            lo = mid
-        if hi - lo <= 1e-13 * max(1.0, abs(hi)):
-            break
-    return hi
+    y_desc = y[::-1]
+    return _kth_sorted_rows(lambda i, j: x[i] - y_desc[np.minimum(j, n - 1)], np.zeros(m, dtype=np.int64),
+                            np.full(m, n), k)
 
 
 def _rankdata_ties(x):

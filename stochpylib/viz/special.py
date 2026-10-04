@@ -5,7 +5,7 @@ eigenvalue spectra.
 
 import numpy as np
 
-from stochpylib.viz._common import _as_1d, _get_fig_ax, _rng
+from stochpylib.viz._common import _as_1d, _get_fig_ax, _rng, _supports_tooltips
 
 __all__ = ["plot_markov_chain", "plot_brownian", "plot_gp", "plot_survival_km",
            "plot_variogram", "plot_eigenvalues"]
@@ -25,6 +25,7 @@ def _extract_transition_matrix(obj):
     return P
 
 
+@_supports_tooltips
 def plot_markov_chain(P, states=None, threshold=0.01, ax=None, title=None):
     """Directed graph of a Markov chain's transition matrix, node size ~ sqrt(stationary
     probability), edges labelled with their probability."""
@@ -81,6 +82,7 @@ def plot_markov_chain(P, states=None, threshold=0.01, ax=None, title=None):
     return fig
 
 
+@_supports_tooltips
 def plot_brownian(n_paths=5, n_steps=500, T=1.0, mu=0.0, sigma=1.0, x0=0.0,
                   geometric=False, envelope=True, random_state=None, ax=None, title=None):
     """Sample paths of (geometric) Brownian motion, with an analytic envelope."""
@@ -112,6 +114,7 @@ def plot_brownian(n_paths=5, n_steps=500, T=1.0, mu=0.0, sigma=1.0, x0=0.0,
     return fig
 
 
+@_supports_tooltips
 def plot_gp(gp, X=None, X_train=None, y_train=None, level=0.95, n_samples=0,
            random_state=None, ax=None, title=None):
     """A fitted 1-D Gaussian process's posterior mean and confidence band, with the
@@ -156,6 +159,7 @@ def plot_gp(gp, X=None, X_train=None, y_train=None, level=0.95, n_samples=0,
     return fig
 
 
+@_supports_tooltips
 def plot_survival_km(km_or_durations, events=None, groups=None, ci=True, censor_marks=True,
                      ax=None, title=None):
     """Kaplan-Meier survival curve(s), with confidence bands and censoring ticks;
@@ -219,6 +223,7 @@ def plot_survival_km(km_or_durations, events=None, groups=None, ci=True, censor_
     return fig
 
 
+@_supports_tooltips
 def plot_variogram(obj, model=None, coords=None, values=None, bins=15, ax=None, title=None):
     """Experimental (semi)variogram points plus a fitted model curve, spatial-covariance
     curve, or a spatial summary function (Ripley's K / pair correlation) with its envelope."""
@@ -256,7 +261,12 @@ def plot_variogram(obj, model=None, coords=None, values=None, bins=15, ax=None, 
     if fitted is not None and callable(fitted):
         h_max = exp_vario.lags_.max() if exp_vario is not None else 10.0
         h = np.linspace(1e-6, h_max, 200)
-        curve = np.asarray([fitted(hi) for hi in h], dtype=float)
+        try:
+            curve = np.asarray(fitted(h), dtype=float)
+        except (TypeError, ValueError):
+            curve = np.array([])
+        if curve.shape != h.shape:
+            curve = np.asarray([fitted(hi) for hi in h], dtype=float)
         axes.line(h, curve, color="#E15759", label="model")
         out["model_h"], out["model_gamma"] = h, curve
 
@@ -265,21 +275,32 @@ def plot_variogram(obj, model=None, coords=None, values=None, bins=15, ax=None, 
     return fig
 
 
+@_supports_tooltips
 def plot_eigenvalues(obj, law="auto", kind="auto", bins=50, random_state=None, ax=None,
-                     title=None):
+                     title=None, normalize=False, beta=None):
     """Empirical eigenvalue spectrum vs. its limiting law: histogram + semicircle/
     Marchenko-Pastur density for real spectra, unit-circle scatter for complex ones,
-    or nearest-neighbour spacing vs. the Wigner surmise (``kind="spacing"``)."""
+    or nearest-neighbour spacing vs. the Wigner surmise (``kind="spacing"``).
+
+    ``normalize=True`` scales a complex spectrum by ``sqrt(n) * sd(entries)`` (the circular-law radius of an
+    ``n x n`` matrix with iid entries; for an ensemble object its ``sigma`` attribute stands in for ``sd``)
+    before the unit circle is drawn. The spacing panel uses the Wigner surmise of ``beta`` (default: the
+    ensemble's own Dyson index, else 1; 1, 2 or 4)."""
     fig, axes = _get_fig_ax(ax)
+    entry_sd = None
     if hasattr(obj, "eigenvalues"):
         eig = np.asarray(obj.eigenvalues(random_state=random_state))
         ensemble = obj
+        sigma = getattr(obj, "sigma", None)
+        entry_sd = float(sigma) if np.ndim(sigma) == 0 and sigma is not None else None
     else:
         arr = np.asarray(obj)
         if arr.ndim == 2:
             eig = np.linalg.eigvals(arr)
+            entry_sd = float(np.std(arr))
         else:
             eig = arr
+            entry_sd = None
         ensemble = None
 
     is_complex = np.iscomplexobj(eig) and np.max(np.abs(eig.imag)) > 1e-9 * (
@@ -293,14 +314,20 @@ def plot_eigenvalues(obj, law="auto", kind="auto", bins=50, random_state=None, a
         heights, edges = np.histogram(s, bins=bins, density=True)
         centers = 0.5 * (edges[:-1] + edges[1:])
         axes.bar(centers, heights, width=np.diff(edges), label="empirical")
-        beta = 1
-        wigner = (np.pi / 2.0) * centers * np.exp(-np.pi / 4.0 * centers ** 2)
-        axes.line(centers, wigner, color="#E15759", label="Wigner surmise")
+        if beta is None:
+            beta = getattr(ensemble, "beta", None) or 1
+        if beta not in (1, 2, 4):
+            raise ValueError("the Wigner surmise is available for beta in {1, 2, 4}")
+        wigner = np.asarray(EigenvalueSpacing.surmise(centers, beta), dtype=float)
+        axes.line(centers, wigner, color="#E15759", label=f"Wigner surmise (beta={beta})")
         axes.set(title=title, xlabel="spacing", ylabel="density", legend="best")
         fig.data = {"centers": centers, "empirical": heights, "theoretical": wigner}
         return fig
 
     if is_complex and kind == "auto":
+        if normalize:
+            n_eig = len(eig)
+            eig = eig / (np.sqrt(n_eig) * (entry_sd if entry_sd else 1.0))
         axes.scatter(eig.real, eig.imag, size=3.0)
         theta = np.linspace(0, 2 * np.pi, 200)
         axes.line(np.cos(theta), np.sin(theta), color="#E15759", label="unit circle")

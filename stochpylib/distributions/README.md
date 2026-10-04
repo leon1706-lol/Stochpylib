@@ -35,16 +35,17 @@ of the library (`.pdf()/.pmf()`, `.cdf()`, `.ppf()`, `.rvs()`, `.mean()`,
 - Every stochastic method takes `random_state=`; `.fit()` is maximum likelihood;
   `.ks_test()` returns `(statistic, p_value)` against data.
 
-## Known limitations (documented deviations)
+## New in V0.20.5
 
-- The 7 multivariate classes expose `.pdf()` instead of `.pmf()` and omit the
-  scalar-argument `.mgf()/.cf()` — the one sanctioned deviation from the common
-  interface, asserted as such in the conformance tests.
-- Multivariate distributions raise `NotImplementedError` for
-  `.ppf/.skewness/.kurtosis/.ks_test` by design.
-- `VonMises.var()` is the circular variance.
-- Stable sampling for alpha=1, beta!=0 carries a ~5 s per-parameter-set quantile-
-  table warmup (class-level cache); all other samplers are direct.
+- **Multivariate `.mgf()` / `.cf()`** in closed form for `MultivariateNormal`, `Multinomial`, `MultivariateT` (Bessel-K cf), `Dirichlet` (confluent Lauricella series, log-space) and `Wishart` (`det(I - 2 Sigma T)^(-n/2)`); matrix-variate `T` arguments are `(m, p, p)`.
+- **Marginal `skewness()` / `kurtosis()`** (vectors) for MVN, MVT, Dirichlet, Multinomial and `MultivariatePareto`, and **`ks_test`**: radial (Mahalanobis `d^2` vs `Chi2`/`F`) for MVN/MVT, Bonferroni over the marginals for Dirichlet/Pareto.
+- **`Wishart` / `InverseWishart` `entropy()`**, the exact **Weron alpha = 1 stable sampler** (no quantile-table warm-up; `rvs` honours tuple `size`), and circular `VonMises` skewness/kurtosis.
+
+## Notes
+
+- The 7 multivariate classes expose `.pdf()` instead of `.pmf()` -- the one sanctioned deviation from the common interface, asserted in the conformance tests.
+- `ppf` has no unique multivariate meaning and raises; `InverseWishart` has no mgf and no closed-form cf, and the matrix/discrete variates (`Wishart`, `InverseWishart`, `Multinomial`) raise from `ks_test`.
+- `VonMises.var()` is the circular variance, by definition.
 
 Spec: vault `Modules/distributions.md` (private). Tests:
 `tests/distributions/tests.py`.

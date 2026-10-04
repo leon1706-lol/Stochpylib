@@ -98,3 +98,35 @@ class TestMatplotlibRealBackend:
 
         f = plot_pdf(Normal(0, 1))
         f.show()  # Agg has no GUI event loop; .show() must not raise
+
+
+class TestThreeDimensionalAndTextMetrics:
+    def test_surface_and_scatter3d_draw_on_a_real_3d_axes(self):
+        from stochpylib.viz import plot_scatter3d, plot_surface
+
+        fig = plot_surface(lambda X, Y: np.sin(X) * np.cos(Y), np.linspace(-2, 2, 15), np.linspace(-2, 2, 15))
+        mfig = fig.to_matplotlib()
+        assert mfig.axes[0].name == "3d" and len(mfig.axes[0].collections) >= 1
+        pts = _RNG.standard_normal((30, 3))
+        mfig2 = plot_scatter3d(pts[:, 0], pts[:, 1], pts[:, 2], azim=30, elev=20).to_matplotlib()
+        assert mfig2.axes[0].name == "3d" and mfig2.axes[0].azim == 30 and mfig2.axes[0].elev == 20
+
+    def test_native_text_widths_agree_with_matplotlibs_layout(self):
+        from matplotlib.figure import Figure as MplFigure
+
+        from stochpylib.viz._svg import _text_width
+
+        mfig = MplFigure(dpi=72)
+        canvas = mfig.canvas
+        renderer = canvas.get_renderer() if hasattr(canvas, "get_renderer") else None
+        if renderer is None:
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+            renderer = FigureCanvasAgg(mfig).get_renderer()
+        strings = ["Hello world", "0.125", "1e+06", "Mean squared error", "iiiiiiii", "WWWWWW", "x_1 + x_2",
+                   "Probability density", "t", "123456789", "Quantiles", "log-likelihood", "alpha=0.05",
+                   "(a, b)", "Kaplan-Meier", "p-value", "Residuals", "Index", "AAAA", "mmmm"]
+        for s in strings:
+            txt = mfig.text(0, 0, s, fontsize=10, family="Helvetica")
+            width = txt.get_window_extent(renderer).width
+            assert abs(_text_width(s, 10 * 72 / 72) - width) / width < 0.35, s

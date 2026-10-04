@@ -4,9 +4,9 @@
 """
 
 import numpy as np
-from scipy import special
+from scipy import integrate, special
 
-from stochpylib.distributions._base import MultivariateDistribution
+from stochpylib.distributions._base import MultivariateDistribution, _ks_from_cdf
 from stochpylib._rng import as_generator as _rng
 
 
@@ -41,6 +41,31 @@ class MultivariateNormal(MultivariateDistribution):
     def entropy(self):
         det = np.linalg.det(self.cov_matrix)
         return 0.5 * np.log((2 * np.pi * np.e) ** self.k * det)
+
+    def mgf(self, t):
+        t, single = self._batch(t, 1)
+        out = np.exp(t @ self.mean_vec + 0.5 * np.einsum("mi,ij,mj->m", t, self.cov_matrix, t))
+        return float(out[0]) if single else out
+
+    def cf(self, t):
+        t, single = self._batch(t, 1)
+        out = np.exp(1j * (t @ self.mean_vec)
+                     - 0.5 * np.einsum("mi,ij,mj->m", t, self.cov_matrix, t))
+        return complex(out[0]) if single else out
+
+    def skewness(self):
+        return np.zeros(self.k)
+
+    def kurtosis(self):
+        return np.zeros(self.k)
+
+    def ks_test(self, data):
+        """Radial KS test: squared Mahalanobis distances against ``Chi2(k)``."""
+        from stochpylib.distributions.continuous import Chi2
+        x = np.atleast_2d(np.asarray(data, dtype=float)) - self.mean_vec
+        d2 = np.sort(np.einsum("ni,ij,nj->n", x, np.linalg.inv(self.cov_matrix), x))
+        ref = Chi2(self.k)
+        return _ks_from_cdf(np.array([ref.cdf(v) for v in d2]))
 
     @classmethod
     def fit(cls, data):
@@ -84,6 +109,61 @@ class Dirichlet(MultivariateDistribution):
             - np.sum((a - 1) * special.digamma(a))
         )
 
+    def _marginals(self):
+        from stochpylib.distributions.continuous import Beta
+        a0 = float(np.sum(self.alpha))
+        return [Beta(float(a), a0 - float(a)) for a in self.alpha]
+
+    def skewness(self):
+        return np.array([m.skewness() for m in self._marginals()])
+
+    def kurtosis(self):
+        return np.array([m.kurtosis() for m in self._marginals()])
+
+    def ks_test(self, data):
+        """Bonferroni KS over the ``Beta(alpha_i, alpha_0 - alpha_i)`` marginals."""
+        return self._bonferroni_ks(data, [m.cdf for m in self._marginals()])
+
+    def _series(self, t, dtype, n_terms=4000):
+        """``sum_n h_n / (alpha_0)_n`` with ``h`` the convolution of the coordinate series
+        ``(alpha_i)_k t_i^k / k!`` (the confluent Lauricella function). Each ``t_i`` is rescaled by
+        ``m = max |t_i|`` so the convolution stays bounded, and ``m^n / (alpha_0)_n`` is applied in
+        log space; the truncation (4000 terms) is exact to double precision for ``|t| <~ 100``."""
+        t = np.asarray(t, dtype=dtype)
+        a = self.alpha
+        a0 = float(a.sum())
+        n_terms = int(n_terms)
+        k = np.arange(n_terms)
+        m = float(np.max(np.abs(t)))
+        if m == 0.0:
+            return dtype(1.0)
+        h = None
+        for ai, ti in zip(a, t):
+            log_poch = special.gammaln(ai + k) - special.gammaln(ai)
+            log_fact = special.gammaln(k + 1.0)
+            if ti == 0:
+                term = np.zeros(n_terms, dtype=dtype)
+                term[0] = 1.0
+            else:
+                mag = np.exp(log_poch - log_fact + k * np.log(abs(ti) / m))
+                phase = ti / abs(ti)
+                term = mag * (phase ** k) if dtype == complex else mag * np.where(
+                    (phase < 0) & (k % 2 == 1), -1.0, 1.0)
+            h = term if h is None else np.convolve(h, term)[:n_terms]
+        log_w = k * np.log(m) - (special.gammaln(a0 + k) - special.gammaln(a0))
+        total = np.sum(h * np.exp(log_w))
+        return complex(total) if dtype == complex else float(total)
+
+    def mgf(self, t):
+        t, single = self._batch(t, 1)
+        out = np.array([self._series(ti, float) for ti in t])
+        return float(out[0]) if single else out
+
+    def cf(self, t):
+        t, single = self._batch(t, 1)
+        out = np.array([self._series(1j * np.asarray(ti, dtype=float), complex) for ti in t])
+        return complex(out[0]) if single else out
+
     @classmethod
     def fit(cls, data):
         data = np.asarray(data, dtype=float)
@@ -126,6 +206,37 @@ class Wishart(MultivariateDistribution):
         diag = np.diag(V)
         return n * (V**2 + np.outer(diag, diag))
 
+    def entropy(self):
+        n, p = self.df, self.p
+        _, logdet = np.linalg.slogdet(self.scale)
+        psi = np.sum(special.digamma((n - np.arange(p)) / 2.0))
+        return float(0.5 * (p + 1) * logdet + 0.5 * p * (p + 1) * np.log(2.0)
+                     + special.multigammaln(n / 2.0, p) - 0.5 * (n - p - 1) * psi + 0.5 * n * p)
+
+    def _sym_eig(self, T):
+        L = np.linalg.cholesky(self.scale)
+        return np.linalg.eigvalsh(L.T @ T @ L)
+
+    def mgf(self, T):
+        """``E exp(tr(T W)) = det(I - 2 scale T)^(-df/2)``; ``+inf`` outside the domain of
+        convergence (``I - 2 scale T`` not positive definite)."""
+        T, single = self._batch(T, 2)
+        out = np.empty(len(T))
+        for i, Ti in enumerate(T):
+            lam = self._sym_eig(0.5 * (Ti + Ti.T))
+            out[i] = np.inf if np.any(1.0 - 2.0 * lam <= 0) else float(
+                np.prod(1.0 - 2.0 * lam) ** (-self.df / 2.0))
+        return float(out[0]) if single else out
+
+    def cf(self, T):
+        """``E exp(i tr(T W)) = det(I - 2i scale T)^(-df/2)`` (principal branch per eigenvalue)."""
+        T, single = self._batch(T, 2)
+        out = np.empty(len(T), dtype=complex)
+        for i, Ti in enumerate(T):
+            lam = self._sym_eig(0.5 * (Ti + Ti.T))
+            out[i] = np.prod((1.0 - 2j * lam) ** (-self.df / 2.0))
+        return complex(out[0]) if single else out
+
     def rvs(self, size=1, random_state=None):
         rng = _rng(random_state)
         n = size if isinstance(size, int) else int(np.prod(size))
@@ -162,6 +273,20 @@ class InverseWishart(MultivariateDistribution):
             - special.multigammaln(n / 2, p)
         )
         return float(np.exp(log_pdf))
+
+    def entropy(self):
+        n, p = self.df, self.p
+        _, logdet = np.linalg.slogdet(self.scale)
+        psi = np.sum(special.digamma((n - np.arange(p)) / 2.0))
+        return float(0.5 * (p + 1) * logdet - 0.5 * p * (p + 1) * np.log(2.0)
+                     + special.multigammaln(n / 2.0, p) - 0.5 * (n + p + 1) * psi + 0.5 * n * p)
+
+    def mgf(self, T):
+        raise ValueError("the moment generating function of an inverse Wishart does not exist")
+
+    def cf(self, T):
+        raise NotImplementedError("the InverseWishart characteristic function (a matrix Bessel "
+                                  "function) has no closed form here")
 
     def mean(self):
         p = self.p
@@ -214,6 +339,40 @@ class MultivariateT(MultivariateDistribution):
 
     def var(self):
         return self.shape_matrix * self.df / (self.df - 2) if self.df > 2 else np.full_like(self.shape_matrix, np.inf)
+
+    def mgf(self, t):
+        """``1`` at ``t = 0`` and ``+inf`` elsewhere (a Student-t has no finite mgf), the same
+        convention as ``Student_t.mgf``."""
+        t, single = self._batch(t, 1)
+        out = np.where(np.all(t == 0, axis=1), 1.0, np.inf)
+        return float(out[0]) if single else out
+
+    def cf(self, t):
+        t, single = self._batch(t, 1)
+        nu = self.df
+        q = np.einsum("mi,ij,mj->m", t, self.shape_matrix, t)
+        z = np.sqrt(nu * q)
+        with np.errstate(invalid="ignore"):
+            core = np.where(z > 0, special.kv(nu / 2.0, z) * z ** (nu / 2.0)
+                            / (special.gamma(nu / 2.0) * 2.0 ** (nu / 2.0 - 1.0)), 1.0)
+        out = np.exp(1j * (t @ self.loc)) * core
+        return complex(out[0]) if single else out
+
+    def skewness(self):
+        from stochpylib.distributions.continuous import Student_t
+        return np.full(self.k, Student_t(self.df).skewness())
+
+    def kurtosis(self):
+        from stochpylib.distributions.continuous import Student_t
+        return np.full(self.k, Student_t(self.df).kurtosis())
+
+    def ks_test(self, data):
+        """Radial KS test: ``d^2 / k`` (Mahalanobis, shape matrix) against ``F(k, df)``."""
+        from stochpylib.distributions.continuous import F
+        x = np.atleast_2d(np.asarray(data, dtype=float)) - self.loc
+        d2 = np.sort(np.einsum("ni,ij,nj->n", x, np.linalg.inv(self.shape_matrix), x)) / self.k
+        ref = F(self.k, self.df)
+        return _ks_from_cdf(np.array([ref.cdf(v) for v in d2]))
 
     def rvs(self, size=1, random_state=None):
         rng = _rng(random_state)
@@ -276,6 +435,55 @@ class MultivariatePareto(MultivariateDistribution):
         e = rng.exponential(1.0, size=(n, self.d))
         out = self.loc + self.scale * (e / g[:, None])
         return out[0] if size == 1 else out
+
+    def _gamma_mixture(self, s, complex_arg):
+        """``E_g prod_i g / (g + s_i)`` (real ``s_i >= 0``) or ``prod_i g / (g - i s_i)``, with
+        ``g ~ Gamma(alpha)``: the Laplace/characteristic transform of the exponential mixture."""
+        a = self.alpha
+
+        def integrand(g, part):
+            ratio = np.prod(g / ((g - 1j * s) if complex_arg else (g + s)))
+            val = np.exp((a - 1) * np.log(g) - g - special.gammaln(a)) * ratio
+            return float(np.real(val) if part == 0 else np.imag(val))
+
+        re = integrate.quad(integrand, 0, np.inf, args=(0,), limit=200)[0]
+        if not complex_arg:
+            return re
+        return complex(re, integrate.quad(integrand, 0, np.inf, args=(1,), limit=200)[0])
+
+    def mgf(self, t):
+        """Finite only for ``t <= 0`` componentwise (``+inf`` otherwise, since the marginals are
+        heavy-tailed); computed by quadrature over the Gamma mixing variable."""
+        t, single = self._batch(t, 1)
+        out = np.empty(len(t))
+        for i, ti in enumerate(t):
+            out[i] = np.inf if np.any(ti > 0) else float(
+                np.exp(ti @ self.loc) * self._gamma_mixture(-ti * self.scale, False))
+        return float(out[0]) if single else out
+
+    def cf(self, t):
+        t, single = self._batch(t, 1)
+        out = np.array([np.exp(1j * (ti @ self.loc)) * self._gamma_mixture(ti * self.scale, True)
+                        for ti in t], dtype=complex)
+        return complex(out[0]) if single else out
+
+    def _marginal_cdf(self, j):
+        a, th, mu = self.alpha, self.scale[j], self.loc[j]
+        return lambda x: 1.0 - (1.0 + np.maximum(np.asarray(x) - mu, 0.0) / th) ** (-a)
+
+    def skewness(self):
+        a = self.alpha
+        val = 2.0 * (1.0 + a) / (a - 3.0) * np.sqrt((a - 2.0) / a) if a > 3 else np.nan
+        return np.full(self.d, val)
+
+    def kurtosis(self):
+        a = self.alpha
+        val = 6.0 * (a**3 + a**2 - 6.0 * a - 2.0) / (a * (a - 3.0) * (a - 4.0)) if a > 4 else np.nan
+        return np.full(self.d, val)
+
+    def ks_test(self, data):
+        """Bonferroni KS over the Lomax marginals ``1 - (1 + (x - loc_i)/scale_i)^-alpha``."""
+        return self._bonferroni_ks(data, [self._marginal_cdf(j) for j in range(self.d)])
 
     @classmethod
     def fit(cls, data):

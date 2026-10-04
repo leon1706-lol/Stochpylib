@@ -3,12 +3,13 @@
 Every optimizer subclasses :class:`Optimizer`, which owns iteration bookkeeping (effort
 counters, history, convergence bookkeeping, result construction) and delegates the actual
 algorithm to a ``_minimize`` hook. Every objective is wrapped in :class:`Objective`, which
-supplies a finite-difference gradient/Hessian fallback when no analytic one is given -- the
-library has no autodiff, so second-order methods work either way.
+supplies exact native autodiff gradients/Hessians when no analytic ones are given, falling
+back to finite differences for functions the autodiff engine cannot trace.
 """
 
 import numpy as np
 
+from stochpylib import _autodiff
 from stochpylib.optimization._common import (
     _clip_to_bounds,
     _normalize_bounds,
@@ -24,17 +25,19 @@ __all__ = ["Objective", "Optimizer", "PopulationOptimizer", "ConstrainedOptimize
 class Objective:
     """Callable objective with an optional analytic gradient/Hessian and evaluation counters.
 
-    ``fun(x) -> float``. ``grad(x) -> (dim,)`` uses ``grad`` when given, otherwise a central
-    finite difference of ``fun`` with step ``fd_eps``. ``hess(x)`` uses an analytic ``hess``
-    callable when given, otherwise a finite difference of ``grad`` (cheaper than differencing
-    ``fun`` twice) if a gradient is available, else a finite difference of ``fun`` itself.
-    Values that are NaN or ``-inf`` are mapped to ``+inf`` so optimizers can treat any invalid
-    point as infinitely bad without special-casing -- the mirror image of
+    ``fun(x) -> float``. ``grad(x) -> (dim,)`` uses ``grad`` when given, otherwise exact native
+    autodiff of ``fun`` (``gradient="auto"``, the default), otherwise a central finite
+    difference with step ``fd_eps``. ``gradient="fd"`` forces finite differences and
+    ``gradient="autodiff"`` raises if ``fun`` cannot be traced. ``hess(x)`` uses an analytic
+    ``hess`` callable when given, otherwise autodiff, then a finite difference of ``grad`` if a
+    gradient is available, else of ``fun`` itself. ``gradient_method_`` records the route that
+    ran. Values that are NaN or ``-inf`` are mapped to ``+inf`` so optimizers can treat any
+    invalid point as infinitely bad without special-casing -- the mirror image of
     :class:`stochpylib.advanced_mcmc.LogDensity`'s ``-inf`` convention.
     ``n_evals``/``n_grad_evals`` count calls.
     """
 
-    def __init__(self, fun, grad=None, hess=None, fd_eps=1e-6, args=()):
+    def __init__(self, fun, grad=None, hess=None, fd_eps=1e-6, args=(), gradient=None):
         if isinstance(fun, Objective):
             other = fun
             fun = other.fun
@@ -42,11 +45,18 @@ class Objective:
             hess = other._hess_fn if hess is None else hess
             fd_eps = other.fd_eps
             args = other.args
+            gradient = other.gradient if gradient is None else gradient
+        gradient = "auto" if gradient is None else gradient
+        if gradient not in ("auto", "fd", "autodiff"):
+            raise ValueError("gradient must be 'auto', 'fd' or 'autodiff'")
         self.fun = fun
         self._grad_fn = grad
         self._hess_fn = hess
         self.fd_eps = float(fd_eps)
         self.args = tuple(args)
+        self.gradient = gradient
+        self._ad_ok = None
+        self.gradient_method_ = None
         self.n_evals = 0
         self.n_grad_evals = 0
 
@@ -72,12 +82,30 @@ class Objective:
     def has_hessian(self):
         return self._hess_fn is not None
 
+    def _autodiff(self, thunk):
+        """Run an autodiff thunk; ``None`` means fall back to finite differences."""
+        if self.gradient == "fd" or self._ad_ok is False:
+            return None
+        if self.gradient == "autodiff":
+            return thunk()
+        status, res = _autodiff.autodiff_status(thunk)
+        if status == "unsupported":
+            self._ad_ok = False
+        return res if status == "ok" else None
+
     def grad(self, x):
         x = np.atleast_1d(np.asarray(x, dtype=float))
         self.n_grad_evals += 1
         with np.errstate(all="ignore"):
             if self._grad_fn is not None:
+                self.gradient_method_ = "analytic"
                 return np.atleast_1d(np.asarray(self._grad_fn(x, *self.args), dtype=float))
+            res = self._autodiff(lambda: _autodiff.value_and_grad(self.fun, x, *self.args))
+            if res is not None and np.all(np.isfinite(res[1])):
+                self._ad_ok = True
+                self.gradient_method_ = "autodiff"
+                return np.atleast_1d(res[1])
+            self.gradient_method_ = "finite-difference"
             return _numeric_grad(self.__call__, x, self.fd_eps)
 
     def value_and_grad(self, x):
@@ -87,6 +115,11 @@ class Objective:
         x = np.atleast_1d(np.asarray(x, dtype=float))
         if self._hess_fn is not None:
             return np.asarray(self._hess_fn(x, *self.args), dtype=float)
+        with np.errstate(all="ignore"):
+            H = self._autodiff(lambda: _autodiff.hessian(self.fun, x, *self.args))
+        if H is not None and np.all(np.isfinite(H)):
+            self._ad_ok = True
+            return H
         if self._grad_fn is not None:
             return _hessian_of_grad(self.grad, x, self.fd_eps * 10)
         return _numeric_hessian(self.__call__, x, max(self.fd_eps * 100, 1e-4))
@@ -95,10 +128,11 @@ class Objective:
         """The objective with its sign flipped, for turning a maximization into a minimization."""
         g = None if self._grad_fn is None else (lambda x, *a: -np.asarray(self._grad_fn(x, *a)))
         h = None if self._hess_fn is None else (lambda x, *a: -np.asarray(self._hess_fn(x, *a)))
-        return Objective(lambda x, *a: -float(self.fun(x, *a)), g, h, self.fd_eps, self.args)
+        return Objective(lambda x, *a: -float(self.fun(x, *a)), g, h, self.fd_eps, self.args,
+                         self.gradient)
 
     def __repr__(self):
-        kind = "analytic" if self.has_gradient else "finite-difference"
+        kind = self.gradient_method_ or ("analytic" if self.has_gradient else self.gradient)
         return f"Objective({kind} gradient, n_evals={self.n_evals})"
 
 
@@ -137,6 +171,8 @@ class Optimizer:
         result = self._minimize(obj, x0, rng)
         result.nfev = result.nfev or obj.n_evals
         result.njev = result.njev or obj.n_grad_evals
+        if obj.gradient_method_ is not None:
+            result.extras.setdefault("gradient_method", obj.gradient_method_)
         if not result.method:
             result.method = self.method
         self.result_ = result

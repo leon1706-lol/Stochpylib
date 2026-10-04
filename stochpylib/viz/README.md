@@ -82,20 +82,17 @@ fig.save("histogram.png")
   imports `stochpylib.viz` for exactly this reason.
 - **Stochastic functions take `random_state=`.**
 
-## Known limitations
+## New in V0.20.5
 
-- **No interactivity** — no zoom/pan/hover; this is a static-image renderer (SVG or a
-  matplotlib figure), not a plotting widget.
-- **No 3-D plots.**
-- **SVG text-layout metrics are approximate** — the renderer does not measure glyph
-  widths, so long tick/legend labels aren't guaranteed not to overlap in the native
-  backend; the matplotlib backend lays text out properly.
-- **`plot_wavelet`'s CWT and `plot_eigenvalues`' complex-spectrum path assume the caller
-  passes sensible units** (e.g. `fs=1.0`'s "samples per unit" convention from
-  `timeseries.spectral`) — scale/frequency axes are in whatever units the input implies.
-- **Dense grids (`plot_copula(kind="density")`, `plot_eigenvalues` histograms) are
-  evaluated pointwise**, not vectorized inside the reused module — fine at the default
-  grid sizes, slower if `n_grid`/`bins` is pushed very high.
+- **Interactivity**: every `plot_*` takes `tooltips=True` (SVG `<title>` hover text) and **`Figure.to_html(path)`** writes a self-contained page with wheel zoom, drag pan, double-click reset and tooltips (inline JavaScript only).
+- **3-D**: **`plot_surface`** and **`plot_scatter3d`** (orthographic projection with painter's sorting on the SVG backend, `projection="3d"` on matplotlib).
+- **Text layout** uses embedded Helvetica glyph widths: the left margin follows the widest y-tick label, legends are sized to their labels, long titles shrink then wrap, crowded x-tick labels are thinned.
+- **Units**: `plot_wavelet` labels scales in time units (`period=True` for the Fourier period), `plot_eigenvalues(normalize=True)` scales complex spectra to the unit circle and the spacing panel uses the ensemble's Dyson index.
+
+## Notes
+
+- The native renderer is a static scene renderer: interactivity comes from the exported HTML (a browser), not from a plotting widget; the matplotlib backend uses matplotlib's own toolbar.
+- Dense scenes (surfaces with tens of thousands of quads, per-point tooltips on very long lines) produce large SVG files; thin the data first.
 
 Spec: vault `Modules/viz.md` (private). Tests: `tests/viz/tests.py` (oracles:
 `scipy.stats`, `statsmodels`, `scipy.cluster.hierarchy`, `lifelines`, numpy/scipy linear

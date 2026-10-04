@@ -10,7 +10,8 @@ import numpy as np
 
 from stochpylib.viz._colors import colormap
 from stochpylib.viz._figure import (
-    Arrow, Band, Bars, Circle, Heatmap, Line, RefLine, Scatter, Segments, Step, Stem, Text,
+    Arrow, Band, Bars, Circle, Heatmap, Line, RefLine, Scatter, Scatter3D, Segments, Step, Stem,
+    Surface3D, Text,
 )
 from stochpylib.viz._svg import _step_path
 
@@ -41,10 +42,43 @@ def _import_mpl():
     return matplotlib, pyplot_figure
 
 
+def _mpl_cmap(name):
+    from matplotlib.colors import LinearSegmentedColormap
+
+    cmap = colormap(name)
+    return LinearSegmentedColormap.from_list(f"stochpylib_{name}", [cmap(t) for t in np.linspace(0, 1, 256)])
+
+
+def _draw_3d(mpl_ax, axes):
+    for a in axes.artists:
+        if isinstance(a, Surface3D):
+            if a.wireframe:
+                mpl_ax.plot_wireframe(a.X, a.Y, a.Z, color="#333333", alpha=a.alpha)
+            else:
+                mpl_ax.plot_surface(a.X, a.Y, a.Z, cmap=_mpl_cmap(a.cmap), alpha=a.alpha)
+            mpl_ax.view_init(elev=a.elev, azim=a.azim)
+        elif isinstance(a, Scatter3D):
+            mpl_ax.scatter(a.x, a.y, a.z, s=a.size ** 2, color=a.color, label=a.label, alpha=a.alpha)
+            mpl_ax.view_init(elev=a.elev, azim=a.azim)
+    if axes.title:
+        mpl_ax.set_title(axes.title)
+    if axes.xlabel:
+        mpl_ax.set_xlabel(axes.xlabel)
+    if axes.ylabel:
+        mpl_ax.set_ylabel(axes.ylabel)
+    if axes.zlabel:
+        mpl_ax.set_zlabel(axes.zlabel)
+    if axes.legend and any(getattr(a, "label", None) for a in axes.artists):
+        mpl_ax.legend(loc="best")
+
+
 def draw_axes(mpl_ax, axes):
     """Draw one :class:`stochpylib.viz._figure.Axes` scene into a matplotlib Axes-like
     object. Only calls a fixed, documented method surface, so a recording fake object
     (no real matplotlib) can stand in for ``mpl_ax`` in tests."""
+    if axes.projection == "3d":
+        _draw_3d(mpl_ax, axes)
+        return
     for a in axes.artists:
         _draw_one(mpl_ax, a)
 
@@ -146,6 +180,18 @@ def _draw_one(mpl_ax, a):
         mpl_ax.add_patch(patch)
 
 
+def _grid(mfig, fig):
+    """Row-major grid of matplotlib axes; any 3-D panel switches to ``add_subplot`` with ``projection="3d"``."""
+    if not any(ax.projection == "3d" for ax in fig.axes):
+        return mfig.subplots(nrows=fig.nrows, ncols=fig.ncols, squeeze=False)
+    grid = [[None] * fig.ncols for _ in range(fig.nrows)]
+    for i, axes in enumerate(fig.axes):
+        row, col = divmod(i, fig.ncols)
+        kw = {"projection": "3d"} if axes.projection == "3d" else {}
+        grid[row][col] = mfig.add_subplot(fig.nrows, fig.ncols, i + 1, **kw)
+    return grid
+
+
 def to_matplotlib(fig):
     """Build a real ``matplotlib.figure.Figure`` from a stochpylib ``Figure`` scene.
 
@@ -156,7 +202,7 @@ def to_matplotlib(fig):
 
     mfig = mpl_figure_mod.Figure(figsize=(fig.width / 100.0, fig.height / 100.0),
                                  layout="constrained")
-    mpl_axes = mfig.subplots(nrows=fig.nrows, ncols=fig.ncols, squeeze=False)
+    mpl_axes = _grid(mfig, fig)
     for i, axes in enumerate(fig.axes):
         row, col = divmod(i, fig.ncols)
         draw_axes(mpl_axes[row][col], axes)
@@ -202,7 +248,7 @@ def show(fig):
     import matplotlib.pyplot as plt
 
     pfig = plt.figure(figsize=(fig.width / 100.0, fig.height / 100.0), layout="constrained")
-    mpl_axes = pfig.subplots(nrows=fig.nrows, ncols=fig.ncols, squeeze=False)
+    mpl_axes = _grid(pfig, fig)
     for i, axes in enumerate(fig.axes):
         row, col = divmod(i, fig.ncols)
         draw_axes(mpl_axes[row][col], axes)

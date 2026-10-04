@@ -17,6 +17,7 @@ from stochpylib.random_matrix._common import (
     _wigner_surmise_cdf,
 )
 from stochpylib.random_matrix.empirical_spectra import BetaEnsemble, TracyWidomDistribution
+from stochpylib.random_matrix.ensembles import InverseWishart as _InverseWishartEnsemble
 from stochpylib.random_matrix.ensembles import MatrixEnsemble, WishartMatrix
 
 __all__ = [
@@ -254,10 +255,18 @@ class LargestEigenvalue:
     ``sample(k)`` draws ``k`` largest eigenvalues; ``scaled(samples)`` applies the
     ensemble's soft-edge centering/scaling so the result converges to ``TracyWidom(beta)``:
     Hermitian Gaussian/Wigner/beta-Hermite ensembles use ``(lambda/sqrt(n) - 2) n^(2/3)``
-    (Ramirez-Rider-Virag; times ``2^(1/6)`` for beta=4); real Wishart / beta-Laguerre(1)
-    use Johnstone's (2001) ``mu = (sqrt(n') + sqrt(p'))^2``, ``sigma = (sqrt(n') +
-    sqrt(p')) (1/sqrt(n') + 1/sqrt(p'))^(1/3)`` with Ma's (2012) ``n' = n - 1/2``,
-    ``p' = p - 1/2``. Explicit ``center``/``scale``/``beta`` override the defaults.
+    (Ramirez-Rider-Virag; times ``2^(1/6)`` for beta=4). Real Wishart / beta-Laguerre(1) use Johnstone's
+    (2001) ``mu = (sqrt(n') + sqrt(p'))^2``, ``sigma = (sqrt(n') + sqrt(p')) (1/sqrt(n') + 1/sqrt(p'))^(1/3)``
+    with Ma's (2012) ``n' = n - 1/2``, ``p' = p - 1/2``; complex Wishart (``WishartMatrix(beta=2)``) uses
+    the same formulas with ``n' = n``, ``p' = p`` (El Karoui 2006); beta-Laguerre with ``beta`` in
+    {2, 4} uses ``(lambda - beta mu) / (beta sigma)`` (times ``2^(1/6)`` for ``beta = 4``).
+    ``InverseWishart(p, n)`` (``n > p``): the largest eigenvalue is ``1 / lambda_min(W)``, whose lower
+    soft edge ``(sqrt(n') - sqrt(p'))^2`` gives ``scaled = (mu_- - 1/lambda) / sigma_-`` ->
+    ``TracyWidom(1)``. A Wishart ensemble with a single spiked covariance eigenvalue ``l`` above the BBP
+    threshold ``1 + sqrt(p/n)`` (``bbp_threshold_``) has Gaussian rather than Tracy-Widom fluctuations
+    around ``n l (1 + gamma / (l - 1))`` (Baik-Ben Arous-Peche; Paul 2007); at or below the threshold the
+    null scaling applies. ``limit_law()`` returns the matching limit (``TracyWidomDistribution`` or
+    ``Normal(0, 1)``). Explicit ``center``/``scale``/``beta`` override the defaults.
     """
 
     def __init__(self, ensemble, beta=None, center=None, scale=None):
@@ -265,6 +274,7 @@ class LargestEigenvalue:
         self.beta = beta
         self.center = center
         self.scale = scale
+        self.bbp_threshold_ = None
         self._infer()
 
     def _infer(self):
@@ -274,18 +284,51 @@ class LargestEigenvalue:
                 raise ValueError("beta is required with explicit center/scale")
             self.kind_ = "custom"
             return
-        if isinstance(e, WishartMatrix):
+        if isinstance(e, _InverseWishartEnsemble):
             if not np.allclose(e.sigma, np.eye(e.p)):
                 raise ValueError("Tracy-Widom scaling needs an identity covariance")
-            self.beta = 1 if self.beta is None else self.beta
-            self.center, self.scale = self._wishart_edge(e.p, e.n)
-            self.kind_ = "wishart"
+            if e.n <= e.p:
+                raise ValueError("InverseWishart edge scaling needs n > p")
+            a, b = e.n - 0.5, e.p - 0.5
+            self.beta = 1
+            self.center = float((np.sqrt(a) - np.sqrt(b)) ** 2)
+            self.scale = float((np.sqrt(a) - np.sqrt(b)) * (1.0 / np.sqrt(b) - 1.0 / np.sqrt(a)) ** (1.0 / 3.0))
+            self.kind_ = "inverse_wishart"
+            return
+        if isinstance(e, WishartMatrix):
+            eig = np.linalg.eigvalsh(e.sigma)
+            spikes = eig[~np.isclose(eig, 1.0)]
+            gamma = e.p / e.n
+            self.beta = e.beta if self.beta is None else self.beta
+            if spikes.size == 0:
+                shift = 0.5 if e.beta == 1 else 0.0
+                self.center, self.scale = self._wishart_edge(e.p, e.n, shift)
+                self.kind_ = "wishart"
+                return
+            ell = float(eig[-1])
+            if spikes.size != 1 or ell <= 1.0:
+                raise ValueError("Tracy-Widom scaling needs an identity covariance or one spike above 1")
+            self.bbp_threshold_ = 1.0 + float(np.sqrt(gamma))
+            if ell <= self.bbp_threshold_:
+                shift = 0.5 if e.beta == 1 else 0.0
+                self.center, self.scale = self._wishart_edge(e.p, e.n, shift)
+                self.kind_ = "wishart"
+                return
+            self.center = float(e.n * ell * (1.0 + gamma / (ell - 1.0)))
+            self.scale = float(e.n * ell * np.sqrt((2.0 / (e.beta * e.n)) * (1.0 - gamma / (ell - 1.0) ** 2)))
+            self.kind_ = "spiked"
             return
         if isinstance(e, BetaEnsemble) and e.kind == "laguerre":
-            if e.beta != 1:
-                raise ValueError("Laguerre edge scaling is implemented for beta=1 only")
-            self.beta = 1
-            self.center, self.scale = self._wishart_edge(e.n, e.a)
+            if e.beta not in (1, 2, 4):
+                raise ValueError("Laguerre edge scaling is implemented for beta in {1, 2, 4}")
+            self.beta = int(e.beta)
+            if e.beta == 1:
+                self.center, self.scale = self._wishart_edge(e.n, e.a)
+            else:
+                mu, sg = self._wishart_edge(e.n, e.a, shift=0.0)
+                self.center, self.scale = e.beta * mu, e.beta * sg
+                if e.beta == 4:
+                    self.scale /= 2.0 ** (1.0 / 6.0)
             self.kind_ = "wishart"
             return
         if isinstance(e, BetaEnsemble) or (isinstance(e, MatrixEnsemble) and e.hermitian):
@@ -303,10 +346,10 @@ class LargestEigenvalue:
         raise ValueError("unsupported ensemble for Tracy-Widom scaling; pass center/scale/beta")
 
     @staticmethod
-    def _wishart_edge(p, n):
-        """Johnstone (2001) centering/scaling with Ma's (2012) half-integer shifts, which
-        improve the finite-n error from O(n^-1/3) to O(n^-2/3)."""
-        a, b = n - 0.5, p - 0.5
+    def _wishart_edge(p, n, shift=0.5):
+        """Johnstone (2001) centering/scaling; ``shift = 1/2`` is Ma's (2012) half-integer correction
+        for real data (finite-n error ``O(n^-2/3)`` instead of ``O(n^-1/3)``), ``0`` for complex data."""
+        a, b = n - shift, p - shift
         center = (np.sqrt(a) + np.sqrt(b)) ** 2
         scale = (np.sqrt(a) + np.sqrt(b)) * (1.0 / np.sqrt(a) + 1.0 / np.sqrt(b)) ** (1.0 / 3.0)
         return float(center), float(scale)
@@ -317,20 +360,34 @@ class LargestEigenvalue:
                          for _ in range(int(n_samples))])
 
     def scaled(self, samples):
-        return (np.asarray(samples, dtype=float) - self.center) / self.scale
+        samples = np.asarray(samples, dtype=float)
+        if self.kind_ == "inverse_wishart":
+            return (self.center - 1.0 / samples) / self.scale
+        return (samples - self.center) / self.scale
 
     def tracy_widom(self):
+        if self.kind_ == "spiked":
+            raise ValueError("above the BBP threshold the limit is Gaussian; use limit_law()")
         return TracyWidomDistribution(self.beta)
 
+    def limit_law(self):
+        """The limiting law of ``scaled``: Tracy-Widom, or ``Normal(0, 1)`` for a supercritical spike."""
+        if self.kind_ == "spiked":
+            from stochpylib.distributions import Normal
+            return Normal(0.0, 1.0)
+        return self.tracy_widom()
+
     def compare(self, n_samples=200, random_state=None, samples=None):
-        """KS test of the scaled largest eigenvalues against ``TracyWidom(beta)``."""
+        """KS test of the scaled largest eigenvalues against the limit law (Tracy-Widom, or Gaussian
+        above the BBP threshold)."""
         raw = self.sample(n_samples, random_state) if samples is None else np.asarray(samples)
         z = self.scaled(raw)
-        tw = self.tracy_widom()
-        d, p = tw.ks_test(z)
-        return _test_result(d, p, f"scaled largest eigenvalue follows Tracy-Widom beta={self.beta}",
+        law = self.limit_law()
+        d, p = law.ks_test(z)
+        name = "Gaussian (BBP spike)" if self.kind_ == "spiked" else f"Tracy-Widom beta={self.beta}"
+        return _test_result(d, p, f"scaled largest eigenvalue follows {name}",
                             "Kolmogorov-Smirnov", n=int(z.size), sample_mean=float(np.mean(z)),
-                            tw_mean=tw.mean(), tw_std=float(np.sqrt(tw.var())))
+                            tw_mean=float(law.mean()), tw_std=float(np.sqrt(law.var())))
 
 
 class BulkSpectrum:
@@ -421,30 +478,79 @@ class SpectralEdge:
         return LargestEigenvalue(self.ensemble, **kwargs).compare(n_samples, random_state)
 
     @staticmethod
-    def hard_edge_pdf(x):
-        x = np.asarray(x, dtype=float)
-        out = np.zeros_like(x, dtype=float)
-        pos = x > 0
-        r = np.sqrt(x[pos])
-        out[pos] = (1.0 + r) / (2.0 * r) * np.exp(-x[pos] / 2.0 - r)
-        return out if out.ndim else float(out)
+    def _bessel_det(s, a, m=48):
+        """``det(I - K_a)`` on ``L^2(0, s)`` for the Bessel kernel (Tracy-Widom 1994), by
+        Gauss-Legendre quadrature (Bornemann 2010): the probability of no scaled eigenvalue in ``(0, s)``."""
+        nodes, w = np.polynomial.legendre.leggauss(m)
+        x = 0.5 * s * (nodes + 1.0)
+        wt = 0.5 * s * w
+        r = np.sqrt(x)
+        Ja = special.jv(a, r)
+        dJa = 0.5 * (special.jv(a - 1.0, r) - special.jv(a + 1.0, r))
+        X, Y = np.meshgrid(x, x, indexing="ij")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            K = (Ja[:, None] * r[None, :] * dJa[None, :] - r[:, None] * dJa[:, None] * Ja[None, :]) \
+                / (2.0 * (X - Y))
+        diag = 0.25 * (Ja ** 2 - special.jv(a + 1.0, r) * special.jv(a - 1.0, r))
+        K[np.diag_indices(m)] = diag
+        sw = np.sqrt(wt)
+        return float(np.linalg.det(np.eye(m) - sw[:, None] * K * sw[None, :]))
 
     @staticmethod
-    def hard_edge_cdf(x):
+    def hard_edge_cdf(x, a=0.0, beta=1):
+        """Hard-edge cdf of the scaled smallest eigenvalue. ``beta=1``, ``a=0`` (square real Wishart):
+        Edelman's closed form for ``n lambda_min``. ``beta=2`` (complex Wishart with ``n - p = a >= 0``):
+        ``1 - det(I - K_a)`` for ``2 (n + p) lambda_min`` (Bessel kernel Fredholm determinant). Real rectangular
+        matrices (``beta=1``, ``a > 0``) have no determinantal form and raise ``NotImplementedError``."""
         x = np.asarray(x, dtype=float)
-        out = np.where(x > 0, 1.0 - np.exp(-x / 2.0 - np.sqrt(np.clip(x, 0.0, None))), 0.0)
-        return out if out.ndim else float(out)
+        if beta == 1:
+            if a != 0:
+                raise NotImplementedError("the real rectangular hard edge is not determinantal")
+            out = np.where(x > 0, 1.0 - np.exp(-x / 2.0 - np.sqrt(np.clip(x, 0.0, None))), 0.0)
+        elif beta == 2:
+            flat = np.atleast_1d(x).ravel()
+            out = np.array([0.0 if v <= 0 else 1.0 - SpectralEdge._bessel_det(float(v), float(a))
+                            for v in flat]).reshape(np.atleast_1d(x).shape)
+            out = out if x.ndim else out.reshape(())
+        else:
+            raise ValueError("beta must be 1 or 2")
+        return out if np.ndim(out) else float(out)
+
+    @staticmethod
+    def hard_edge_pdf(x, a=0.0, beta=1):
+        """Hard-edge density: closed form for ``beta=1, a=0``, otherwise the derivative of
+        :meth:`hard_edge_cdf` (central difference)."""
+        x = np.asarray(x, dtype=float)
+        if beta == 1 and a == 0:
+            out = np.zeros_like(x, dtype=float)
+            pos = x > 0
+            r = np.sqrt(x[pos])
+            out[pos] = (1.0 + r) / (2.0 * r) * np.exp(-x[pos] / 2.0 - r)
+            return out if out.ndim else float(out)
+        h = 1e-4 * np.maximum(1.0, np.abs(x))
+        out = (SpectralEdge.hard_edge_cdf(x + h, a, beta) - SpectralEdge.hard_edge_cdf(np.maximum(x - h, 0.0), a, beta)) \
+            / (x + h - np.maximum(x - h, 0.0))
+        return out if np.ndim(out) else float(out)
 
     def hard_edge_scaled(self, n_samples=200, random_state=None):
-        """``n * lambda_min`` samples for a square Wishart ensemble source."""
+        """Scaled smallest eigenvalues of a Wishart ensemble source with identity covariance and
+        ``n >= p``: ``n * lambda_min`` for real square (``beta=1``), ``4 p * lambda_min`` for complex
+        ``beta=2`` with any ``a = n - p >= 0``."""
         e = self.ensemble
-        if not isinstance(e, WishartMatrix) or e.p != e.n or not np.allclose(e.sigma, np.eye(e.p)):
-            raise ValueError("hard_edge_scaled needs a square WishartMatrix(p=n) with identity covariance")
+        if not isinstance(e, WishartMatrix) or not np.allclose(e.sigma, np.eye(e.p)) or e.n < e.p:
+            raise ValueError("hard_edge_scaled needs a WishartMatrix with identity covariance and n >= p")
+        if e.beta == 1 and e.p != e.n:
+            raise ValueError("the real hard edge is available for square matrices (p = n) only")
         rng = _rng(random_state)
-        return np.array([e.n * float(np.min(e.eigenvalues(rng))) for _ in range(int(n_samples))])
+        factor = e.n if e.beta == 1 else 2.0 * (e.n + e.p)
+        return np.array([factor * float(np.min(e.eigenvalues(rng))) for _ in range(int(n_samples))])
 
     def hard_edge_compare(self, n_samples=200, random_state=None, samples=None):
+        e = self.ensemble
+        beta = getattr(e, "beta", 1)
+        a = 0.0 if e is None else float(e.n - e.p)
         z = self.hard_edge_scaled(n_samples, random_state) if samples is None else np.asarray(samples)
-        d, p = _ks_against_cdf(z, self.hard_edge_cdf)
-        return _test_result(d, p, "n * lambda_min follows Edelman's hard-edge law",
+        d, p = _ks_against_cdf(z, lambda v: self.hard_edge_cdf(v, a=a, beta=beta))
+        law = "Edelman's hard-edge law" if beta == 1 else "the Bessel-kernel hard-edge law"
+        return _test_result(d, p, f"scaled lambda_min follows {law}",
                             "Kolmogorov-Smirnov", n=int(z.size))

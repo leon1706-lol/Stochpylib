@@ -4,12 +4,13 @@ PCA biplots and dendrograms.
 
 import numpy as np
 
-from stochpylib.viz._common import _as_2d, _get_fig_ax, _scatter_grid
+from stochpylib.viz._common import _as_2d, _get_fig_ax, _scatter_grid, _supports_tooltips
 
 __all__ = ["plot_heatmap", "plot_correlation", "plot_copula", "plot_scatter_matrix",
            "plot_biplot", "plot_dendrogram"]
 
 
+@_supports_tooltips
 def plot_heatmap(Z, row_labels=None, col_labels=None, cmap="viridis", annotate=False,
                  vmin=None, vmax=None, ax=None, title=None):
     """Generic matrix heatmap with a colorbar."""
@@ -31,6 +32,7 @@ def plot_heatmap(Z, row_labels=None, col_labels=None, cmap="viridis", annotate=F
     return fig
 
 
+@_supports_tooltips
 def plot_correlation(X, method="pearson", names=None, is_corr=False, annotate=True,
                      ax=None, title=None):
     """Correlation matrix heatmap (pearson/spearman/kendall), or a given matrix directly."""
@@ -54,6 +56,7 @@ def plot_correlation(X, method="pearson", names=None, is_corr=False, annotate=Tr
     return fig
 
 
+@_supports_tooltips
 def plot_copula(copula_or_u, n=1000, kind="scatter", random_state=None, n_grid=60,
                ax=None, title=None):
     """Scatter of copula draws (``kind="scatter"``) or the copula's density on
@@ -89,6 +92,7 @@ def plot_copula(copula_or_u, n=1000, kind="scatter", random_state=None, n_grid=6
     return fig
 
 
+@_supports_tooltips
 def plot_scatter_matrix(X, names=None, diagonal="hist", ax=None, title=None):
     """Scatter-matrix grid: pairwise scatter plots below the diagonal, a density
     (``diagonal="hist"``/``"kde"``) on it, correlation text above."""
@@ -99,6 +103,7 @@ def plot_scatter_matrix(X, names=None, diagonal="hist", ax=None, title=None):
     return fig
 
 
+@_supports_tooltips
 def plot_biplot(X_or_pca, names=None, standardize=False, scale=1.0, ax=None, title=None):
     """PCA biplot: PC1/PC2 scores plus loading-vector arrows for each variable."""
     fig, axes = _get_fig_ax(ax)
@@ -129,6 +134,7 @@ def plot_biplot(X_or_pca, names=None, standardize=False, scale=1.0, ax=None, tit
     return fig
 
 
+@_supports_tooltips
 def plot_dendrogram(X_or_Z, method="ward", labels=None, orientation="top", ax=None, title=None):
     """Hierarchical-clustering dendrogram from data (agglomerative linkage) or a
     precomputed scipy-format linkage matrix."""

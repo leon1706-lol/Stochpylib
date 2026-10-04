@@ -7,6 +7,8 @@ work, with the generic numerical fallbacks in ``Distribution`` covering
 anything not given a closed form here.
 """
 
+import math
+
 import numpy as np
 from scipy import special
 
@@ -203,10 +205,10 @@ class NearestNeighborDensity(NonparametricDensity):
     """k-th nearest-neighbor density estimate: ``f(x) = k / (n * 2 * R_k(x))``
     in 1-D (the ball volume ``V_1 = 2 * R``).
 
-    The raw kNN estimate does not integrate to 1 over an unbounded support, so
-    ``cdf``/moments/``entropy`` operate on a truncated-and-renormalized version
-    (support padded 3 bandwidths beyond the data range) -- see the module
-    README's Known limitations.
+    The raw kNN estimate does not integrate to 1 over an unbounded support, so the estimator
+    is the truncated-and-renormalized version: ``pdf`` is zero outside ``support()`` (the data
+    range padded by 3 sample standard deviations) and ``cdf``/``mean``/``var`` come from that
+    same normalized density.
     """
 
     def __init__(self, k=5):
@@ -234,9 +236,11 @@ class NearestNeighborDensity(NonparametricDensity):
         return self.k / (self.n_ * 2.0 * r_k)
 
     def pdf(self, x):
-        scalar = np.asarray(x).ndim == 0
-        raw = self._raw_pdf(x)
-        out = raw / self._norm_const
+        x = np.asarray(x, dtype=float)
+        scalar = x.ndim == 0
+        x = np.atleast_1d(x)
+        lo, hi = self.support()
+        out = np.where((x >= lo) & (x <= hi), self._raw_pdf(x) / self._norm_const, 0.0)
         return float(out[0]) if scalar else out
 
     def cdf(self, x):
@@ -245,6 +249,13 @@ class NearestNeighborDensity(NonparametricDensity):
         x = np.atleast_1d(x)
         out = np.interp(x, self._grid, self._cdf_grid, left=0.0, right=1.0)
         return float(out[0]) if scalar else out
+
+    def mean(self):
+        return float(np.trapezoid(self._grid * self._grid_vals, self._grid))
+
+    def var(self):
+        m = self.mean()
+        return float(np.trapezoid((self._grid - m) ** 2 * self._grid_vals, self._grid))
 
 
 class OrthogonalSeriesDensity(NonparametricDensity):
@@ -312,60 +323,131 @@ class OrthogonalSeriesDensity(NonparametricDensity):
 
 class LogsplineEstimator(NonparametricDensity):
     """Kooperberg-Stone log-spline density estimate: ``log f(x) = B(x).theta - c(theta)``
-    for a cubic B-spline basis ``B``, fit by maximum likelihood (Newton's
-    method) with the normalizing constant ``c(theta)`` computed by fixed-grid
-    quadrature. No knot-deletion search (a fixed, evenly-spaced knot count) --
-    see the module README's Known limitations.
+    for a cubic B-spline basis ``B``, fit by maximum likelihood (Newton's method with step
+    halving on the log likelihood) with the normalizing constant ``c(theta)`` computed by
+    fixed-grid quadrature.
+
+    ``knots="fixed"`` (default) uses ``n_knots`` evenly spaced control intervals.
+    ``knots="adaptive"`` is the Kooperberg-Stone stepwise knot search: start from
+    ``max_knots`` interior knots at sample quantiles, repeatedly delete the knot whose removal
+    costs the least log likelihood, and keep the model with the smallest BIC along the path
+    (``bic_path_``, ``n_knots_``, ``knots_``). ``converged_`` reports the final Newton fit.
     """
 
-    def __init__(self, n_knots=8, degree=3, bounds=None):
+    def __init__(self, n_knots=8, degree=3, bounds=None, knots="fixed", max_knots=None):
+        if knots not in ("fixed", "adaptive"):
+            raise ValueError("knots must be 'fixed' or 'adaptive'")
         self.n_knots = n_knots
         self.degree = degree
         self.bounds = bounds
+        self.knots = knots
+        self.max_knots = max_knots
 
-    def _fit(self, x):
-        from stochpylib.nonparametric._common import _bspline_design, _bspline_knots
-        self.is_discrete = False
-        lo, hi = self.bounds if self.bounds is not None else (
-            float(np.min(x)) - 0.5 * np.std(x), float(np.max(x)) + 0.5 * np.std(x))
-        self._lo, self._hi = lo, hi
-        knots = _bspline_knots(np.array([lo, hi]), self.n_knots, self.degree)
-        self._knots = knots
-        B_data = _bspline_design(x, knots, self.degree)
+    def _newton(self, B_data, B_grid, grid):
         p = B_data.shape[1]
-        grid = np.linspace(lo, hi, 800)
-        B_grid = _bspline_design(grid, knots, self.degree)
-        dgrid = grid[1] - grid[0]
+        mean_B = np.mean(B_data, axis=0)
+
+        def stats(theta):
+            eta = B_grid @ theta
+            m = np.max(eta)
+            w = np.exp(eta - m)
+            Z = np.trapezoid(w, grid)
+            return m + np.log(Z), w / Z
 
         theta = np.zeros(p)
+        log_c, p_grid = stats(theta)
+        ll = float(mean_B @ theta - log_c)
+        converged = False
         for _ in range(100):
-            eta_grid = B_grid @ theta
-            m = np.max(eta_grid)
-            w = np.exp(eta_grid - m)
-            Z = np.trapezoid(w, grid)
-            log_c = m + np.log(Z)
-            p_grid = w / Z
             E_B = np.trapezoid(B_grid * p_grid[:, None], grid, axis=0)
-            grad = np.mean(B_data, axis=0) - E_B
+            grad = mean_B - E_B
             EBB = np.trapezoid(
-                B_grid[:, :, None] * B_grid[:, None, :] * p_grid[:, None, None],
-                grid, axis=0)
+                B_grid[:, :, None] * B_grid[:, None, :] * p_grid[:, None, None], grid, axis=0)
             cov = EBB - np.outer(E_B, E_B)
             try:
                 step = np.linalg.solve(cov + 1e-8 * np.eye(p), grad)
             except np.linalg.LinAlgError:
                 step = grad
-            theta = theta + step
-            if np.max(np.abs(step)) < 1e-8:
+            t = 1.0
+            for _h in range(30):
+                cand = theta + t * step
+                lc, pg = stats(cand)
+                llc = float(mean_B @ cand - lc)
+                if llc >= ll - 1e-14:
+                    break
+                t *= 0.5
+            else:
                 break
+            moved = float(np.max(np.abs(t * step)))
+            theta, log_c, p_grid, ll = cand, lc, pg, llc
+            if moved < 1e-8:
+                converged = True
+                break
+        return theta, ll, log_c, converged
+
+    def _design(self, x, grid, interior):
+        from stochpylib.nonparametric._common import _bspline_design
+        lo, hi = self._lo, self._hi
+        knots = np.concatenate([np.full(self.degree + 1, lo), np.sort(interior),
+                                np.full(self.degree + 1, hi)])
+        return knots, _bspline_design(x, knots, self.degree), _bspline_design(grid, knots,
+                                                                            self.degree)
+
+    def _fit(self, x):
+        from stochpylib.nonparametric._common import _bspline_knots, _cdf_grid_from_pdf
+        self.is_discrete = False
+        lo, hi = self.bounds if self.bounds is not None else (
+            float(np.min(x)) - 0.5 * np.std(x), float(np.max(x)) + 0.5 * np.std(x))
+        self._lo, self._hi = lo, hi
+        grid = np.linspace(lo, hi, 800)
+        n = len(x)
+
+        if self.knots == "fixed":
+            interior = _bspline_knots(np.array([lo, hi]), self.n_knots, self.degree)[
+                self.degree + 1:-(self.degree + 1)]
+            self.bic_path_ = None
+        else:
+            k0 = int(self.max_knots) if self.max_knots is not None else min(
+                max(10, int(self.n_knots)), 24)
+            qs = np.quantile(x, np.linspace(0.0, 1.0, k0 + 2)[1:-1])
+            interior = np.unique(np.clip(qs, lo + 1e-9 * (hi - lo), hi - 1e-9 * (hi - lo)))
+        knots, B_data, B_grid = self._design(x, grid, interior)
+        theta, ll, log_c, converged = self._newton(B_data, B_grid, grid)
+
+        if self.knots == "adaptive":
+            def bic(ll_mean, n_params):
+                return -2.0 * n * ll_mean + math.log(n) * n_params
+
+            path = [(len(interior), bic(ll, len(theta)), interior, (theta, ll, log_c, converged))]
+            current = interior
+            while len(current) > 1:
+                best = None
+                for j in range(len(current)):
+                    cand_int = np.delete(current, j)
+                    kn, Bd, Bg = self._design(x, grid, cand_int)
+                    fit = self._newton(Bd, Bg, grid)
+                    if best is None or fit[1] > best[1][1]:
+                        best = (cand_int, fit)
+                current = best[0]
+                path.append((len(current), bic(best[1][1], len(best[1][0])), current, best[1]))
+            chosen = min(path, key=lambda r: r[1])
+            interior = chosen[2]
+            theta, ll, log_c, converged = chosen[3]
+            self.bic_path_ = [(k, float(b)) for k, b, _, _ in path]
+            knots, B_data, B_grid = self._design(x, grid, interior)
+
+        self._knots = knots
+        self.knots_ = np.asarray(interior, dtype=float)
+        self.n_knots_ = len(self.knots_)
         self.theta_ = theta
+        self.loglik_ = float(n * ll)
+        self.converged_ = bool(converged)
         eta_grid = B_grid @ theta
         m = np.max(eta_grid)
         Z = np.trapezoid(np.exp(eta_grid - m), grid)
         self.log_c_ = m + np.log(Z)
         self._grid = grid
         self._grid_vals = np.exp(eta_grid - self.log_c_)
-        from stochpylib.nonparametric._common import _cdf_grid_from_pdf
         self._cdf_grid = _cdf_grid_from_pdf(self._grid, self._grid_vals)
         return {"theta": theta}
 

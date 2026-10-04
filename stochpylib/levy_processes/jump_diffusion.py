@@ -245,10 +245,15 @@ class KouJumpDiffusion(JumpDiffusion):
 class BatesModel:
     """Bates (1996): Heston stochastic volatility plus Merton lognormal jumps.
 
-    Variance follows the CIR process; the log-price integrates sigma_t dW1
-    with correlated Brownian (rho) plus compound-Poisson lognormal jumps.
-    Simulation uses a full-truncation Euler for the variance with antithetic
-    Brownians; ``call_price_mc`` returns an ``MCResult``.
+    Variance follows the CIR process; the log-price integrates sigma_t dW1 with correlated
+    Brownian (rho) plus compound-Poisson lognormal jumps. ``simulate(scheme="exact")`` (default)
+    samples the variance exactly from its noncentral chi-square transition (so it is non-negative
+    for every step size and Feller condition) and advances the log-price with the
+    Broadie-Kaya decomposition using the trapezoid rule for the integrated variance;
+    ``scheme="euler"`` is the full-truncation Euler scheme. ``antithetic=True`` pairs every path
+    with one that flips the sign of the price-innovation normals (variance and jump draws are shared).
+    ``characteristic_function(u, T)`` is the exact cf of ``ln S_T`` (Heston x Merton), usable with
+    :func:`carr_madan_call`; ``call_price_mc`` returns an ``MCResult``.
     """
 
     def __init__(self, S0=100.0, v0=0.04, kappa=2.0, theta=0.04, xi=0.3,
@@ -269,8 +274,29 @@ class BatesModel:
         self.jump_mean = float(jump_mean)
         self.jump_std = float(jump_std)
 
-    def simulate(self, T, n_steps, n_paths=1, random_state=None):
+    def characteristic_function(self, u, T):
+        """``E exp(i u ln S_T)`` under the risk-neutral dynamics."""
+        u = np.asarray(u, dtype=complex)
+        kap, th, xi, rho, v0 = self.kappa, self.theta, self.xi, self.rho, self.v0
+        beta = kap - rho * xi * 1j * u
+        d = np.sqrt(beta ** 2 + xi ** 2 * (1j * u + u ** 2))
+        g = (beta - d) / (beta + d)
+        edt = np.exp(-d * T)
+        heston = (1j * u * (math.log(self.S0) + self.r * T)
+                  + kap * th / xi ** 2 * ((beta - d) * T - 2.0 * np.log((1 - g * edt) / (1 - g)))
+                  + v0 / xi ** 2 * (beta - d) * (1 - edt) / (1 - g * edt))
+        k = math.exp(self.jump_mean + 0.5 * self.jump_std ** 2) - 1.0
+        jump_cf = np.exp(1j * u * self.jump_mean - 0.5 * self.jump_std ** 2 * u ** 2)
+        jumps = self.jump_rate * T * (jump_cf - 1.0 - 1j * u * k)
+        return np.exp(heston + jumps)
+
+    def simulate(self, T, n_steps, n_paths=1, random_state=None, scheme="exact",
+                 antithetic=False):
         """Return ``(price_paths, var_paths)`` of shape ``(n_paths, n_steps+1)``."""
+        if scheme not in ("exact", "euler"):
+            raise ValueError("scheme must be 'exact' or 'euler'")
+        if antithetic and (n_paths % 2 or scheme != "exact"):
+            raise ValueError("antithetic=True needs scheme='exact' and an even n_paths")
         rng = _rng(random_state)
         dt = T / n_steps
         S = np.empty((n_paths, n_steps + 1))
@@ -278,31 +304,51 @@ class BatesModel:
         S[:, 0] = self.S0
         v[:, 0] = self.v0
         k = math.exp(self.jump_mean + 0.5 * self.jump_std ** 2) - 1.0
+        base = n_paths // 2 if antithetic else n_paths
+        exact = scheme == "exact"
+        if exact:
+            e_kdt = math.exp(-self.kappa * dt)
+            c = self.xi ** 2 * (1.0 - e_kdt) / (4.0 * self.kappa)
+            dof = 4.0 * self.kappa * self.theta / self.xi ** 2
         for i in range(n_steps):
-            z1 = rng.standard_normal(n_paths)
-            z2 = rng.standard_normal(n_paths)
-            w1 = z1
-            w2 = self.rho * z1 + math.sqrt(1 - self.rho ** 2) * z2
-            v_pos = np.maximum(v[:, i], 0.0)
-            S[:, i + 1] = S[:, i] * np.exp(
-                (self.r - 0.5 * v_pos - self.jump_rate * k) * dt
-                + np.sqrt(v_pos * dt) * w1)
-            v[:, i + 1] = v[:, i] + self.kappa * (self.theta - v_pos) * dt \
-                + self.xi * np.sqrt(v_pos * dt) * w2
-            n_jumps = rng.poisson(self.jump_rate * dt, n_paths)
-            if n_jumps.any():
-                jumps = n_jumps * self.jump_mean \
-                    + np.sqrt(n_jumps) * self.jump_std * rng.standard_normal(n_paths)
-                S[:, i + 1] *= np.exp(jumps)
+            n_jumps = rng.poisson(self.jump_rate * dt, base)
+            jumps = n_jumps * self.jump_mean + np.sqrt(n_jumps) * self.jump_std                 * rng.standard_normal(base)
+            z = rng.standard_normal(base)
+            if exact:
+                vi = v[:base, i]
+                v_next = c * rng.noncentral_chisquare(dof, np.maximum(vi * e_kdt / c, 1e-300))
+                integ = 0.5 * dt * (vi + v_next)
+                mean_inc = (self.r - self.jump_rate * k) * dt - 0.5 * integ                     + self.rho / self.xi * (v_next - vi - self.kappa * self.theta * dt
+                                            + self.kappa * integ)
+                shock = np.sqrt((1.0 - self.rho ** 2) * integ) * z
+            else:
+                z2 = rng.standard_normal(base)
+                vi = np.maximum(v[:base, i], 0.0)
+                v_next = v[:base, i] + self.kappa * (self.theta - vi) * dt                     + self.xi * np.sqrt(vi * dt) * (self.rho * z + math.sqrt(1 - self.rho ** 2) * z2)
+                mean_inc = (self.r - 0.5 * vi - self.jump_rate * k) * dt
+                shock = np.sqrt(vi * dt) * z
+            if antithetic:
+                inc = np.concatenate([mean_inc + shock + jumps, mean_inc - shock + jumps])
+                v[:, i + 1] = np.concatenate([v_next, v_next])
+            else:
+                inc = mean_inc + shock + jumps
+                v[:, i + 1] = v_next
+            S[:, i + 1] = S[:, i] * np.exp(inc)
         return S, v
 
     def call_price_mc(self, K, T, n_paths=100_000, n_steps=100,
-                      random_state=None):
+                      random_state=None, scheme="exact", antithetic=False):
         from stochpylib.montecarlo._result import MCResult
 
-        S, _ = self.simulate(T, n_steps, n_paths, random_state)
+        S, _ = self.simulate(T, n_steps, n_paths, random_state, scheme=scheme,
+                             antithetic=antithetic)
         payoff = np.maximum(S[:, -1] - K, 0.0)
         disc = math.exp(-self.r * T)
+        if antithetic:
+            half = n_paths // 2
+            pair = 0.5 * (payoff[:half] + payoff[half:])
+            return MCResult(float(disc * pair.mean()),
+                            float(disc * pair.std(ddof=1) / math.sqrt(half)))
         return MCResult(float(disc * payoff.mean()),
                         float(disc * payoff.std(ddof=1) / math.sqrt(n_paths)))
 
@@ -337,16 +383,20 @@ class VarianceGammaProcess(LevyProcess):
 
 
 class CGMYProcess:
-    """CGMY (Carr-Geman-Madan-Yor) pure-jump Levy process.
+    """CGMY (Carr-Geman-Madan-Yor) pure-jump Levy process with Levy density
+    ``C e^{-M x} x^{-1-Y}`` for ``x > 0`` and ``C e^{-G |x|} |x|^{-1-Y}`` for ``x < 0``.
 
     Closed-form characteristic exponent
-    ``C * Gamma(-Y) [(M - iu)^Y - M^Y + (G + iu)^Y - G^Y]`` per unit time.
-    Simulation uses a double compound-Poisson truncation (jumps below
-    ``jump_floor`` excluded, their analytic mean re-injected as drift) — a
-    documented approximation valid for pricing at the chosen floor.
+    ``C * Gamma(-Y) [(M - iu)^Y - M^Y + (G + iu)^Y - G^Y]`` per unit time (the ``Y = 1`` limit
+    ``C [(M-iu) ln(M-iu) - M ln M + (G+iu) ln(G+iu) - G ln G]`` is used within ``1e-9`` of 1).
+    Simulation truncates the jumps below ``jump_floor`` (compound Poisson above it) and
+    replaces the small jumps by their mean drift for ``Y < 1`` or, for ``1 <= Y < 2``, by a Gaussian of the
+    small-jump variance plus the exact mean drift (Asmussen & Rosinski 2001), so every
+    ``Y`` in ``(0, 2)`` is simulable. ``jump_floor=None`` picks ``1e-4`` for ``Y < 1`` and
+    ``1e-2`` for ``Y >= 1`` (the jump intensity grows like ``floor^-Y``).
     """
 
-    def __init__(self, C=1.0, G=5.0, M=5.0, Y=0.5, jump_floor=1e-4):
+    def __init__(self, C=1.0, G=5.0, M=5.0, Y=0.5, jump_floor=None):
         if C <= 0 or G <= 0 or M <= 0:
             raise ValueError("C, G, M must be positive")
         if not 0.0 < Y < 2.0:
@@ -357,11 +407,16 @@ class CGMYProcess:
         self.G = float(G)
         self.M = float(M)
         self.Y = float(Y)
-        self.jump_floor = float(jump_floor)
+        self.jump_floor = float(jump_floor) if jump_floor is not None \
+            else (1e-4 if Y < 1.0 else 1e-2)
         self._grids = {}
 
     def characteristic_exponent(self, u):
         u = np.asarray(u, dtype=float)
+        if abs(self.Y - 1.0) < 1e-9:
+            a, b = self.M - 1j * u, self.G + 1j * u
+            return self.C * (a * np.log(a) - self.M * np.log(self.M)
+                             + b * np.log(b) - self.G * np.log(self.G))
         return self.C * special.gamma(-self.Y) * (
             (self.M - 1j * u) ** self.Y - self.M ** self.Y
             + (self.G + 1j * u) ** self.Y - self.G ** self.Y)
@@ -369,17 +424,43 @@ class CGMYProcess:
     def characteristic_function(self, u, t):
         return np.exp(t * self.characteristic_exponent(u))
 
+    def mean_rate(self):
+        """``E X_1``: ``C Gamma(1-Y) (M^(Y-1) - G^(Y-1))`` (``C ln(G/M)`` at ``Y = 1``)."""
+        if abs(self.Y - 1.0) < 1e-9:
+            return self.C * math.log(self.G / self.M)
+        return self.C * special.gamma(1.0 - self.Y) * (self.M ** (self.Y - 1.0)
+                                                       - self.G ** (self.Y - 1.0))
+
     def _side_intensity_and_mean(self, lam):
-        """Intensity above ``jump_floor`` and retained mean magnitude for one
-        Levy side ``nu(dx) = C e^{-lam x} x^{-1-Y} dx`` (x > 0)."""
+        """Intensity above ``jump_floor`` and the mean of the jumps above it for one Levy side
+        ``nu(dx) = C e^{-lam x} x^{-1-Y} dx`` (x > 0); both include the factor ``C``."""
         from stochpylib.levy_processes.subordinators import upper_gamma_negative
 
-        intensity = self.C * lam ** self.Y * upper_gamma_negative(
-            -self.Y, lam * self.jump_floor)
-        mean = self.C * lam ** (self.Y - 1.0) \
-            * special.gammaincc(1.0 - self.Y, lam * self.jump_floor) \
-            * special.gamma(1.0 - self.Y)
+        eps = self.jump_floor
+        intensity = self.C * lam ** self.Y * upper_gamma_negative(-self.Y, lam * eps)
+        if abs(self.Y - 1.0) < 1e-9:
+            mean = self.C * special.exp1(lam * eps)
+        else:
+            mean = self._mean_above_floor(lam)
         return intensity, mean
+
+    def _mean_above_floor(self, lam):
+        """``int_eps^inf x nu(dx) = C lam^(Y-1) Gamma(1-Y, lam eps)`` for any ``Y`` (``Y > 1``
+        needs the negative-shape incomplete gamma)."""
+        from stochpylib.levy_processes.subordinators import upper_gamma_negative
+
+        s = 1.0 - self.Y
+        if s > 0:
+            g = special.gamma(s) * special.gammaincc(s, lam * self.jump_floor)
+        else:
+            g = upper_gamma_negative(s, lam * self.jump_floor)
+        return self.C * lam ** (self.Y - 1.0) * g
+
+    def _small_jump_variance(self):
+        """``int_0^eps x^2 nu(dx)`` summed over both sides."""
+        eps, a = self.jump_floor, 2.0 - self.Y
+        return self.C * sum(lam ** (self.Y - 2.0) * special.gamma(a) * special.gammainc(a, lam * eps)
+                            for lam in (self.M, self.G))
 
     def _jump_grid(self, lam):
         if lam not in self._grids:
@@ -395,22 +476,19 @@ class CGMYProcess:
         return self._grids[lam]
 
     def _increment(self, dt, rng):
-        if self.Y >= 1.0:
-            raise ValueError(
-                "simulation by compound-Poisson truncation requires Y < 1 "
-                "(the small-jump mean diverges for Y >= 1); the "
-                "characteristic function remains valid for all Y in (0, 2)")
         total = 0.0
-        for lam, sign in ((self.M, -1.0), (self.G, 1.0)):
-            intensity, retained_mean = self._side_intensity_and_mean(lam)
-            n = rng.poisson(self.C * dt * intensity)
+        kept_mean = 0.0
+        for lam, sign in ((self.M, 1.0), (self.G, -1.0)):
+            intensity, kept = self._side_intensity_and_mean(lam)
+            n = rng.poisson(dt * intensity)
             if n:
                 x_grid, cdf = self._jump_grid(lam)
                 jumps = np.interp(rng.random(n), cdf, x_grid)
                 total += sign * float(jumps.sum())
-            full_mean = self.C * special.gamma(1.0 - self.Y) \
-                * lam ** (self.Y - 1.0)
-            total += sign * dt * (full_mean - retained_mean)
+            kept_mean += sign * kept
+        total += dt * (self.mean_rate() - kept_mean)
+        if self.Y >= 1.0:
+            total += math.sqrt(dt * self._small_jump_variance()) * float(rng.standard_normal())
         return float(total)
 
     def simulate(self, T, n_steps, n_paths=1, random_state=None):

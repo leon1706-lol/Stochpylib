@@ -5,13 +5,14 @@ leverage/influence plots, and meta-analysis funnel plots.
 import numpy as np
 
 from stochpylib._rng import as_generator as _rng
-from stochpylib.viz._common import _as_1d, _extract_chains, _extract_samples, _get_fig_ax, \
-    _leverage_stats
+from stochpylib.viz._common import (
+    _as_1d, _extract_chains, _extract_samples, _get_fig_ax, _leverage_stats, _supports_tooltips)
 
 __all__ = ["trace_plot", "posterior_plot", "pair_plot", "residual_plot", "leverage_plot",
            "influence_plot", "funnel_plot"]
 
 
+@_supports_tooltips
 def trace_plot(chains, param_names=None, ax=None, title=None):
     """One trace panel per parameter (one line per chain), titled with R-hat/ESS."""
     from stochpylib.advanced_mcmc.diagnostics import ESS, Rhat
@@ -41,6 +42,7 @@ def trace_plot(chains, param_names=None, ax=None, title=None):
     return fig
 
 
+@_supports_tooltips
 def posterior_plot(samples, param_names=None, hdi_prob=0.94, ref_val=None,
                    point_estimate="mean", ax=None, title=None):
     """Marginal posterior density per parameter, with an HDI band and a point estimate."""
@@ -85,6 +87,7 @@ def posterior_plot(samples, param_names=None, hdi_prob=0.94, ref_val=None,
     return fig
 
 
+@_supports_tooltips
 def pair_plot(samples, names=None, max_points=2000, random_state=None, ax=None, title=None):
     """k-by-k grid: histogram diagonal, scatter below, correlation text above."""
     from stochpylib.viz._common import _scatter_grid
@@ -103,6 +106,7 @@ def pair_plot(samples, names=None, max_points=2000, random_state=None, ax=None, 
     return fig
 
 
+@_supports_tooltips
 def residual_plot(model, residuals=None, kind="fitted", smooth=True, ax=None, title=None):
     """Residuals vs. fitted values (``kind="fitted"``), a QQ-plot of residuals
     (``kind="qq"``), or a scale-location plot (``kind="scale-location"``)."""
@@ -144,6 +148,7 @@ def residual_plot(model, residuals=None, kind="fitted", smooth=True, ax=None, ti
     return fig
 
 
+@_supports_tooltips
 def leverage_plot(X, model_or_residuals, fit_intercept=True, ax=None, title=None):
     """Hat-value leverage vs. internally studentized residuals, with Cook's-distance
     contours at 0.5 and 1."""
@@ -166,6 +171,7 @@ def leverage_plot(X, model_or_residuals, fit_intercept=True, ax=None, title=None
     return fig
 
 
+@_supports_tooltips
 def influence_plot(X, model_or_residuals, fit_intercept=True, n_labels=3, ax=None, title=None):
     """Bubble plot of leverage vs. externally studentized residuals, sized by Cook's D."""
     fig, axes = _get_fig_ax(ax)
@@ -187,6 +193,7 @@ def influence_plot(X, model_or_residuals, fit_intercept=True, n_labels=3, ax=Non
     return fig
 
 
+@_supports_tooltips
 def funnel_plot(effects, std_errors, pooled=None, ax=None, title=None):
     """Meta-analysis funnel plot: effect size vs. standard error, with a pooled estimate,
     pseudo-95% funnel and Egger's regression test for small-study effects/publication bias."""

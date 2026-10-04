@@ -7,39 +7,136 @@ dispatch over all of them; ``CovShrinkage`` covers Ledoit-Wolf/OAS/
 constant-correlation shrinkage toward a structured target.
 """
 
+import copy
 import itertools
 import math
+import warnings
+import zlib
 
 import numpy as np
 from scipy import special
 
 from stochpylib.robust_statistics._base import RobustCovarianceEstimator
 from stochpylib.robust_statistics._common import (
-    _as_2d, _chi2_consistency, _chi2_ppf, _cholesky_psd, _mahalanobis, _mad,
-    _rng, _tau_scale,
+    _as_2d, _chi2_consistency, _chi2_ppf, _cholesky_psd, _EXHAUSTIVE_MAX_SUBSETS, _mahalanobis,
+    _mad, _NESTED_MIN_N, _rng, _tau_scale,
 )
 
 __all__ = ["RobustCovariance", "MCD", "MVE", "OGK", "RobustCorrelation", "CovShrinkage"]
 
 
-class MCD(RobustCovarianceEstimator):
+_FS_CACHE = {}
+_FS_MAX_N = 1000
+_FS_REPS = 150
+
+
+def _finite_sample_factors(est, n, p):
+    """Multipliers ``(raw, reweighted)`` that make the scatter of ``est``'s class unbiased for
+    the identity on standard-normal samples of size ``n``: the inverse of the mean per-coordinate
+    variance over seeded simulations (a calibration constant in the spirit of Pison, Van Aelst &
+    Willems 2002), cached per configuration."""
+    key = (type(est).__name__, n, p, getattr(est, "support_fraction", None),
+           getattr(est, "reweight", None), getattr(est, "scale", None),
+           getattr(est, "beta", None), getattr(est, "n_iter", None))
+    if key not in _FS_CACHE:
+        seed = zlib.crc32(repr(key).encode())
+        rng = _rng(seed)
+        raw_sum = rew_sum = 0.0
+        for r in range(_FS_REPS):
+            clone = copy.copy(est)
+            clone.finite_sample = False
+            if hasattr(clone, "n_trials"):
+                clone.n_trials = min(clone.n_trials, 60)
+            if hasattr(clone, "random_state"):
+                clone.random_state = seed + r
+            clone._fit_core(rng.standard_normal((n, p)))
+            raw_sum += float(np.trace(clone.raw_covariance_)) / p
+            rew_sum += float(np.trace(clone.covariance_)) / p
+        _FS_CACHE[key] = (_FS_REPS / raw_sum, _FS_REPS / rew_sum)
+    return _FS_CACHE[key]
+
+
+class _FiniteSampleMixin:
+    """``fit`` wrapper adding the optional simulation-calibrated finite-sample correction
+    (``finite_sample=True``, applied for ``n <= 1000``; larger samples are asymptotic)."""
+
+    finite_sample = False
+
+    def fit(self, X):
+        X = _as_2d(X)
+        self._fit_core(X)
+        n, p = X.shape
+        if self.finite_sample and n <= _FS_MAX_N:
+            f_raw, f_rew = _finite_sample_factors(self, n, p)
+            self.finite_sample_factors_ = (f_raw, f_rew)
+            self.raw_covariance_ = f_raw * self.raw_covariance_
+            self.covariance_ = (f_rew * self.covariance_ if getattr(self, "reweight", False)
+                                else self.raw_covariance_)
+            self.dist_ = _mahalanobis(X, self.raw_location_, self.raw_covariance_)
+        return self
+
+
+def _mcd_nested_candidates(X, h, n_trials, rng):
+    """Rousseeuw & Van Driessen (1999, sec. 3.3) nested extension for large ``n``: random
+    starts are run on at most five disjoint subsets of a merged subsample (two C-steps each,
+    best ten kept per subset), the survivors are refined on the merged subsample, and the best
+    ten of those are concentrated to convergence on the full data."""
+    n, p = X.shape
+    n_merged = min(n, 1500)
+    k = max(2, min(5, n_merged // 300))
+    merged_idx = rng.choice(n, size=n_merged, replace=False)
+    groups = np.array_split(merged_idx, k)
+    per_group = max(n_trials // k, 2 * (p + 1))
+    stage1 = []
+    for g in groups:
+        Xg = X[g]
+        hg = max(int(math.ceil(len(g) * h / n)), p + 1)
+        scored = []
+        for _ in range(per_group):
+            rows = rng.choice(len(g), size=p + 1, replace=False)
+            loc0, cov0 = _mean_cov(Xg[rows])
+            if not np.all(np.isfinite(cov0)) or np.linalg.matrix_rank(cov0) < p:
+                continue
+            loc, cov, _, det = _mcd_c_steps(Xg, hg, loc0, cov0, max_iter=2)
+            scored.append((det, loc, cov))
+        scored.sort(key=lambda t: t[0])
+        stage1 += scored[:10]
+    Xm = X[merged_idx]
+    hm = max(int(math.ceil(n_merged * h / n)), p + 1)
+    stage2 = []
+    for _, loc, cov in stage1:
+        loc, cov, _, det = _mcd_c_steps(Xm, hm, loc, cov, max_iter=2)
+        stage2.append((det, loc, cov))
+    stage2.sort(key=lambda t: t[0])
+    out = []
+    for _, loc, cov in stage2[:10]:
+        loc, cov, subset, det = _mcd_c_steps(X, h, loc, cov, max_iter=100)
+        out.append((det, loc, cov, subset))
+    return out
+
+
+class MCD(_FiniteSampleMixin, RobustCovarianceEstimator):
     """Minimum Covariance Determinant (Rousseeuw & Van Driessen 1999,
     "FAST-MCD"): the h-subset (``h ~ n/2`` by default) with minimal
     covariance determinant, consistency-corrected and (by default)
-    reweighted.
+    reweighted. Every h-subset is enumerated up to 5000 of them, otherwise FAST-MCD runs
+    (random starts with two C-steps, plus the nested merged-subsample extension for
+    ``n > 600``). ``exact_fit_`` flags a singular raw scatter (more than ``h`` points on a
+    hyperplane, direction in ``exact_fit_hyperplane_``). ``finite_sample=True`` multiplies the
+    scatter by a simulation-calibrated small-sample factor (``n <= 1000``).
     """
 
     def __init__(self, support_fraction=None, n_trials=500, n_keep=10, n_csteps=2,
-                reweight=True, random_state=None):
+                reweight=True, random_state=None, finite_sample=False):
         self.support_fraction = support_fraction
         self.n_trials = int(n_trials)
         self.n_keep = int(n_keep)
         self.n_csteps = int(n_csteps)
         self.reweight = bool(reweight)
         self.random_state = random_state
+        self.finite_sample = bool(finite_sample)
 
-    def fit(self, X):
-        X = _as_2d(X)
+    def _fit_core(self, X):
         n, p = X.shape
         self._X = X
         h = ((n + p + 1) // 2 if self.support_fraction is None
@@ -51,13 +148,16 @@ class MCD(RobustCovarianceEstimator):
 
         total = special.comb(n, h, exact=True) if n >= h else 0
         candidates = []
-        if 0 < total <= 5000:
+        if 0 < total <= _EXHAUSTIVE_MAX_SUBSETS:
             for rows in itertools.combinations(range(n), h):
                 rows = np.array(rows)
                 loc0, cov0 = _mean_cov(X[rows])
                 loc, cov, subset, det = _mcd_c_steps(X, h, loc0, cov0, max_iter=100)
                 candidates.append((det, loc, cov, subset))
             self.exhaustive_ = True
+        elif n > _NESTED_MIN_N:
+            candidates = _mcd_nested_candidates(X, h, self.n_trials, rng)
+            self.exhaustive_ = False
         else:
             starts = []
             for _ in range(self.n_trials):
@@ -81,6 +181,12 @@ class MCD(RobustCovarianceEstimator):
         c = _chi2_consistency(h / n, p)
         self.raw_location_ = raw_loc
         self.raw_covariance_ = c * raw_cov
+        eigval, eigvec = np.linalg.eigh(raw_cov)
+        self.exact_fit_ = bool(eigval[0] <= 1e-10 * max(eigval[-1], 1e-300))
+        self.exact_fit_hyperplane_ = eigvec[:, 0] if self.exact_fit_ else None
+        if self.exact_fit_:
+            warnings.warn("MCD: more than h observations lie on a hyperplane (exact fit); the "
+                          "raw scatter is singular", RuntimeWarning, stacklevel=3)
         self.raw_support_mask_ = np.zeros(n, dtype=bool)
         self.raw_support_mask_[subset] = True
         self.dist_ = _mahalanobis(X, self.raw_location_, self.raw_covariance_)
@@ -135,19 +241,20 @@ def _mcd_c_steps(X, h, loc, cov, max_iter=50):
     return loc, cov, subset, det
 
 
-class MVE(RobustCovarianceEstimator):
+class MVE(_FiniteSampleMixin, RobustCovarianceEstimator):
     """Minimum Volume Ellipsoid (Rousseeuw & Leroy 1987): the (p+1)-point
     subset minimizing the volume of the ellipsoid covering its own h-th
     smallest Mahalanobis distance."""
 
-    def __init__(self, support_fraction=None, n_trials=2000, reweight=True, random_state=None):
+    def __init__(self, support_fraction=None, n_trials=2000, reweight=True, random_state=None,
+                finite_sample=False):
         self.support_fraction = support_fraction
         self.n_trials = int(n_trials)
         self.reweight = bool(reweight)
         self.random_state = random_state
+        self.finite_sample = bool(finite_sample)
 
-    def fit(self, X):
-        X = _as_2d(X)
+    def _fit_core(self, X):
         n, p = X.shape
         self._X = X
         h = ((n + p + 1) // 2 if self.support_fraction is None
@@ -156,7 +263,7 @@ class MVE(RobustCovarianceEstimator):
         rng = _rng(self.random_state)
 
         total = special.comb(n, p + 1, exact=True) if n >= p + 1 else 0
-        if 0 < total <= 5000:
+        if 0 < total <= _EXHAUSTIVE_MAX_SUBSETS:
             subsets = np.array(list(itertools.combinations(range(n), p + 1)))
             self.exhaustive_ = True
         else:
@@ -211,18 +318,19 @@ class MVE(RobustCovarianceEstimator):
         return self
 
 
-class OGK(RobustCovarianceEstimator):
+class OGK(_FiniteSampleMixin, RobustCovarianceEstimator):
     """Orthogonalized Gnanadesikan-Kettenring covariance (Maronna & Zamar
     2002): pairwise robust covariances via a univariate robust scale of
     sums/differences, orthogonalized and iterated."""
 
-    def __init__(self, scale="tau", n_iter=2, reweight=True, beta=0.9):
+    def __init__(self, scale="tau", n_iter=2, reweight=True, beta=0.9, finite_sample=False):
         if scale not in ("tau", "qn", "mad"):
             raise ValueError("scale must be 'tau', 'qn', or 'mad'")
         self.scale = scale
         self.n_iter = int(n_iter)
         self.reweight = bool(reweight)
         self.beta = float(beta)
+        self.finite_sample = bool(finite_sample)
 
     def _loc_scale(self, v):
         if self.scale == "tau":
@@ -266,8 +374,7 @@ class OGK(RobustCovarianceEstimator):
         cov = M @ np.diag(s_z ** 2) @ M.T
         return loc, cov, M, Z - m_z
 
-    def fit(self, X):
-        X = _as_2d(X)
+    def _fit_core(self, X):
         n, p = X.shape
         self._X = X
         loc, cov, M, Zc = self._one_pass(X)

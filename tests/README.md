@@ -48,7 +48,10 @@ ship inside the wheel — `development/Probleme.md` [3]).
     models underneath them, and `utils.fit`/`goodness_of_fit`/`ecdf`/
     `outlier_detection`/`set_seed`/`to_json`/`ParallelSimulation` exercised across
     several modules.
-  - **Import-discipline guards**: no `stochpylib/**/*.py` file imports `scipy.stats`;
+  - **Import-discipline guards**: no `stochpylib/**/*.py` file imports `scipy.stats` or `scipy.spatial`;
+    no `# ----` section banners; the autodiff engine imports only numpy/`scipy.special`; the private
+    infrastructure (`_rng`, `_parallel`, `_autodiff`, `_neighbors`) never imports a public module at
+    module level;
     `matplotlib` is imported only inside `stochpylib/viz/_mpl.py` function bodies;
     pandas/torch/jax/jaxlib/numba/cupy only inside `stochpylib/utils/_backends.py`
     function bodies; `np.random.default_rng`/`.seed`/`RandomState(` with a
@@ -56,7 +59,9 @@ ship inside the wheel — `development/Probleme.md` [3]).
     CLI demo/self-check suites and `utils/random.py`'s own `numpy_global=` path).
 - `tests/docs/tests.py` — the documentation-consistency suite: every number the
   docs claim (test counts, versions, spec-name tables, links, checklist
-  progress) is recomputed from reality; a drifted doc fails the suite.
+  progress, the Probleme badge, a CHANGELOG phase per version, a README per folder, the CI
+  Python matrix vs the classifiers, every CI job gating the stats badge, no deferral language in
+  "Known limitations") is recomputed from reality; a drifted doc fails the suite.
 - `tests/cli/tests.py` — the `spl` CLI suite: PyPI awareness (`--version`,
   `--list`), `spl update` (validation, dry-run, prompts, editable refusal),
   `spl info`/`show`/`demo`/`cite` — all with **mocked PyPI responses and mocked
@@ -69,7 +74,7 @@ pytest tests/ -v
 ```
 
 The package also ships an embedded smoke suite runnable from any pip install:
-`spl --test` (291 checks), which includes the per-module conformance and
+`spl --test` (297 checks), which includes the per-module conformance and
 cross-module spot checks. The live pass count lives only in the root README
 badge — deliberately no second copy here to go stale.
 
@@ -81,3 +86,9 @@ out of the main `pytest tests/` run (and out of the docs suite's skip count), an
 torch/jax/numba interop, run only by the `utils-optional` CI job; `tests/utils/_workers.py`
 holds the picklable module-level functions the `backend="process"` test cases need (a
 closure or lambda can never be pickled).
+
+## Fast local loop
+
+Long statistical tests carry `@pytest.mark.slow`; `pytest tests/ -m "not slow"` skips them for a
+quick local loop. CI always runs everything. The dev sandbox cannot run `pytest tests/` as one
+process (about 4 GB RAM): run 1-3 modules per invocation instead.

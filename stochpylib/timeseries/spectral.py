@@ -123,11 +123,13 @@ def CWTTransform(x, scales=None, fs=1.0, wavelet="morlet", omega0=6.0):
     """Continuous wavelet transform (Morlet default).
 
     Returns ``(scales, coefficients)`` where ``coefficients`` has shape
-    ``(len(scales), len(x))``; use ``np.abs`` for the scaleogram.
+    ``(len(scales), len(x))``; use ``np.abs`` for the scaleogram. ``scales`` are in *samples* (a scale
+    ``s`` corresponds to ``s / fs`` time units, Fourier period ``~ 1.03 s / fs``); the default is 24
+    geometric scales from 2 samples to ``len(x) / 8``, whatever ``fs``.
     """
     x = as_1d(x)
     if scales is None:
-        scales = np.geomspace(2.0 / fs, len(x) / 8.0, 24)
+        scales = np.geomspace(2.0, len(x) / 8.0, 24)
     scales = np.asarray(scales, dtype=float)
 
     def morlet(scale):

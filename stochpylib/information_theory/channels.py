@@ -12,18 +12,46 @@ __all__ = [
 ]
 
 
-class ChannelCapacity:
-    """Channel capacity for standard discrete memoryless channels.
+def _blahut_arimoto(P, tol=1e-12, max_iter=100_000):
+    """Capacity (bits) and optimal input law of a discrete memoryless channel ``P[x, y] = p(y|x)``
+    by the Blahut-Arimoto iteration (the duality gap ``max_x D(P_x || q) - sum_x r_x D(P_x || q)``
+    bounds the error and stops the loop)."""
+    P = np.asarray(P, dtype=float)
+    if P.ndim != 2 or np.any(P < 0) or not np.allclose(P.sum(axis=1), 1.0, atol=1e-8):
+        raise ValueError("channel_matrix must be a row-stochastic (inputs x outputs) matrix")
+    n_in = P.shape[0]
+    r = np.full(n_in, 1.0 / n_in)
+    logP = np.where(P > 0, np.log2(np.maximum(P, 1e-300)), 0.0)
+    cap = 0.0
+    for _ in range(max_iter):
+        q = r @ P
+        d = np.sum(P * (logP - np.log2(np.maximum(q, 1e-300))[None, :]), axis=1)
+        lower = float(r @ d)
+        upper = float(np.max(d))
+        cap = lower
+        if upper - lower < tol:
+            break
+        r = r * np.exp2(d)
+        r /= r.sum()
+    return cap, r
 
-    Supports binary symmetric channel (BSC), binary erasure channel (BEC),
-    and Z-channel with closed forms.
+
+class ChannelCapacity:
+    """Capacity of a discrete memoryless channel.
+
+    ``channel_type`` ``"BSC"`` (``crossover_prob``) and ``"BEC"`` (``erasure_prob``) use their closed
+    forms; ``"Z"`` (``crossover_prob`` = P(1 -> 0), input 0 is received intact) uses
+    ``log2(1 + (1 - p) p^(p / (1 - p)))``; ``"matrix"`` takes any row-stochastic
+    ``channel_matrix[x, y] = p(y | x)`` and runs Blahut-Arimoto. ``input_distribution_`` holds the
+    capacity-achieving input law for the matrix and Z channels.
     """
 
     def __init__(self, channel_type="BSC", crossover_prob=None,
-                 erasure_prob=None):
+                 erasure_prob=None, channel_matrix=None):
         self.channel_type = channel_type.upper()
         self.p = float(crossover_prob) if crossover_prob is not None else None
         self.e = float(erasure_prob) if erasure_prob is not None else None
+        self.channel_matrix = None if channel_matrix is None else np.asarray(channel_matrix, float)
 
     def fit(self):
         if self.channel_type == "BSC":
@@ -36,31 +64,29 @@ class ChannelCapacity:
             self.capacity_ = 1.0 - e
         elif self.channel_type == "Z":
             p = self.p
-            from scipy import optimize
-            def neg_cap(log_alpha):
-                a = np.exp(log_alpha)
-                q0 = 1 / (1 + a)
-                q1 = a / (1 + a)
-                out_0 = q0 * (1 - p)
-                out_1 = q0 * p + q1
-                total = out_0 + out_1
-                if total <= 0:
-                    return 0.0
-                h_out = -out_0 * np.log2(max(out_0 / total, 1e-300)) \
-                    - out_1 * np.log2(max(out_1 / total, 1e-300))
-                return -(h_out - max(q0 * np.log2(max(1/(q0+q1*0+1e-300),1e-300)), 0))
-            res = optimize.minimize_scalar(neg_cap, bounds=(-20, 20),
-                                           method="bounded")
-            self.capacity_ = -res.fun
+            if not 0.0 <= p < 1.0:
+                raise ValueError("crossover_prob must be in [0, 1) for the Z channel")
+            self.capacity_ = 1.0 if p == 0.0 else float(np.log2(1.0 + (1.0 - p) * p ** (p / (1.0 - p))))
+            q1 = 1.0 / ((1.0 - p) * (1.0 + 2.0 ** (_h2(p) / (1.0 - p))))
+            self.input_distribution_ = np.array([1.0 - q1, q1])
+        elif self.channel_type == "MATRIX":
+            if self.channel_matrix is None:
+                raise ValueError("channel_type='matrix' needs channel_matrix=")
+            self.capacity_, self.input_distribution_ = _blahut_arimoto(self.channel_matrix)
         else:
             raise ValueError(f"unsupported channel type {self.channel_type!r}")
-        self.capacity_ = min(max(self.capacity_, 0.0), 1.0)
+        self.capacity_ = max(self.capacity_, 0.0)
         self.result_ = self.capacity_
         return self
 
     @classmethod
     def compute(cls, channel_type="BSC", **kw):
         return cls(channel_type=channel_type, **kw).fit().result_
+
+
+def _h2(p):
+    p = float(p)
+    return 0.0 if p in (0.0, 1.0) else -p * np.log2(p) - (1 - p) * np.log2(1 - p)
 
 
 class InformationGain:
@@ -98,42 +124,94 @@ def _embed_series(series, lag=1, dim=2):
 
 
 class TransferEntropy:
-    """Transfer entropy TE_{X->Y}(lag) measuring directed information flow.
+    """Transfer entropy ``TE_{X->Y}(lag) = I(Y_{t+lag}; X_t | Y_t)``: the reduction in uncertainty
+    about the future of ``Y`` given its past that is attributable to the past of ``X``.
 
-    TE_{X→Y} = I(Y_{t+1}; X_t | Y_t) — the reduction in uncertainty about
-    the future of Y given its past, attributable to X's past.
-
-    Uses discretisation into equal-frequency bins.
+    ``method="binned"`` discretises with ``n_bins`` bins -- ``binning="equal_width"`` (default) or
+    ``"equal_frequency"`` (quantile edges) -- and uses the plug-in conditional mutual information;
+    ``method="ksg"`` is the Frenzel-Pompe (2007) k-nearest-neighbour estimator (Chebyshev metric,
+    ``k`` neighbours) with no discretisation. With ``n_shuffles > 0`` the source is permuted that
+    many times: ``bias_`` is the mean surrogate value, ``raw_`` the uncorrected estimate,
+    ``result_ = raw_ - bias_`` and ``pvalue_`` the permutation p-value of ``raw_``.
     """
 
-    def __init__(self, lag=1, n_bins=8):
+    def __init__(self, lag=1, n_bins=8, method="binned", k=4, binning="equal_width",
+                 n_shuffles=0, random_state=None):
+        if method not in ("binned", "ksg"):
+            raise ValueError("method must be 'binned' or 'ksg'")
+        if binning not in ("equal_width", "equal_frequency"):
+            raise ValueError("binning must be 'equal_width' or 'equal_frequency'")
         self.lag = int(lag)
         self.n_bins = int(n_bins)
+        self.method = method
+        self.k = int(k)
+        self.binning = binning
+        self.n_shuffles = int(n_shuffles)
+        self.random_state = random_state
+
+    def _discretise(self, v):
+        if self.binning == "equal_frequency":
+            edges = np.quantile(v, np.linspace(0.0, 1.0, self.n_bins + 1))
+        else:
+            edges = np.histogram_bin_edges(v, bins=self.n_bins)
+        return np.clip(np.searchsorted(edges[1:-1], v, side="right"), 0, self.n_bins - 1)
+
+    def _estimate(self, x_past, y_now, y_past, discrete):
+        if discrete:
+            return ConditionalMutualInfoLite().fit(x_past, y_now, y_past)
+        return _ksg_cmi(x_past, y_now, y_past, self.k)
 
     def fit(self, x, y):
+        from stochpylib._rng import as_generator
         x_s = np.asarray(x, dtype=float).ravel()
         y_s = np.asarray(y, dtype=float).ravel()
         L = self.lag
         n = len(x_s) - L
         if n <= 0:
             raise ValueError("series too short")
-
-        xe = np.histogram_bin_edges(x_s, bins=self.n_bins)
-        ye = np.histogram_bin_edges(y_s, bins=self.n_bins)
-        xd = np.clip(np.searchsorted(xe[1:], x_s[:n]), 0, self.n_bins - 1)
-        yd_now = np.clip(np.searchsorted(ye[1:], y_s[L:]), 0, self.n_bins - 1)
-        yd_past = np.clip(np.searchsorted(ye[1:], y_s[:n]), 0, self.n_bins - 1)
-
-        # TE = I(Y_{t+1}; X_t | Y_t) = H(Y_{t+1}|Y_t) - H(Y_{t+1}|Y_t,X_t), via conditional mutual
-        # information.
-        cmi = ConditionalMutualInfoLite()
-        te_val = cmi.fit(xd, yd_now, yd_past)
-        self.result_ = max(te_val, 0.0)
+        discrete = self.method == "binned"
+        if discrete:
+            xd, yd = self._discretise(x_s), self._discretise(y_s)
+            x_past, y_now, y_past = xd[:n], yd[L:], yd[:n]
+        else:
+            x_past, y_now, y_past = x_s[:n], y_s[L:], y_s[:n]
+        raw = float(self._estimate(x_past, y_now, y_past, discrete))
+        self.raw_ = raw
+        if self.n_shuffles > 0:
+            rng = as_generator(self.random_state)
+            sur = np.array([self._estimate(x_past[rng.permutation(n)], y_now, y_past, discrete)
+                            for _ in range(self.n_shuffles)])
+            self.surrogates_ = sur
+            self.bias_ = float(sur.mean())
+            self.pvalue_ = float((1 + np.sum(sur >= raw)) / (self.n_shuffles + 1))
+            self.result_ = raw - self.bias_
+        else:
+            self.bias_ = 0.0
+            self.pvalue_ = None
+            self.result_ = max(raw, 0.0) if discrete else raw
         return self
 
     @classmethod
-    def compute(cls, x, y, lag=1, n_bins=8):
-        return cls(lag=lag, n_bins=n_bins).fit(x, y).result_
+    def compute(cls, x, y, lag=1, n_bins=8, **kw):
+        return cls(lag=lag, n_bins=n_bins, **kw).fit(x, y).result_
+
+
+def _ksg_cmi(x, y, z, k):
+    """Frenzel-Pompe k-NN estimate (bits) of ``I(X; Y | Z)`` with the Chebyshev metric."""
+    from scipy import special
+
+    from stochpylib import _neighbors
+
+    X, Y, Z = (np.asarray(v, dtype=float).reshape(len(v), -1) for v in (x, y, z))
+    joint = np.hstack([X, Y, Z])
+    eps, _ = _neighbors.knn(joint, k, metric="chebyshev")
+    r = eps[:, -1]
+    n_xz = _neighbors.count_within(np.hstack([X, Z]), r, metric="chebyshev")
+    n_yz = _neighbors.count_within(np.hstack([Y, Z]), r, metric="chebyshev")
+    n_z = _neighbors.count_within(Z, r, metric="chebyshev")
+    nats = special.digamma(k) - np.mean(special.digamma(n_xz + 1) + special.digamma(n_yz + 1)
+                                        - special.digamma(n_z + 1))
+    return float(nats / np.log(2.0))
 
 
 class ConditionalMutualInfoLite:
@@ -169,42 +247,52 @@ class ConditionalMutualInfoLite:
 
 
 class DirectedInformation:
-    """Directed information I(X^n -> Y^n) with causal conditioning.
-
-    Sum over t of I(Y_t; X^t | Y^{t-1}), computed on discretised series.
-    For two-series data this reduces to cumulative transfer entropy.
+    """Directed information (Massey 1990) ``I(X^n -> Y^n) = sum_t I(X^t; Y_t | Y^{t-1})`` on
+    discretised series, with a finite memory of ``lag`` samples:
+    ``I(X_{t-lag+1..t}; Y_t | Y_{t-lag..t-1})`` pooled over ``t`` under stationarity, so the
+    instantaneous coupling ``X_t -> Y_t`` is included (use :class:`TransferEntropy` for strictly
+    lagged flow). ``result_`` is the per-sample rate in bits (Miller-Madow bias-corrected and floored
+    at 0 when ``bias_correction``), ``total_`` the rate times the number of terms.
     """
 
-    def __init__(self, lag=1, n_bins=4):
+    def __init__(self, lag=1, n_bins=4, bias_correction=True):
         self.lag = int(lag)
         self.n_bins = int(n_bins)
+        self.bias_correction = bool(bias_correction)
+
+    def _bins(self, v):
+        edges = np.quantile(v, np.linspace(0.0, 1.0, self.n_bins + 1))
+        return np.clip(np.searchsorted(edges[1:-1], v, side="right"), 0, self.n_bins - 1)
+
+    @staticmethod
+    def _code(cols):
+        _, inv = np.unique(np.column_stack(cols), axis=0, return_inverse=True)
+        return inv.ravel()
 
     def fit(self, x, y):
-        x_s = np.asarray(x, dtype=float).ravel()
-        y_s = np.asarray(y, dtype=float).ravel()
+        xs = self._bins(np.asarray(x, dtype=float).ravel())
+        ys = self._bins(np.asarray(y, dtype=float).ravel())
         L = max(self.lag, 1)
-        n = len(x_s)
-        total_di = 0.0
-        for t in range(L, min(n - 1, 200)):       # cap for performance
-            x_past = x_s[max(0, t - L):t]
-            y_past = y_s[max(0, t - L):t]
-            y_now = y_s[t]
-            x_now = x_s[t]
-
-            # I(Y_t; X_t | Y_past) — simplified single-lag version
-            cmi_lite = ConditionalMutualInfoLite()
-            xe = np.digitize([x_now], np.histogram_bin_edges(
-                x_s, bins=self.n_bins))[0]
-            ye = np.digitize([y_now], np.histogram_bin_edges(
-                y_s, bins=self.n_bins))[0]
-            yp = [np.digitize([v], np.histogram_bin_edges(
-                y_s, bins=self.n_bins))[0] for v in y_past]
-
-            mi_step = cmi_lite.fit(np.array([xe] * len(yp)),
-                                   np.array([ye] * len(yp)),
-                                   np.array(yp))
-            total_di += mi_step
-        self.result_ = max(total_di, 0.0)
+        n = len(xs)
+        if n <= L + 2:
+            raise ValueError("series too short")
+        t = np.arange(L, n)
+        x_win = self._code([xs[t - j] for j in range(L)])
+        y_past = self._code([ys[t - 1 - j] for j in range(L)])
+        y_now = ys[t]
+        cmi = ConditionalMutualInfoLite()
+        raw = cmi.fit(x_win, y_now, y_past)
+        if self.bias_correction:
+            m = len(t)
+            corr = 0.0
+            for z in np.unique(y_past):
+                sel = y_past == z
+                kx = len(np.unique(x_win[sel]))
+                ky = len(np.unique(y_now[sel]))
+                corr += (kx - 1) * (ky - 1) / (2.0 * m * np.log(2.0))
+            raw = max(raw - corr, 0.0)
+        self.result_ = float(raw)
+        self.total_ = float(raw * len(t))
         return self
 
     @classmethod

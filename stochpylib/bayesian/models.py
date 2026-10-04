@@ -405,10 +405,27 @@ class HierarchicalModel:
     raw observations, unknown shared ``sigma^2``): adds a conjugate ``sigma^2`` Gibbs step.
     ``tau_prior``: ``"half_cauchy"`` (default, slice-sampled), ``"inv_gamma"`` (conjugate
     Gibbs), or ``"fixed"`` (``tau=`` kwarg, no tau sampling).
+
+    ``likelihood="poisson"`` (counts, ``theta_j`` on the log-rate scale) or ``"binomial"`` (successes
+    out of ``n_trials=``, ``theta_j`` on the logit scale) keep the same group hierarchy but sample
+    ``(mu, log tau, z)`` (non-centred, ``theta_j = mu + tau z_j``) with NUTS and native autodiff;
+    ``groups=`` is required. ``levels=3`` (normal likelihood, raw data with ``groups=`` and
+    ``parent=`` mapping each group to a super-group) adds a level ``phi_g ~ N(mu, kappa^2)``,
+    ``theta_j ~ N(phi_g(j), tau^2)`` with conjugate Gibbs steps for every mean and variance
+    (``tau_prior="fixed"`` keeps ``tau`` at ``tau=``).
     """
 
     def __init__(self, mu0=0.0, tau_mu=100.0, tau_prior="half_cauchy", tau_scale=5.0,
-                 sigma_prior=(1e-2, 1e-2), n_samples=4000, n_warmup=1000, random_state=None):
+                 sigma_prior=(1e-2, 1e-2), n_samples=4000, n_warmup=1000, random_state=None,
+                 likelihood="normal", levels=2):
+        if likelihood not in ("normal", "poisson", "binomial"):
+            raise ValueError("likelihood must be 'normal', 'poisson' or 'binomial'")
+        if levels not in (2, 3):
+            raise ValueError("levels must be 2 or 3")
+        if levels == 3 and likelihood != "normal":
+            raise ValueError("levels=3 is available for the normal likelihood")
+        self.likelihood = likelihood
+        self.levels = int(levels)
         self.mu0 = float(mu0)
         self.tau_mu = float(tau_mu)
         self.tau_prior = tau_prior
@@ -418,8 +435,131 @@ class HierarchicalModel:
         self.n_warmup = int(n_warmup)
         self.random_state = random_state
 
-    def fit(self, y, sigma=None, groups=None, tau=None, tau_a0=1e-2, tau_b0=1e-2):
+    def _fit_glm(self, y, groups, n_trials, tau):
+        from stochpylib.advanced_mcmc import NoUTurnSampler
+        if groups is None:
+            raise ValueError("the poisson/binomial hierarchy needs groups=")
+        y = _as_1d(y, "y")
+        groups = np.asarray(groups)
+        uniq = np.unique(groups)
+        J = len(uniq)
+        gi = np.searchsorted(uniq, groups)
+        binom = self.likelihood == "binomial"
+        if binom:
+            if n_trials is None:
+                raise ValueError("binomial likelihood needs n_trials=")
+            trials = np.broadcast_to(np.asarray(n_trials, dtype=float), y.shape).copy()
+        fixed_tau = tau if self.tau_prior == "fixed" else None
+        onehot = np.zeros((len(y), J))
+        onehot[np.arange(len(y)), gi] = 1.0
+
+        def log_post(w):
+            mu, log_tau, z = w[0], w[1], w[2:]
+            t = np.exp(log_tau) if fixed_tau is None else fixed_tau
+            theta = mu + t * z
+            eta = onehot @ theta
+            if binom:
+                ll = (y * eta - trials * np.logaddexp(0.0, eta)).sum()
+            else:
+                ll = (y * eta - np.exp(eta)).sum()
+            lp = -0.5 * (z * z).sum() - 0.5 * (mu - self.mu0) ** 2 / self.tau_mu ** 2
+            if fixed_tau is None:
+                lp = lp - np.log(self.tau_scale ** 2 + t * t) + log_tau
+            return ll + lp
+
+        w0 = np.zeros(J + 2)
+        w0[1] = np.log(max(tau if tau is not None else 0.5, 1e-3))
+        nuts = NoUTurnSampler(log_post, n_samples=self.n_samples, n_warmup=self.n_warmup)
+        nuts.sample(w0, random_state=self.random_state)
+        draws = nuts.get_samples()
+        mu = draws[:, 0]
+        tau_s = np.exp(draws[:, 1]) if fixed_tau is None else np.full(len(draws), float(fixed_tau))
+        theta = mu[:, None] + tau_s[:, None] * draws[:, 2:]
+        self.theta_samples_, self.mu_samples_, self.tau_samples_ = theta, mu, tau_s
+        self.sigma_samples_ = None
+        self.theta_mean_ = theta.mean(axis=0)
+        self.theta_std_ = theta.std(axis=0, ddof=1)
+        self.mu_mean_ = float(mu.mean())
+        self.tau_mean_ = float(tau_s.mean())
+        self.groups_ = uniq
+        self.shrinkage_ = None
+        self.divergences_ = int(getattr(nuts, "divergences_", 0))
+        self._group_of_, self._y_, self._mode_b_ = gi, y, True
+        self._trials_ = trials if binom else None
+        return self
+
+    def _fit_three_level(self, y, groups, parent, tau, tau_a0, tau_b0):
+        rng = _rng(self.random_state)
+        if groups is None or parent is None:
+            raise ValueError("levels=3 needs groups= (observation -> group) and parent= "
+                             "(group -> super-group)")
+        y = _as_1d(y, "y")
+        uniq = np.unique(groups)
+        J = len(uniq)
+        gi = np.searchsorted(uniq, np.asarray(groups))
+        parent = np.asarray(parent)
+        if len(parent) != J:
+            raise ValueError("parent must have one entry per group")
+        up = np.unique(parent)
+        G = len(up)
+        pi = np.searchsorted(up, parent)
+        counts = np.bincount(gi, minlength=J).astype(float)
+        sums = np.bincount(gi, weights=y, minlength=J)
+        gcounts = np.bincount(pi, minlength=G).astype(float)
+        fixed_tau = tau if self.tau_prior == "fixed" else None
+        theta = sums / counts
+        phi = np.array([theta[pi == g].mean() for g in range(G)])
+        mu = float(phi.mean())
+        tau_v = float(fixed_tau) if fixed_tau is not None else float(np.std(theta - phi[pi])) + 1e-3
+        kappa = float(np.std(phi)) + 1e-3
+        sigma2 = float(np.var(y)) + 1e-3
+        a0s, b0s = self.sigma_prior
+        n_total = self.n_warmup + self.n_samples
+        hist = {k: [] for k in ("theta", "phi", "mu", "tau", "kappa", "sigma2")}
+        for it in range(n_total):
+            prec = counts / sigma2 + 1.0 / tau_v ** 2
+            theta = (sums / sigma2 + phi[pi] / tau_v ** 2) / prec + rng.standard_normal(J) / np.sqrt(prec)
+            tsum = np.bincount(pi, weights=theta, minlength=G)
+            precp = gcounts / tau_v ** 2 + 1.0 / kappa ** 2
+            phi = (tsum / tau_v ** 2 + mu / kappa ** 2) / precp + rng.standard_normal(G) / np.sqrt(precp)
+            precm = G / kappa ** 2 + 1.0 / self.tau_mu ** 2
+            mu = ((phi.sum() / kappa ** 2 + self.mu0 / self.tau_mu ** 2) / precm
+                  + rng.standard_normal() / np.sqrt(precm))
+            if fixed_tau is None:
+                tau_v = float(np.sqrt((tau_b0 + 0.5 * np.sum((theta - phi[pi]) ** 2))
+                                      / rng.gamma(tau_a0 + J / 2.0, 1.0)))
+            kappa = float(np.sqrt((tau_b0 + 0.5 * np.sum((phi - mu) ** 2))
+                                  / rng.gamma(tau_a0 + G / 2.0, 1.0)))
+            sigma2 = float((b0s + 0.5 * np.sum((y - theta[gi]) ** 2))
+                           / rng.gamma(a0s + len(y) / 2.0, 1.0))
+            if it >= self.n_warmup:
+                for key, val in (("theta", theta), ("phi", phi), ("mu", mu), ("tau", tau_v),
+                                 ("kappa", kappa), ("sigma2", sigma2)):
+                    hist[key].append(np.copy(val))
+        self.theta_samples_ = np.array(hist["theta"])
+        self.phi_samples_ = np.array(hist["phi"])
+        self.mu_samples_ = np.array(hist["mu"])
+        self.tau_samples_ = np.array(hist["tau"])
+        self.kappa_samples_ = np.array(hist["kappa"])
+        self.sigma_samples_ = np.array(hist["sigma2"])
+        self.theta_mean_ = self.theta_samples_.mean(axis=0)
+        self.theta_std_ = self.theta_samples_.std(axis=0, ddof=1)
+        self.mu_mean_ = float(self.mu_samples_.mean())
+        self.tau_mean_ = float(self.tau_samples_.mean())
+        self.groups_ = uniq
+        self.parent_ = pi
+        eff = self.sigma_samples_.mean() / counts
+        self.shrinkage_ = eff / (eff + self.tau_mean_ ** 2)
+        self._group_of_, self._y_, self._mode_b_ = gi, y, True
+        return self
+
+    def fit(self, y, sigma=None, groups=None, tau=None, tau_a0=1e-2, tau_b0=1e-2,
+            n_trials=None, parent=None):
         from stochpylib.bayesian._common import _slice_step_1d
+        if self.likelihood != "normal":
+            return self._fit_glm(y, groups, n_trials, tau)
+        if self.levels == 3:
+            return self._fit_three_level(y, groups, parent, tau, tau_a0, tau_b0)
         rng = _rng(self.random_state)
 
         if groups is None:
@@ -510,6 +650,7 @@ class HierarchicalModel:
         self.tau_mean_ = float(tau_hist.mean())
         self.groups_ = np.unique(groups) if groups is not None else None
         self._group_of_, self._y_, self._mode_b_ = group_of, y, mode_b
+        self._sigma_known_ = None if mode_b else sigma
         if mode_b:
             eff_sigma2 = np.array([self.sigma_samples_.mean() / c for c in counts])
         else:
@@ -546,25 +687,60 @@ class HierarchicalModel:
         return float(self.mu_mean_)
 
     def pointwise_log_lik(self):
+        theta = self.theta_samples_[:, self._group_of_]
+        if self.likelihood == "poisson":
+            return self._y_[None, :] * theta - np.exp(theta) - special.gammaln(self._y_[None, :] + 1.0)
+        if self.likelihood == "binomial":
+            y, nt = self._y_[None, :], self._trials_[None, :]
+            return (special.gammaln(nt + 1.0) - special.gammaln(y + 1.0) - special.gammaln(nt - y + 1.0)
+                    + y * theta - nt * np.logaddexp(0.0, theta))
         if self._mode_b_:
             sig2 = self.sigma_samples_[:, None]
-            resid = self._y_[None, :] - self.theta_samples_[:, self._group_of_]
+            resid = self._y_[None, :] - theta
             return -0.5 * np.log(2 * np.pi * sig2) - 0.5 * resid ** 2 / sig2
-        raise NotImplementedError("pointwise_log_lik requires mode B (groups= and unknown sigma)")
+        sig2 = self._sigma_known_[None, :] ** 2
+        resid = self._y_[None, :] - theta
+        return -0.5 * np.log(2 * np.pi * sig2) - 0.5 * resid ** 2 / sig2
 
     def __repr__(self):
         return f"HierarchicalModel(J={self.theta_samples_.shape[1] if hasattr(self, 'theta_samples_') else '?'})"
 
 
+_DISCRETE_FAMILIES = {
+    # name: (posterior draw of the per-feature parameter given sum(x) s and count n,
+    #        per-feature log-likelihood, sampler, ordering key used to relabel components)
+    "poisson": (lambda s, n, rng: rng.gamma(1.0 + s, 1.0 / (1.0 + n)),
+                lambda x, th: x * np.log(th) - th - special.gammaln(x + 1.0),
+                lambda th, rng: rng.poisson(th)),
+    "bernoulli": (lambda s, n, rng: rng.beta(1.0 + s, 1.0 + n - s),
+                  lambda x, th: x * np.log(th) + (1.0 - x) * np.log1p(-th),
+                  lambda th, rng: (rng.random(th.shape) < th).astype(int)),
+    "exponential": (lambda s, n, rng: rng.gamma(1.0 + n, 1.0 / (1.0 + s)),
+                    lambda x, th: np.log(th) - th * x,
+                    lambda th, rng: rng.exponential(1.0 / th)),
+}
+
+
+def _draw_labels(p, rng):
+    """Vectorised categorical draw per row of the (n, K) responsibility matrix."""
+    u = rng.random(len(p))
+    return np.minimum((np.cumsum(p, axis=1) > u[:, None]).argmax(axis=1), p.shape[1] - 1)
+
+
 class MixtureModel:
-    """Bayesian finite mixture model fit by collapsed-conditional Gibbs sampling.
-    ``family="gaussian"``: Normal-Inverse-(Chi-squared/Wishart) base measure (1-D uses the
-    NIG conjugate path, multi-D the NIW path); ``family="poisson"``: Gamma-Poisson
-    (1-D counts only). ``relabel="order"`` sorts components by their mean's first
+    """Bayesian finite mixture model fit by Gibbs sampling (component parameters and labels
+    alternate; the label step is vectorised). ``family="gaussian"``: Normal-Inverse-(Chi-squared/
+    Wishart) base measure (1-D uses the NIG conjugate path, multi-D the NIW path);
+    ``"poisson"``, ``"bernoulli"`` and ``"exponential"``: independent features per component with
+    a Gamma / Beta / Gamma prior on each rate or probability (1-D or ``(n, d)`` data;
+    ``means_`` holds the rate/probability, shape ``(K,)`` for 1-D data else ``(K, d)``). An unknown
+    ``family`` raises ``ValueError``. ``relabel="order"`` sorts components by their mean's first
     coordinate each draw (a documented mitigation of label switching)."""
 
     def __init__(self, n_components, family="gaussian", alpha=1.0, n_samples=2000,
                  n_warmup=500, random_state=None, relabel="order"):
+        if family != "gaussian" and family not in _DISCRETE_FAMILIES:
+            raise ValueError("family must be 'gaussian', 'poisson', 'bernoulli' or 'exponential'")
         self.n_components = int(n_components)
         self.family = family
         self.alpha = float(alpha)
@@ -573,53 +749,67 @@ class MixtureModel:
         self.random_state = random_state
         self.relabel = relabel
 
+    def _fit_discrete(self, X, rng):
+        draw, loglik, _ = _DISCRETE_FAMILIES[self.family]
+        K = self.n_components
+        one_d = np.ndim(X) == 1
+        x = np.asarray(X, dtype=float)
+        x = x[:, None] if one_d else _as_2d(x, "X")
+        n, d = x.shape
+        labels = _rng(0).integers(0, K, size=n) if K > 1 else np.zeros(n, dtype=int)
+        weight_hist = np.empty((self.n_samples, K))
+        param_hist = np.empty((self.n_samples, K, d))
+        ll_hist = np.empty((self.n_samples, n))
+        for it in range(self.n_warmup + self.n_samples):
+            counts = np.bincount(labels, minlength=K)
+            pi = rng.dirichlet(self.alpha / K + counts)
+            theta = np.empty((K, d))
+            for k in range(K):
+                sel = labels == k
+                theta[k] = draw(x[sel].sum(axis=0), int(sel.sum()), rng)
+            theta = np.clip(theta, 1e-300, None) if self.family != "bernoulli" else \
+                np.clip(theta, 1e-12, 1.0 - 1e-12)
+            log_p = np.log(np.clip(pi, 1e-300, None))[None, :] + np.stack(
+                [loglik(x, theta[k][None, :]).sum(axis=1) for k in range(K)], axis=1)
+            mx = log_p.max(axis=1, keepdims=True)
+            p = np.exp(log_p - mx)
+            norm = p.sum(axis=1, keepdims=True)
+            labels = _draw_labels(p / norm, rng)
+            if it >= self.n_warmup:
+                k_idx = it - self.n_warmup
+                order = np.argsort(theta[:, 0]) if self.relabel == "order" else np.arange(K)
+                weight_hist[k_idx] = pi[order]
+                param_hist[k_idx] = theta[order]
+                ll_hist[k_idx] = (mx + np.log(norm))[:, 0]
+        squeeze = (lambda a: a[..., 0]) if one_d else (lambda a: a)
+        self.weights_ = weight_hist.mean(axis=0)
+        self.means_ = squeeze(param_hist.mean(axis=0))
+        self.covariances_ = None
+        self.weight_samples_ = weight_hist
+        self.mean_samples_ = squeeze(param_hist)
+        self.pointwise_log_lik_ = ll_hist
+        self.log_lik_samples_ = ll_hist.sum(axis=1)
+        self.labels_ = labels
+        self._X_ = x[:, 0] if one_d else x
+        self._one_d_ = one_d
+        return self
+
+    def _discrete_log_joint(self, X):
+        _, loglik, _ = _DISCRETE_FAMILIES[self.family]
+        x = np.asarray(X, dtype=float)
+        x = x[:, None] if self._one_d_ else _as_2d(x, "X")
+        theta = np.asarray(self.means_, dtype=float)
+        theta = theta[:, None] if self._one_d_ else theta
+        return np.log(np.clip(self.weights_, 1e-300, None))[None, :] + np.stack(
+            [loglik(x, theta[k][None, :]).sum(axis=1) for k in range(self.n_components)], axis=1)
+
     def fit(self, X):
         from stochpylib.statistics import cluster_analysis
         rng = _rng(self.random_state)
         K = self.n_components
 
-        if self.family == "poisson":
-            x = _as_1d(X, "X")
-            n = len(x)
-            labels = _rng(0).integers(0, K, size=n) if K > 1 else np.zeros(n, dtype=int)
-            a0, b0 = 1.0, 1.0
-            weight_hist = np.empty((self.n_samples, K))
-            rate_hist = np.empty((self.n_samples, K))
-            ll_hist = np.empty((self.n_samples, n))
-            for it in range(self.n_warmup + self.n_samples):
-                counts = np.array([(labels == k).sum() for k in range(K)])
-                pi = rng.dirichlet(self.alpha / K + counts)
-                rates = np.empty(K)
-                for k in range(K):
-                    xs = x[labels == k]
-                    an = a0 + xs.sum()
-                    bn = b0 + len(xs)
-                    rates[k] = rng.gamma(an, 1.0 / bn)
-                log_p = np.log(np.clip(pi, 1e-300, None))[None, :] + \
-                    (x[:, None] * np.log(np.clip(rates, 1e-300, None))[None, :] - rates[None, :])
-                log_p -= log_p.max(axis=1, keepdims=True)
-                p = np.exp(log_p)
-                p /= p.sum(axis=1, keepdims=True)
-                labels = np.array([rng.choice(K, p=p[i]) for i in range(n)])
-                if it >= self.n_warmup:
-                    k_idx = it - self.n_warmup
-                    order = np.argsort(rates) if self.relabel == "order" else np.arange(K)
-                    weight_hist[k_idx] = pi[order]
-                    rate_hist[k_idx] = rates[order]
-                    ll_hist[k_idx] = np.log(np.clip(
-                        np.sum(pi[order][None, :] * np.exp(-rates[order][None, :])
-                               * rates[order][None, :] ** x[:, None]
-                               / special.gamma(x[:, None] + 1), axis=1), 1e-300, None))
-            self.weights_ = weight_hist.mean(axis=0)
-            self.means_ = rate_hist.mean(axis=0)
-            self.covariances_ = None
-            self.weight_samples_ = weight_hist
-            self.mean_samples_ = rate_hist
-            self.pointwise_log_lik_ = ll_hist
-            self.log_lik_samples_ = ll_hist.sum(axis=1)
-            self.labels_ = labels
-            self._X_, self._rates_last_ = x, rate_hist[-1]
-            return self
+        if self.family != "gaussian":
+            return self._fit_discrete(X, rng)
 
         X = _as_2d(X, "X")
         n, d = X.shape
@@ -680,7 +870,7 @@ class MixtureModel:
             log_p -= log_p.max(axis=1, keepdims=True)
             p = np.exp(log_p)
             p /= p.sum(axis=1, keepdims=True)
-            labels = np.array([rng.choice(K, p=p[i]) for i in range(n)])
+            labels = _draw_labels(p, rng)
 
             if it >= self.n_warmup:
                 k_idx = it - self.n_warmup
@@ -713,14 +903,11 @@ class MixtureModel:
         return self
 
     def predict_proba(self, X):
-        X = _as_2d(X, "X") if self.covariances_ is not None else _as_1d(X, "X")[:, None]
-        n = X.shape[0]
-        K = self.n_components
         if self.covariances_ is None:
-            x = X[:, 0]
-            log_p = np.log(np.clip(self.weights_, 1e-300, None))[None, :] + \
-                (x[:, None] * np.log(np.clip(self.means_, 1e-300, None))[None, :] - self.means_[None, :])
+            log_p = self._discrete_log_joint(X)
         else:
+            X = _as_2d(X, "X")
+            n, K = X.shape[0], self.n_components
             log_p = np.empty((n, K))
             for k in range(K):
                 d = X.shape[1]
@@ -739,32 +926,26 @@ class MixtureModel:
 
     def score_samples(self, X):
         from stochpylib.bayesian._common import _logsumexp
-        probs = self.predict_proba(X)
-        # recompute joint log density (not just responsibilities) for score_samples
-        X2 = _as_2d(X, "X") if self.covariances_ is not None else _as_1d(X, "X")[:, None]
-        n, K = X2.shape[0], self.n_components
         if self.covariances_ is None:
-            x = X2[:, 0]
-            log_p = np.log(np.clip(self.weights_, 1e-300, None))[None, :] + \
-                (x[:, None] * np.log(np.clip(self.means_, 1e-300, None))[None, :] - self.means_[None, :]
-                 - special.gammaln(x[:, None] + 1))
-        else:
-            log_p = np.empty((n, K))
-            for k in range(K):
-                d = X2.shape[1]
-                L = _cholesky_psd(self.covariances_[k])
-                diff = X2 - self.means_[k]
-                y = np.linalg.solve(L, diff.T).T
-                logdet = 2 * np.sum(np.log(np.diag(L)))
-                log_p[:, k] = np.log(max(self.weights_[k], 1e-300)) - 0.5 * (
-                    d * np.log(2 * np.pi) + logdet + np.sum(y ** 2, axis=1))
+            return _logsumexp(self._discrete_log_joint(X), axis=1)
+        X2 = _as_2d(X, "X")
+        n, K = X2.shape[0], self.n_components
+        log_p = np.empty((n, K))
+        for k in range(K):
+            d = X2.shape[1]
+            L = _cholesky_psd(self.covariances_[k])
+            diff = X2 - self.means_[k]
+            y = np.linalg.solve(L, diff.T).T
+            logdet = 2 * np.sum(np.log(np.diag(L)))
+            log_p[:, k] = np.log(max(self.weights_[k], 1e-300)) - 0.5 * (
+                d * np.log(2 * np.pi) + logdet + np.sum(y ** 2, axis=1))
         return _logsumexp(log_p, axis=1)
 
     def sample(self, n=1, random_state=None):
         rng = _rng(random_state)
         z = rng.choice(self.n_components, size=n, p=self.weights_)
         if self.covariances_ is None:
-            return rng.poisson(self.means_[z])
+            return _DISCRETE_FAMILIES[self.family][2](np.asarray(self.means_)[z], rng)
         d = self.means_.shape[1]
         out = np.empty((n, d))
         for k in np.unique(z):
@@ -785,28 +966,65 @@ class MixtureModel:
         return f"MixtureModel(n_components={self.n_components}, family={self.family!r})"
 
 
+class GaussianQueryResult:
+    """Posterior of Gaussian nodes: ``mean``/``cov`` (the mixture's total moments), plus the
+    ``components`` as ``(weight, mean, cov)`` triples (one per discrete-parent configuration)."""
+
+    def __init__(self, variables, components):
+        self.variables = list(variables)
+        self.components = components
+        w = np.array([c[0] for c in components])
+        means = np.array([c[1] for c in components])
+        self.weights = w
+        self.mean = w @ means
+        diff = means - self.mean
+        self.cov = sum(wi * (c[2] + np.outer(di, di)) for wi, c, di in zip(w, components, diff))
+
+    def __repr__(self):
+        return f"GaussianQueryResult(variables={self.variables}, mean={np.round(self.mean, 4)})"
+
+
 class BayesianNetwork:
-    """A discrete Bayesian network with exact inference (variable elimination) and a
-    Dirichlet(alpha)-smoothed MLE fit from complete data."""
+    """A Bayesian network with exact inference: discrete nodes (CPTs, variable elimination with a
+    min-fill order, Dirichlet(alpha)-smoothed MLE fit) and linear-Gaussian nodes
+    (``add_node(name, kind="gaussian")`` + :meth:`set_linear_gaussian`; all-Gaussian networks give
+    an exact joint multivariate normal, Gaussian nodes with discrete parents give a conditional-
+    linear-Gaussian mixture enumerated over the discrete configurations, at most 1e5 of them).
+    Discrete nodes may not have Gaussian parents. Query variables may also be evidence."""
 
     def __init__(self):
         self.nodes = []
         self._states = {}
         self._parents = {}
         self._children = {}
+        self._kind = {}
+        self._gauss = {}
         self.cpts_ = {}
 
-    def add_node(self, name, states):
+    def add_node(self, name, states=None, kind="discrete"):
         if name in self._states:
             raise ValueError(f"node {name!r} already exists")
+        if kind not in ("discrete", "gaussian"):
+            raise ValueError("kind must be 'discrete' or 'gaussian'")
+        if kind == "discrete" and states is None:
+            raise ValueError("a discrete node needs its states")
         self.nodes.append(name)
-        self._states[name] = list(states)
+        self._kind[name] = kind
+        self._states[name] = list(states) if kind == "discrete" else None
         self._parents[name] = []
         self._children[name] = []
+
+    def _dnodes(self):
+        return [n for n in self.nodes if self._kind[n] == "discrete"]
+
+    def _gnodes(self):
+        return [n for n in self.nodes if self._kind[n] == "gaussian"]
 
     def add_edge(self, parent, child):
         if parent not in self._states or child not in self._states:
             raise ValueError("both nodes must be added first")
+        if self._kind[child] == "discrete" and self._kind[parent] == "gaussian":
+            raise ValueError("a discrete node cannot have a Gaussian parent")
         self._parents[child].append(parent)
         self._children[parent].append(child)
         try:
@@ -864,7 +1082,7 @@ class BayesianNetwork:
 
     def joint_probability(self, assignment):
         p = 1.0
-        for node in self.nodes:
+        for node in self._dnodes():
             table = self.cpts_[node]
             pa_idx = tuple(self._state_index(pa, assignment[pa]) for pa in self._parents[node])
             p *= table[pa_idx + (self._state_index(node, assignment[node]),)]
@@ -873,9 +1091,38 @@ class BayesianNetwork:
     def _factor_for(self, node):
         return (tuple(self._parents[node]) + (node,), self.cpts_[node].copy())
 
+    def _min_fill_order(self, factors, eliminate):
+        """Greedy min-fill elimination order over the interaction graph of ``factors``."""
+        adj = {v: set() for v in eliminate}
+        for vars_, _ in factors:
+            for u in vars_:
+                adj.setdefault(u, set()).update(w for w in vars_ if w != u)
+        remaining, order = list(eliminate), []
+        while remaining:
+            def cost(v):
+                nb = [u for u in adj[v] if u in adj]
+                fill = sum(1 for i, x in enumerate(nb) for y in nb[i + 1:] if y not in adj[x])
+                return (fill, len(nb), self.nodes.index(v))
+
+            v = min(remaining, key=cost)
+            order.append(v)
+            remaining.remove(v)
+            nb = [u for u in adj[v] if u != v]
+            for x in nb:
+                adj[x].update(y for y in nb if y != x)
+                adj[x].discard(v)
+            del adj[v]
+        return order
+
     def query(self, variables, evidence=None):
-        evidence = evidence or {}
-        factors = [self._factor_for(n) for n in self.nodes]
+        evidence = dict(evidence or {})
+        variables = list(variables)
+        if any(self._kind[v] == "gaussian" for v in variables):
+            raise ValueError("use query_gaussian for Gaussian variables")
+        if any(self._kind[k] == "gaussian" for k in evidence):
+            return self._discrete_given_gaussian_evidence(variables, evidence)
+        free = [v for v in variables if v not in evidence]
+        factors = [self._factor_for(n) for n in self._dnodes()]
         restricted = []
         for vars_, table in factors:
             for ev_var, ev_val in evidence.items():
@@ -886,8 +1133,8 @@ class BayesianNetwork:
                     vars_ = tuple(v for v in vars_ if v != ev_var)
             restricted.append((vars_, table))
 
-        elim_order = [n for n in self.nodes if n not in variables and n not in evidence]
-        for var in elim_order:
+        elim = [n for n in self._dnodes() if n not in free and n not in evidence]
+        for var in self._min_fill_order(restricted, elim):
             involved = [(v, t) for v, t in restricted if var in v]
             rest = [(v, t) for v, t in restricted if var not in v]
             if not involved:
@@ -917,12 +1164,156 @@ class BayesianNetwork:
             shape = [len(self._states[name]) if name in v else 1 for name in merged_vars]
             t_full = np.reshape(np.transpose(t, [v.index(name) for name in merged_vars if name in v]), shape)
             merged = t_full if merged is None else merged * t_full
-        order = [merged_vars.index(v) for v in variables]
-        result = np.transpose(merged, order + [i for i in range(len(merged_vars)) if i not in order])
-        result = result.reshape([len(self._states[v]) for v in variables])
-        result = result / result.sum()
-        result = _CPTResult(result, [self._states[v] for v in variables])
-        return result
+        if free:
+            order = [merged_vars.index(v) for v in free]
+            table = np.transpose(merged, order + [i for i in range(len(merged_vars)) if i not in order])
+            table = table.reshape([len(self._states[v]) for v in free])
+            table = table / table.sum()
+        else:
+            table = np.ones(())
+        full = np.zeros([len(self._states[v]) for v in variables])
+        index = tuple(self._state_index(v, evidence[v]) if v in evidence else slice(None)
+                      for v in variables)
+        full[index] = table
+        return _CPTResult(full, [self._states[v] for v in variables])
+
+    def set_linear_gaussian(self, node, intercept=0.0, coefs=None, sigma=1.0):
+        """Linear-Gaussian CPD ``x = intercept + sum_j coefs[j] * parent_j + N(0, sigma^2)``
+        over the node's Gaussian parents. For a node with discrete parents each of
+        ``intercept``/``coefs[j]``/``sigma`` may be a dict keyed by the tuple of discrete-parent
+        states (in parent order) instead of a scalar."""
+        if self._kind[node] != "gaussian":
+            raise ValueError(f"{node!r} is not a Gaussian node")
+        coefs = dict(coefs or {})
+        gpar = [p for p in self._parents[node] if self._kind[p] == "gaussian"]
+        if set(coefs) - set(gpar):
+            raise ValueError("coefs must be keyed by the node's Gaussian parents")
+        self._gauss[node] = {"intercept": intercept, "coefs": coefs, "sigma": sigma}
+
+    def _gparam(self, node, key, cfg, parent=None):
+        spec = self._gauss[node]
+        val = spec["coefs"].get(parent, 0.0) if key == "coefs" else spec[key]
+        if isinstance(val, dict):
+            return float(val[cfg])
+        return float(val)
+
+    def _discrete_configs(self, evidence):
+        free = [n for n in self._dnodes() if n not in evidence]
+        total = int(np.prod([len(self._states[n]) for n in free])) if free else 1
+        if total > 100_000:
+            raise ValueError("more than 1e5 discrete configurations to enumerate")
+        return free, total
+
+    def _joint_gaussian(self, cfg_map):
+        """Mean/covariance of all Gaussian nodes under a fixed discrete configuration."""
+        gn = [n for n in self.topological_order() if self._kind[n] == "gaussian"]
+        k = len(gn)
+        pos = {n: i for i, n in enumerate(gn)}
+        B = np.zeros((k, k))
+        a = np.zeros(k)
+        sig = np.zeros(k)
+        for n in gn:
+            if n not in self._gauss:
+                raise ValueError(f"set_linear_gaussian was not called for {n!r}")
+            dpar = tuple(cfg_map[p] for p in self._parents[n] if self._kind[p] == "discrete")
+            a[pos[n]] = self._gparam(n, "intercept", dpar)
+            sig[pos[n]] = self._gparam(n, "sigma", dpar)
+            for pnode in self._parents[n]:
+                if self._kind[pnode] == "gaussian":
+                    B[pos[n], pos[pnode]] = self._gparam(n, "coefs", dpar, pnode)
+        inv = np.linalg.inv(np.eye(k) - B)
+        mean = inv @ a
+        cov = inv @ np.diag(sig ** 2) @ inv.T
+        return gn, mean, 0.5 * (cov + cov.T)
+
+    def _gaussian_components(self, evidence):
+        """Per discrete configuration: (log weight, gaussian nodes, mean, cov) with the continuous
+        evidence's marginal likelihood folded into the weight."""
+        free, _ = self._discrete_configs(evidence)
+        gev = {k: float(v) for k, v in evidence.items() if self._kind[k] == "gaussian"}
+        dev = {k: v for k, v in evidence.items() if self._kind[k] == "discrete"}
+        out = []
+        import itertools
+        for combo in itertools.product(*[self._states[n] for n in free]):
+            cfg = dict(dev)
+            cfg.update(zip(free, combo))
+            log_prior = 0.0
+            for n in self._dnodes():
+                pa_idx = tuple(self._state_index(pa, cfg[pa]) for pa in self._parents[n])
+                log_prior += np.log(max(self.cpts_[n][pa_idx + (self._state_index(n, cfg[n]),)], 1e-300))
+            gn, mean, cov = self._joint_gaussian(cfg) if self._gnodes() else ([], np.zeros(0), np.zeros((0, 0)))
+            ev_idx = [gn.index(k) for k in gev]
+            logw = log_prior
+            if ev_idx:
+                y = np.array([gev[k] for k in gev])
+                S = cov[np.ix_(ev_idx, ev_idx)]
+                diff = y - mean[ev_idx]
+                _, ld = np.linalg.slogdet(S)
+                logw += -0.5 * (len(y) * np.log(2 * np.pi) + ld + diff @ np.linalg.solve(S, diff))
+            out.append((logw, cfg, gn, mean, cov, ev_idx, gev))
+        return out
+
+    def query_gaussian(self, variables, evidence=None):
+        """Exact posterior of Gaussian ``variables`` given ``evidence`` (Gaussian values and/or
+        discrete states): a :class:`GaussianQueryResult` (a single component for an all-Gaussian
+        network or when every discrete parent is observed)."""
+        evidence = dict(evidence or {})
+        variables = list(variables)
+        if any(self._kind[v] != "gaussian" for v in variables):
+            raise ValueError("query_gaussian takes Gaussian variables")
+        comps = self._gaussian_components(evidence)
+        logw = np.array([c[0] for c in comps])
+        w = np.exp(logw - logw.max())
+        w /= w.sum()
+        parts = []
+        for wi, (_, cfg, gn, mean, cov, ev_idx, gev) in zip(w, comps):
+            q_idx = [gn.index(v) for v in variables]
+            if ev_idx:
+                y = np.array([gev[k] for k in gev])
+                S = cov[np.ix_(ev_idx, ev_idx)]
+                K = cov[np.ix_(q_idx, ev_idx)] @ np.linalg.inv(S)
+                m = mean[q_idx] + K @ (y - mean[ev_idx])
+                C = cov[np.ix_(q_idx, q_idx)] - K @ cov[np.ix_(ev_idx, q_idx)]
+            else:
+                m, C = mean[q_idx], cov[np.ix_(q_idx, q_idx)]
+            parts.append((float(wi), m, 0.5 * (C + C.T)))
+        return GaussianQueryResult(variables, parts)
+
+    def _discrete_given_gaussian_evidence(self, variables, evidence):
+        comps = self._gaussian_components(evidence)
+        dvars = [v for v in variables]
+        shape = [len(self._states[v]) for v in dvars]
+        table = np.zeros(shape)
+        for logw, cfg, *_ in comps:
+            table[tuple(self._state_index(v, cfg[v]) for v in dvars)] += np.exp(logw)
+        table = table / table.sum()
+        return _CPTResult(table, [self._states[v] for v in dvars])
+
+    def sample_gaussian(self, n, random_state=None):
+        """Ancestral samples of a mixed network as a dict ``{node: array of length n}``."""
+        rng = _rng(random_state)
+        out = {}
+        for node in self.topological_order():
+            if self._kind[node] == "discrete":
+                table = self.cpts_[node]
+                idx = np.empty(n, dtype=int)
+                pa = self._parents[node]
+                for i in range(n):
+                    row = table[tuple(self._state_index(p, out[p][i]) for p in pa)]
+                    idx[i] = rng.choice(len(row), p=row)
+                out[node] = np.array([self._states[node][j] for j in idx], dtype=object)
+            else:
+                vals = np.empty(n)
+                dpar = [p for p in self._parents[node] if self._kind[p] == "discrete"]
+                for i in range(n):
+                    cfg = tuple(out[p][i] for p in dpar)
+                    mu = self._gparam(node, "intercept", cfg)
+                    for p in self._parents[node]:
+                        if self._kind[p] == "gaussian":
+                            mu += self._gparam(node, "coefs", cfg, p) * out[p][i]
+                    vals[i] = mu + self._gparam(node, "sigma", cfg) * rng.standard_normal()
+                out[node] = vals
+        return out
 
     def map_query(self, variables, evidence=None):
         table = self.query(variables, evidence)
@@ -931,6 +1322,8 @@ class BayesianNetwork:
 
     def sample(self, n, random_state=None):
         rng = _rng(random_state)
+        if self._gnodes():
+            raise ValueError("sample() is for discrete networks; use sample_gaussian()")
         order = self.topological_order()
         col = {node: i for i, node in enumerate(self.nodes)}
         assign_idx = np.empty((n, len(self.nodes)), dtype=int)
@@ -952,7 +1345,7 @@ class BayesianNetwork:
         data = np.asarray(data, dtype=int)
         nodes = nodes or self.nodes
         col = {node: i for i, node in enumerate(nodes)}
-        for node in self.nodes:
+        for node in self._dnodes():
             pa = self._parents[node]
             r = len(self._states[node])
             pa_sizes = [len(self._states[p]) for p in pa]
@@ -973,7 +1366,7 @@ class BayesianNetwork:
         total = 0.0
         for row in data:
             p = 1.0
-            for node in self.nodes:
+            for node in self._dnodes():
                 pa = self._parents[node]
                 pa_idx = tuple(row[col[p_]] for p_ in pa)
                 p *= self.cpts_[node][pa_idx + (row[col[node]],)]
@@ -987,7 +1380,7 @@ class BayesianNetwork:
         data = np.asarray(data, dtype=int)
         col = {node: i for i, node in enumerate(self.nodes)}
         total = 0.0
-        for node in self.nodes:
+        for node in self._dnodes():
             pa = self._parents[node]
             r = len(self._states[node])
             pa_sizes = [len(self._states[p]) for p in pa]
@@ -1026,10 +1419,17 @@ class _CPTResult(np.ndarray):
 
 class DirichletProcess:
     """A Dirichlet process ``DP(alpha, base)`` -- stick-breaking, the Chinese restaurant
-    process, and (via ``fit``) a collapsed Gibbs (Neal 2000, Algorithm 3) Gaussian DP
-    mixture with a conjugate Normal-Inverse-Gamma/-Wishart base measure."""
+    process, and (via ``fit``) a collapsed Gibbs (Neal 2000, Algorithm 3) DP mixture whose
+    cluster sufficient statistics are updated incrementally as points move. ``family``:
+    ``"gaussian"`` (conjugate Normal-Inverse-Gamma/-Wishart base measure), ``"poisson"``
+    (Gamma(1, 1) rate prior, negative-binomial predictive), ``"bernoulli"`` (Beta(1, 1), Beta-
+    Bernoulli predictive) or ``"exponential"`` (Gamma(1, 1) rate); the discrete/positive families
+    treat the columns of ``X`` as independent features. An unknown ``family`` raises."""
 
-    def __init__(self, alpha=1.0, base=None, truncation=100):
+    def __init__(self, alpha=1.0, base=None, truncation=100, family="gaussian"):
+        if family not in ("gaussian", "poisson", "bernoulli", "exponential"):
+            raise ValueError("family must be 'gaussian', 'poisson', 'bernoulli' or 'exponential'")
+        self.family = family
         self.alpha = float(alpha)
         from stochpylib.distributions import Normal
         self.base = base if base is not None else Normal(0.0, 1.0)
@@ -1091,59 +1491,74 @@ class DirichletProcess:
         label_hist = np.empty((n_samples, n), dtype=int)
         k_hist = np.empty(n_samples, dtype=int)
         alpha_hist = np.empty(n_samples) if learn_alpha else None
+        family = self.family
 
-        def marginal_logpdf(x, members):
-            """log p(x | members of a cluster), integrating out (mu, sigma2/Sigma)."""
-            nk = len(members)
-            if d == 1:
-                x = float(x[0]) if np.ndim(x) else float(x)
-                xbar = members.mean() if nk else m0[0]
-                kn = kappa0 + nk
-                mn = (kappa0 * m0[0] + nk * xbar) / kn
-                an = a0 + nk / 2.0
-                ss = np.sum((members - xbar) ** 2) if nk else 0.0
-                bn = b0 + 0.5 * ss + kappa0 * nk * (xbar - m0[0]) ** 2 / (2 * kn)
-                t_dist = _LocScaleT(2 * an, mn, float(np.sqrt(bn * (kn + 1) / (an * kn))))
-                return float(np.log(max(float(t_dist.pdf(x)), 1e-300)))
-            xbar = members.mean(axis=0) if nk else m0
+        def marginal_logpdf(x, st):
+            """log p(x | cluster with sufficient statistics ``st`` = (count, sum, sum of squares)),
+            integrating out the cluster parameters under the conjugate base measure."""
+            nk, sx, sxx = st
+            if family == "poisson":
+                a, b = 1.0 + sx, 1.0 + nk
+                return float(np.sum(special.gammaln(a + x) - special.gammaln(a)
+                                    - special.gammaln(x + 1.0) + a * np.log(b / (b + 1.0))
+                                    - x * np.log(b + 1.0)))
+            if family == "bernoulli":
+                p1 = (1.0 + sx) / (2.0 + nk)
+                return float(np.sum(x * np.log(p1) + (1.0 - x) * np.log1p(-p1)))
+            if family == "exponential":
+                a, b = 1.0 + nk, 1.0 + sx
+                return float(np.sum(np.log(a) + a * np.log(b) - (a + 1.0) * np.log(b + x)))
+            xbar = sx / nk if nk else m0
             kn = kappa0 + nk
-            mn = (kappa0 * m0 + nk * xbar) / kn
+            mn = (kappa0 * m0 + sx) / kn
+            if d == 1:
+                x0 = float(x[0]) if np.ndim(x) else float(x)
+                an = a0 + nk / 2.0
+                ss = float(sxx[0, 0] - nk * xbar[0] ** 2) if nk else 0.0
+                bn = b0 + 0.5 * ss + kappa0 * nk * (xbar[0] - m0[0]) ** 2 / (2 * kn)
+                t_dist = _LocScaleT(2 * an, mn[0], float(np.sqrt(bn * (kn + 1) / (an * kn))))
+                return float(np.log(max(float(t_dist.pdf(x0)), 1e-300)))
             nun = nu0 + nk
-            S = (members - xbar).T @ (members - xbar) if nk else np.zeros((d, d))
+            S = sxx - nk * np.outer(xbar, xbar) if nk else np.zeros((d, d))
             Psin = Psi0 + S + (kappa0 * nk / kn) * np.outer(xbar - m0, xbar - m0)
             from stochpylib.distributions import MultivariateT
             df = nun - d + 1
             shape = Psin * (kn + 1) / (kn * df)
-            mt = MultivariateT(df, mn, shape)
+            mt = MultivariateT(df, mn, 0.5 * (shape + shape.T))
             return float(np.log(max(float(mt.pdf(x)), 1e-300)))
 
+        empty = (0, np.zeros(d), np.zeros((d, d)))
+        stats = {0: [n, X2.sum(axis=0), X2.T @ X2]}
         for it in range(n_warmup + n_samples):
             for i in range(n):
-                labels[i] = -1
-                uniq = np.unique(labels[labels >= 0])
-                probs, cand = [], []
-                for k in uniq:
-                    members = X2[labels == k]
-                    nk = len(members)
-                    lp = np.log(nk) + marginal_logpdf(X2[i], members)
-                    probs.append(lp)
-                    cand.append(k)
-                lp_new = np.log(alpha) + marginal_logpdf(X2[i], X2[0:0])
-                probs.append(lp_new)
-                cand.append(-2)  # sentinel for "new cluster"
-                probs = np.array(probs)
-                probs -= probs.max()
-                w = np.exp(probs)
+                xi = X2[i]
+                old = labels[i]
+                st = stats[old]
+                st[0] -= 1
+                st[1] = st[1] - xi
+                st[2] = st[2] - np.outer(xi, xi)
+                if st[0] == 0:
+                    del stats[old]
+                cand = list(stats)
+                logw = np.array([np.log(stats[k][0]) + marginal_logpdf(xi, stats[k]) for k in cand]
+                                + [np.log(alpha) + marginal_logpdf(xi, empty)])
+                logw -= logw.max()
+                w = np.exp(logw)
                 w /= w.sum()
                 choice = rng.choice(len(w), p=w)
-                if cand[choice] == -2:
+                if choice == len(cand):
                     new_k = 0
-                    existing = np.unique(labels[labels >= 0])
-                    while new_k in existing:
+                    while new_k in stats:
                         new_k += 1
-                    labels[i] = new_k
+                    stats[new_k] = [0, np.zeros(d), np.zeros((d, d))]
+                    choice_k = new_k
                 else:
-                    labels[i] = cand[choice]
+                    choice_k = cand[choice]
+                st = stats[choice_k]
+                st[0] += 1
+                st[1] = st[1] + xi
+                st[2] = st[2] + np.outer(xi, xi)
+                labels[i] = choice_k
 
             if learn_alpha:
                 K = len(np.unique(labels))

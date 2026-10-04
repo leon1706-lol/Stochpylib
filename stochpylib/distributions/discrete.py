@@ -365,6 +365,26 @@ class Multinomial(MultivariateDistribution):
         probs = counts / counts.sum()
         return float(-np.sum(probs * np.log(probs)))
 
+    def mgf(self, t):
+        t, single = self._batch(t, 1)
+        out = (np.exp(t) @ self.p) ** self.n
+        return float(out[0]) if single else out
+
+    def cf(self, t):
+        t, single = self._batch(t, 1)
+        out = (np.exp(1j * t) @ self.p) ** self.n
+        return complex(out[0]) if single else out
+
+    def skewness(self):
+        pq = self.n * self.p * (1.0 - self.p)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return (1.0 - 2.0 * self.p) / np.sqrt(pq)
+
+    def kurtosis(self):
+        pq = self.n * self.p * (1.0 - self.p)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return (1.0 - 6.0 * self.p * (1.0 - self.p)) / pq
+
     @classmethod
     def fit(cls, data):
         data = np.asarray(data, dtype=float)

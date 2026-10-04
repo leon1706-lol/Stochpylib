@@ -114,19 +114,6 @@ class TestSubordinators:
         assert np.all(np.diff(path) >= 0.0)
         assert ts.truncation_mass() > 0.0
 
-    def test_upper_gamma_negative_matches_positive_shape_recurrence(self):
-        # Gamma(s+1, x) = s*Gamma(s, x) + x**s * exp(-x); check s in (-1, 0) and (-2, -1] against
-        # scipy's gammaincc.
-        from scipy import special
-        x = 2.5
-        for s in (-0.3, -0.7, -1.2, -1.8):
-            g = upper_gamma_negative(s, x)
-            g_next = s * g + x ** s * np.exp(-x)
-            expected_next = special.gammaincc(s + 1.0, x) * special.gamma(s + 1.0) \
-                if s + 1.0 > 0 else None
-            if expected_next is not None:
-                assert abs(g_next - expected_next) < 1e-8
-
     def test_subordinator_increments_and_simulate_shapes(self):
         gs = GammaSubordinator(rate=1.0, scale=1.0)
         incs = gs.increments(0.5, 100, random_state=6)
@@ -286,10 +273,10 @@ class TestJumpDiffusion:
         se_mean = inc.std(ddof=1) / np.sqrt(len(inc))
         assert abs(inc.mean()) < 4 * se_mean
 
-    def test_cgmy_rejects_y_above_one_for_simulation(self):
+    def test_cgmy_simulates_for_y_above_one_and_keeps_the_characteristic_function(self):
         cg = CGMYProcess(C=1.0, G=5.0, M=5.0, Y=1.2)
-        with pytest.raises(ValueError):
-            cg._increment(0.1, np.random.default_rng(0))
+        inc = cg._increment(0.1, np.random.default_rng(0))
+        assert np.isfinite(inc)
         assert np.isfinite(cg.characteristic_function(0.5, 1.0))
 
     def test_normal_inverse_gaussian_mean(self):
@@ -507,3 +494,123 @@ def test_module_wiring_and_exports():
     assert set(lp.__all__) == _SPEC_NAMES
     missing = [n for n in _SPEC_NAMES if not hasattr(lp, n)]
     assert not missing, f"levy_processes: spec names missing from exports: {missing}"
+
+
+class TestV0205LevyClosures:
+    @pytest.mark.parametrize("s", [-0.3, -0.7, -1.0, -1.2, -1.8])
+    @pytest.mark.parametrize("x", [0.05, 0.7, 2.5])
+    def test_upper_gamma_negative_matches_numerical_quadrature_including_shape_minus_one(self, s, x):
+        from scipy import integrate
+        ref = integrate.quad(lambda t: t ** (s - 1.0) * np.exp(-t), x, np.inf,
+                             epsabs=1e-13, epsrel=1e-12)[0]
+        assert upper_gamma_negative(s, x) == pytest.approx(ref, rel=1e-8)
+
+    @pytest.mark.parametrize("Y,C,G,M,floor", [(0.5, 2.0, 3.0, 6.0, None), (1.0, 1.5, 3.0, 6.0, None),
+                                               (1.3, 1.0, 4.0, 7.0, None), (1.7, 0.8, 5.0, 3.0, 4e-3)])
+    def test_cgmy_simulation_matches_the_characteristic_function_for_asymmetric_tails(
+            self, Y, C, G, M, floor):
+        cg = CGMYProcess(C=C, G=G, M=M, Y=Y, jump_floor=floor)
+        rng = np.random.default_rng(300 + int(10 * Y))
+        dt = 0.5
+        inc = np.array([cg._increment(dt, rng) for _ in range(3000)])
+        se = inc.std(ddof=1) / np.sqrt(len(inc))
+        assert abs(inc.mean() - cg.mean_rate() * dt) < 5 * se
+        for u in (0.5, 1.0, 2.0):
+            e = np.exp(1j * u * inc)
+            tol = 5 * max(e.real.std(), e.imag.std()) / np.sqrt(len(inc))
+            assert abs(e.mean() - cg.characteristic_function(u, dt)) < tol
+
+    def test_cgmy_jump_intensity_scales_linearly_with_c(self):
+        small = CGMYProcess(C=1.0, G=5.0, M=5.0, Y=0.5)
+        big = CGMYProcess(C=4.0, G=5.0, M=5.0, Y=0.5)
+        i1, m1 = small._side_intensity_and_mean(5.0)
+        i4, m4 = big._side_intensity_and_mean(5.0)
+        assert i4 / i1 == pytest.approx(4.0, rel=1e-12) and m4 / m1 == pytest.approx(4.0, rel=1e-12)
+        dt = 0.2
+        rng = np.random.default_rng(310)
+        n1 = np.array([rng.poisson(dt * i1) for _ in range(20000)])
+        n4 = np.array([rng.poisson(dt * i4) for _ in range(20000)])
+        assert n4.mean() / n1.mean() == pytest.approx(4.0, rel=0.02)
+
+    def test_cgmy_variance_matches_the_levy_measure_second_moment(self):
+        cg = CGMYProcess(C=1.0, G=4.0, M=7.0, Y=1.3)
+        rng = np.random.default_rng(311)
+        dt = 0.5
+        inc = np.array([cg._increment(dt, rng) for _ in range(6000)])
+        from scipy import special
+        var = cg.C * special.gamma(2.0 - cg.Y) * (cg.M ** (cg.Y - 2.0) + cg.G ** (cg.Y - 2.0)) * dt
+        assert inc.var(ddof=1) == pytest.approx(var, rel=0.1)
+
+    def test_cgmy_characteristic_function_is_finite_and_continuous_at_y_equal_one(self):
+        u = np.array([0.4, 1.3])
+        near = CGMYProcess(C=1.0, G=3.0, M=6.0, Y=1.0 + 1e-5).characteristic_exponent(u)
+        at = CGMYProcess(C=1.0, G=3.0, M=6.0, Y=1.0).characteristic_exponent(u)
+        assert np.all(np.isfinite(at)) and np.allclose(near, at, atol=1e-4)
+
+    def test_multivariate_hawkes_thinning_reproduces_the_stationary_rates(self):
+        mu = np.array([0.3, 0.2])
+        alpha = np.array([[0.3, 0.1], [0.2, 0.4]])
+        beta = np.array([1.5, 2.0])
+        mh = MultivariateHawkes(mu, alpha, beta)
+        stationary = np.linalg.solve(np.eye(2) - alpha / beta[None, :], mu)
+        T = 2000.0
+        counts = np.zeros(2)
+        for seed in range(6):
+            _, dims = mh.simulate(T, random_state=500 + seed)
+            counts += np.bincount(dims, minlength=2)
+        rate = counts / (6 * T)
+        se = np.sqrt(stationary / (6 * T)) * 2.0
+        assert np.all(np.abs(rate - stationary) < 4 * se + 0.01)
+
+    def test_multivariate_hawkes_loglik_equals_the_univariate_process_when_d_is_one(self):
+        events = HawkesProcess(0.5, 0.3, 1.0).simulate(300.0, random_state=2)
+        ll = MultivariateHawkes._log_likelihood(np.array([0.5]), np.array([[0.3]]), np.array([1.0]),
+                                                events, np.zeros(len(events), dtype=int), 300.0)
+        assert ll == pytest.approx(HawkesProcess()._log_likelihood((0.5, 0.3, 1.0), events, 300.0),
+                                   abs=1e-9)
+
+    def test_multivariate_hawkes_mle_recovers_parameters_within_three_standard_errors(self):
+        mu = np.array([0.3, 0.2])
+        alpha = np.array([[0.3, 0.1], [0.2, 0.4]])
+        beta = np.array([1.5, 2.0])
+        times, dims = MultivariateHawkes(mu, alpha, beta).simulate(2500.0, random_state=1)
+        fit = MultivariateHawkes(mu, alpha, beta).fit(times, dims, T=2500.0)
+        se = fit.standard_errors_
+        assert np.all(np.abs(fit.mu_ - mu) < 3 * se["mu"] + 1e-3)
+        assert np.all(np.abs(fit.alpha_ - alpha) < 3 * se["alpha"] + 1e-3)
+        assert np.all(np.abs(fit.beta_ - beta) < 3 * se["beta"] + 1e-3)
+        assert fit.loglik_ >= MultivariateHawkes._log_likelihood(mu * 2, alpha * 0.5, beta, times, dims, 2500.0)
+        stat, p = fit.ks_residuals()
+        assert p > 0.01
+        assert max(abs(np.linalg.eigvals(fit.alpha_ / fit.beta_[None, :]))) < 1.0
+        with pytest.raises(ValueError):
+            MultivariateHawkes(mu, alpha, beta).fit(times, dims + 5)
+
+    @pytest.fixture
+    def bates(self):
+        return BatesModel(S0=100.0, v0=0.04, kappa=2.0, theta=0.04, xi=0.5, rho=-0.7, r=0.03,
+                          jump_rate=0.5, jump_mean=-0.1, jump_std=0.15)
+
+    def test_bates_exact_scheme_prices_match_the_fourier_oracle_and_euler_still_runs(self, bates):
+        from stochpylib.levy_processes.jump_diffusion import carr_madan_call
+        K, T = 100.0, 1.0
+        ref = carr_madan_call(lambda u: bates.characteristic_function(u, T), bates.S0, K, T, bates.r)
+        exact = bates.call_price_mc(K, T, n_paths=80_000, n_steps=40, random_state=3)
+        anti = bates.call_price_mc(K, T, n_paths=80_000, n_steps=40, random_state=4, antithetic=True)
+        euler = bates.call_price_mc(K, T, n_paths=80_000, n_steps=40, random_state=5, scheme="euler")
+        for mc in (exact, anti, euler):
+            assert abs(mc.estimate - ref) < 3 * mc.std_error + 0.02
+        assert bates.characteristic_function(0.0, 1.0) == pytest.approx(1.0)
+
+    def test_bates_exact_variance_is_nonnegative_even_when_the_feller_condition_fails(self):
+        wild = BatesModel(v0=0.02, kappa=0.5, theta=0.02, xi=1.5)
+        _, v = wild.simulate(2.0, 4, 3000, random_state=1)
+        assert v.min() >= 0.0
+        S, _ = wild.simulate(1.0, 10, 200, random_state=2, antithetic=True)
+        assert S.shape == (200, 11)
+        with pytest.raises(ValueError):
+            wild.simulate(1.0, 10, 3, antithetic=True)
+        with pytest.raises(ValueError):
+            wild.simulate(1.0, 10, 4, scheme="euler", antithetic=True)
+        with pytest.raises(ValueError):
+            wild.simulate(1.0, 10, 4, scheme="bogus")

@@ -249,13 +249,148 @@ def _prime_power_factors(n):
     return out
 
 
+# Orthogonal Latin squares of order m + u that are invariant under translation of Z_m with u fixed infinity
+# points (Parker 1959; Bose, Shrikhande & Parker 1960). Each square is (A, f, t, s): A[c] marks the infinite
+# entries of the generating row, f the finite entries, t / s the border shifts. Found by a dev-time search.
+_CYCLIC_MOLS = {
+    10: (7, 3, ([0, None, 1, None, 2, None, None], [None, 0, None, 1, None, 5, 2], [4, 3, 6], [2, 4, 1]),
+         ([None, 2, None, None, None, 0, 1], [1, None, 0, 6, 4, None, None], [5, 2, 3], [2, 6, 4])),
+    14: (11, 3, ([None, None, None, None, None, None, None, 0, None, 1, 2],
+                 [0, 10, 3, 8, 6, 9, 1, None, 5, None, None], [2, 7, 4], [10, 3, 7]),
+         ([None, None, 0, None, None, None, 1, None, 2, None, None],
+          [4, 6, None, 5, 1, 0, None, 7, None, 8, 2], [3, 10, 9], [9, 1, 7])),
+    18: (13, 5, ([2, None, None, None, 4, 1, None, None, 3, 0, None, None, None],
+                 [None, 7, 4, 6, None, None, 1, 3, None, None, 11, 10, 9], [8, 2, 0, 12, 5],
+                 [11, 0, 4, 7, 5]),
+         ([None, None, 1, 2, None, None, None, 3, None, None, 4, None, 0],
+          [10, 5, None, None, 4, 11, 9, None, 0, 3, None, 6, None], [7, 8, 1, 12, 2],
+          [1, 2, 9, 11, 12])),
+}
+
+
+def _infinity_blocks(u):
+    if u == 1:
+        return np.zeros((1, 1), dtype=int), np.zeros((1, 1), dtype=int)
+    i, j = np.meshgrid(np.arange(u), np.arange(u), indexing="ij")
+    if u in (3, 5, 7):
+        return (i + j) % u, (i + 2 * j) % u
+    return _mols_prime_power(u)
+
+
+def _cyclic_square(m, u, params, block):
+    A, f, t, s = params
+    n = m + u
+    L = np.empty((n, n), dtype=int)
+    r = np.arange(m)
+    for c in range(m):
+        cc = (c - r) % m
+        col = np.where([A[x] is not None for x in cc], m + np.array([A[x] if A[x] is not None else 0 for x in cc]),
+                       (np.array([f[x] if f[x] is not None else 0 for x in cc]) + r) % m)
+        L[:m, c] = col
+    for j in range(u):
+        L[:m, m + j] = (t[j] + r) % m
+    for i in range(u):
+        L[m + i, :m] = (s[i] + np.arange(m)) % m
+        L[m + i, m:] = m + block[i]
+    return L
+
+
+def _search_cyclic_mols(n, max_tries=200_000, seed=0):
+    """Randomised search for an orthogonal pair of order ``n`` of the cyclic ``Z_m + u`` form (a literal seed:
+    this is a deterministic construction search, not a user-facing random draw)."""
+    import random
+    import time
+
+    rng = random.Random(seed * 1000 + n)
+    deadline = time.time() + 20.0
+
+    def random_square(m, u, forbidden=()):
+        for _ in range(100):
+            pos = rng.sample([c for c in range(m) if c not in forbidden], u)
+            A = [None] * m
+            for j, c in enumerate(pos):
+                A[c] = j
+            f = [None] * m
+            used_f, used_d = set(), set()
+            free = [c for c in range(m) if A[c] is None]
+            rng.shuffle(free)
+            budget = [5000]
+
+            def dfs(k):
+                if k == len(free):
+                    return True
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return False
+                c = free[k]
+                vals = list(range(m))
+                rng.shuffle(vals)
+                for v in vals:
+                    d = (v - c) % m
+                    if v in used_f or d in used_d:
+                        continue
+                    f[c] = v
+                    used_f.add(v)
+                    used_d.add(d)
+                    if dfs(k + 1):
+                        return True
+                    used_f.discard(v)
+                    used_d.discard(d)
+                return False
+
+            if dfs(0):
+                t = [v for v in range(m) if v not in used_f]
+                s = [v for v in range(m) if v not in used_d]
+                rng.shuffle(t)
+                rng.shuffle(s)
+                return A, f, t, s
+        return None
+
+    tries = 0
+    for u in (3, 1, 5, 4, 7):
+        m = n - u
+        if m < 2 * u:
+            continue
+        b1, b2 = _infinity_blocks(u)
+        while tries < max_tries and time.time() < deadline:
+            base = random_square(m, u)
+            if base is None:
+                break
+            A, f, t, s = base
+            pos = [c for c in range(m) if A[c] is not None]
+            for _ in range(200):
+                tries += 1
+                other = random_square(m, u, forbidden=pos)
+                if other is None:
+                    continue
+                A2, f2, t2, s2 = other
+                diffs = [(s[i] - s2[i]) % m for i in range(u)] + [(t[j] - t2[j]) % m for j in range(u)]
+                diffs += [(f[c] - f2[c]) % m for c in range(m) if A[c] is None and A2[c] is None]
+                if len(set(diffs)) == m:
+                    L1, L2 = _cyclic_square(m, u, base, b1), _cyclic_square(m, u, other, b2)
+                    if _is_latin(L1) and _is_latin(L2) and _are_orthogonal(L1, L2):
+                        return L1, L2
+    return None
+
+
 def _mols_pair(n):
-    """A pair of orthogonal Latin squares of order n (n not congruent to 2 mod 4)."""
-    if n < 3 or n % 4 == 2:
-        raise ValueError(
-            f"no Graeco-Latin square of order {n} is constructed here: orders 2 and 6 are "
-            "impossible (Euler/Tarry), and orders 10, 14, ... (n = 2 mod 4) exist but need the "
-            "Bose-Shrikhande-Parker construction, which is not implemented")
+    """A pair of orthogonal Latin squares of order n.
+
+    Orders not congruent to 2 mod 4 use GF(q) squares and Kronecker products; n = 10, 14, 18 use stored
+    cyclic constructions (Parker; Bose-Shrikhande-Parker) and any other n = 2 mod 4 a budgeted search for
+    the same structure. Orders 2 and 6 do not exist (Euler / Tarry)."""
+    if n < 3 or n == 6:
+        raise ValueError(f"no Graeco-Latin square of order {n} exists (Euler/Tarry: orders 2 and 6 are impossible)")
+    if n % 4 == 2:
+        if n in _CYCLIC_MOLS:
+            m, u, p1, p2 = _CYCLIC_MOLS[n]
+            b1, b2 = _infinity_blocks(u)
+            return _cyclic_square(m, u, p1, b1), _cyclic_square(m, u, p2, b2)
+        found = _search_cyclic_mols(n)
+        if found is None:
+            raise ValueError(f"no Graeco-Latin square of order {n} was found within the search budget "
+                             "(orders 10, 14 and 18 are stored)")
+        return found
     A = np.zeros((1, 1), dtype=int)
     B = np.zeros((1, 1), dtype=int)
     for q in _prime_power_factors(n):

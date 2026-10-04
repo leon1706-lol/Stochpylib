@@ -458,10 +458,39 @@ class WaldWolfowitz(NonparametricTest):
 _AD_NORM_CRIT = np.array([0.561, 0.631, 0.752, 0.873, 1.035])
 _AD_EXPON_CRIT = np.array([0.916, 1.062, 1.321, 1.591, 1.959])
 _AD_SIG = np.array([15.0, 10.0, 5.0, 2.5, 1.0]) / 100.0
-# Case-0 asymptotic critical values (D'Agostino & Stephens 1986, Table 4.2), only for a fully
-# specified reference distribution.
+# Case-0 asymptotic critical values (D'Agostino & Stephens 1986, Table 4.2), reported for a fully
+# specified reference distribution; its p-value comes from the exact-n CDF below.
 _AD_KNOWN_CRIT = np.array([1.248, 1.610, 1.933, 2.492, 3.070, 3.857, 4.500])
 _AD_KNOWN_SIG = np.array([25.0, 15.0, 10.0, 5.0, 2.5, 1.0, 0.5]) / 100.0
+
+
+def _ad_cdf(n, z):
+    """``P(A^2 < z)`` for a fully specified null at sample size ``n``: Marsaglia & Marsaglia
+    (2004) asymptotic ``adinf`` plus their finite-n ``errfix`` correction."""
+    z = float(z)
+    if z <= 0.0:
+        return 0.0
+    if z < 2.0:
+        x = math.exp(-1.2337141 / z) / math.sqrt(z) * (2.00012 + (.247105 - (.0649821 - (
+            .0347962 - (.011672 - .00168691 * z) * z) * z) * z) * z)
+    else:
+        x = math.exp(-math.exp(1.0776 - (2.30695 - (.43424 - (.082433 - (
+            .008056 - .0003146 * z) * z) * z) * z) * z))
+    if x > 0.8:
+        fix = (-130.2137 + (745.2337 - (1705.091 - (1950.646 - (1116.360 - 255.7844 * x) * x)
+                                       * x) * x) * x) / n
+    else:
+        c = 0.01265 + 0.1757 / n
+        if x < c:
+            t = x / c
+            t = math.sqrt(t) * (1.0 - t) * (49 * t - 102)
+            fix = t * (0.0037 / (n * n) + 0.00078 / n + 0.0006) / n
+        else:
+            t = (x - c) / (0.8 - c)
+            t = -0.00022633 + (6.54034 - (14.6538 - (14.458 - (8.259 - 1.91864 * t) * t) * t)
+                                * t) * t
+            fix = t * (0.04213 + 0.01365 / n) / n
+    return min(max(x + fix, 0.0), 1.0)
 
 
 class AndersenDarling(NonparametricTest):
@@ -473,9 +502,8 @@ class AndersenDarling(NonparametricTest):
     interpolation as ``method="interpolate"``). ``dist=`` a
     :class:`~stochpylib.distributions._base.Distribution` instance or a plain
     CDF callable tests against a *fully specified* reference distribution
-    (no fitting); its p-value is interpolated from the case-0 asymptotic
-    critical-value table (D'Agostino & Stephens 1986, Table 4.2) -- an
-    approximation, documented in the module README.
+    (no fitting); its p-value is ``1 - P(A^2 < a2)`` from the Marsaglia &
+    Marsaglia (2004) CDF with their finite-n correction (accurate for any n).
 
     ``k_sample=True`` runs the k-sample Anderson-Darling test (Scholz &
     Stephens 1987, midrank variant), matching
@@ -516,7 +544,10 @@ class AndersenDarling(NonparametricTest):
 
         i = np.arange(1, n + 1)
         A2 = -n - np.sum((2 * i - 1.0) / n * (logcdf + logsf[::-1]))
-        pvalue = float(np.clip(np.interp(A2, crit, sig), sig.min(), sig.max()))
+        if self.dist in ("norm", "expon"):
+            pvalue = float(np.clip(np.interp(A2, crit, sig), sig.min(), sig.max()))
+        else:
+            pvalue = float(np.clip(1.0 - _ad_cdf(n, A2), 0.0, 1.0))
         return TestResult(float(A2), pvalue, None, f"data follow {self.dist!r}",
                            "Anderson-Darling", extras={"critical_values": crit,
                                                         "significance_levels": sig})
@@ -599,11 +630,55 @@ def _cdf_cvm_inf(x):
     return tot
 
 
+def _psi1_mod(x):
+    """Csorgo & Faraway (1996) eq. 1.10 without its ``V(x)/12`` term (added by ``_cdf_cvm``)."""
+    def ed2(y):
+        z = y ** 2 / 4
+        return np.exp(-z) * (y / 2) ** 1.5 * (special.kv(0.25, z) + special.kv(0.75, z))             / np.sqrt(np.pi)
+
+    def ed3(y):
+        z = y ** 2 / 4
+        return np.exp(-z) / np.sqrt(np.pi) * (y / 2) ** 2.5 * (
+            2 * special.kv(0.25, z) + 3 * special.kv(0.75, z) - special.kv(1.25, z))
+
+    def ak(k, xx):
+        m = 2 * k + 1
+        sx = 2 * np.sqrt(xx)
+        y1, y2 = xx ** 0.75, xx ** 1.25
+        g = special.gamma(k + 0.5)
+        return (m * g * ed2((4 * k + 3) / sx) / (9 * y1)
+                + g * ed3((4 * k + 1) / sx) / (72 * y2)
+                + 2 * (m + 2) * special.gamma(k + 1.5) * ed3((4 * k + 5) / sx) / (12 * y2)
+                + 7 * m * g * ed2((4 * k + 1) / sx) / (144 * y1)
+                + 7 * m * g * ed2((4 * k + 5) / sx) / (144 * y1))
+
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    tot = np.zeros_like(x)
+    cond = np.ones_like(x, dtype=bool)
+    k = 0
+    while np.any(cond) and k < 300:
+        z = -ak(k, x[cond]) / (np.pi * special.gamma(k + 1))
+        tot[cond] += z
+        cond[cond] = np.abs(z) >= 1e-7
+        k += 1
+    return tot
+
+
+def _cdf_cvm(x, n):
+    """CDF of the one-sample Cramer-von Mises statistic at sample size ``n`` (Csorgo &
+    Faraway 1996: ``F_n = F_inf (1 + 1/(12 n)) + psi_1 / n`` on the support ``(1/(12 n), n/3)``)."""
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    y = np.zeros_like(x)
+    sup = (1.0 / (12 * n) < x) & (x < n / 3.0)
+    y[sup] = _cdf_cvm_inf(x[sup]) * (1 + 1.0 / (12 * n)) + _psi1_mod(x[sup]) / n
+    y[x >= n / 3.0] = 1.0
+    return y
+
+
 class CramerVonMises(NonparametricTest):
     """Cramer-von Mises goodness-of-fit: one-sample (``fit(x, cdf)``, statistic
     matches ``scipy.stats.cramervonmises`` exactly; p-value from the
-    asymptotic null distribution, an approximation for small n -- see the
-    module README) or two-sample (``fit(x, y)``, matches
+    finite-sample null distribution of Csorgo & Faraway 1996) or two-sample (``fit(x, y)``, matches
     ``scipy.stats.cramervonmises_2samp(method="asymptotic")`` exactly).
     """
 
@@ -622,7 +697,7 @@ class CramerVonMises(NonparametricTest):
         i = np.arange(1, n + 1)
         u = (2 * i - 1) / (2.0 * n)
         w = 1.0 / (12 * n) + np.sum((u - F) ** 2)
-        p = float(np.clip(1.0 - _cdf_cvm_inf(np.array([w]))[0], 0.0, 1.0))
+        p = float(np.clip(1.0 - _cdf_cvm(np.array([w]), n)[0], 0.0, 1.0))
         return TestResult(float(w), p, None, "data follow the specified distribution",
                            "Cramer-von Mises")
 

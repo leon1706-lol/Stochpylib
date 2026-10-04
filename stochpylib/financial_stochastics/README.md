@@ -97,21 +97,16 @@ dependencies.
   - Excluded by design: `LongstaffSchwartz` (regression needs every path together),
     QMC scrambling, the greeks (dict-returning), VaR/ES (quantile-based).
 
-## Known limitations
+## New in V0.20.5
 
-- `BlackKarasinski` has no closed-form zero-coupon bond price (log-OU short
-  rate); `zcb_price` is Monte Carlo only.
-- `RoughBergomi` uses the exact joint-Gaussian Cholesky simulation scheme,
-  not the faster hybrid scheme of Bennedsen-Lunde-Pakkanen (2017) — accurate
-  but `O(N^2)` in the number of time steps per path batch.
-- `LongstaffSchwartz.price()`'s standard error is the plain in-sample
-  Monte Carlo standard error of the realized cash flows, which is known to
-  be slightly optimistic (the regression is fit and evaluated on the same
-  paths) — adequate for the library's stated ≥3 SE testing convention, not a
-  duality-gap-certified bound.
-- `LMM.simulate` drift is the spot-measure Euler approximation (not exact);
-  caplet prices from it match Black's formula to a few basis points at
-  `substeps=4`, not to machine precision.
+- **`BlackKarasinski.zcb_price(method="pde")`** (Crank-Nicolson on `ln r` with upwinding), alongside the Monte Carlo default.
+- **`RoughBergomi(scheme="cholesky"|"hybrid"|"auto")`**: the Bennedsen-Lunde-Pakkanen hybrid scheme with FFT convolution (`auto` switches above 500 steps).
+- **`LongstaffSchwartz.price(out_of_sample=True, upper_bound=True)`**: an independent-path low estimate and an Andersen-Broadie dual upper bound (`extras["upper"]`, `"duality_gap"`).
+- **`LMM.simulate(scheme="pc")`** (Hunter-Jaeckel-Joshi predictor-corrector, the default) removes most of the Euler drift bias; `"euler"` remains.
+
+## Notes
+
+- The Longstaff-Schwartz in-sample standard error is slightly optimistic; use the out-of-sample estimate and the duality gap for a defensible bracket.
 
 Spec: vault `Modules/financial_stochastics.md` (private). Tests:
 `tests/financial_stochastics/tests.py`.

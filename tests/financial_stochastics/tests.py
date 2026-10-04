@@ -1273,3 +1273,77 @@ class TestParallelAndGPURetrofit:
         else:
             with pytest.raises(ImportError):
                 m.simulate_paths(500, 30, random_state=9, backend="torch")
+
+
+@pytest.mark.slow
+
+
+def test_black_karasinski_pde_matches_monte_carlo_converges_and_has_the_deterministic_limit():
+    from scipy import integrate
+    bk = fs_rate.BlackKarasinski(r0=0.04, kappa=0.5, theta=0.05, sigma=0.4)
+    pde = bk.zcb_price(2.0, method="pde")
+    mc = bk.zcb_price(2.0, N=200, n_paths=300_000, random_state=1)
+    assert abs(pde - mc.estimate) < 3 * mc.std_error + 5e-5
+    errs = [abs(bk.zcb_price_pde(2.0, n_x=n, n_t=n) - bk.zcb_price_pde(2.0, n_x=1600, n_t=1600))
+            for n in (50, 100, 200, 400)]
+    assert errs[0] > errs[1] > errs[2] > errs[3]
+    det = fs_rate.BlackKarasinski(r0=0.04, kappa=0.5, theta=0.05, sigma=0.02)
+    a, x0 = math.log(0.05), math.log(0.04)
+    exact = math.exp(-integrate.quad(lambda t: math.exp(a + (x0 - a) * math.exp(-0.5 * t)), 0, 2.0)[0])
+    assert det.zcb_price_pde(2.0, n_x=800, n_t=800) == pytest.approx(exact, abs=1e-3)
+    with pytest.raises(ValueError):
+        bk.zcb_price(1.0, method="bogus")
+
+
+def test_rough_bergomi_hybrid_scheme_has_the_exact_marginal_variance_and_matches_cholesky_prices():
+    rb = fs_vol.RoughBergomi(S0=100, xi0=0.04, eta=1.5, rho=-0.7, H=0.1)
+    n = 40_000
+    Y, W = rb._hybrid_draws(1.0, 100, n, np.random.default_rng(1))
+    t = np.linspace(0.01, 1.0, 100)
+    for i in (0, 9, 49, 99):
+        ratio = np.var(Y[:, i]) / t[i] ** 0.2
+        assert abs(ratio - 1.0) < 4 * math.sqrt(2.0 / n) + 0.02
+    assert np.corrcoef(Y[:, 99], W[:, 99])[0, 1] == pytest.approx(
+        math.sqrt(0.2) / 0.6, abs=0.03)
+    c = rb.call_price_mc(100, 1.0, n_paths=40_000, N=60, random_state=2, scheme="cholesky")
+    h = rb.call_price_mc(100, 1.0, n_paths=40_000, N=60, random_state=3, scheme="hybrid")
+    assert abs(c.estimate - h.estimate) < 3 * math.hypot(c.std_error, h.std_error)
+    assert rb.simulate(1.0, N=700, n_paths=50, random_state=1).shape == (50, 701)
+    with pytest.raises(ValueError):
+        rb.simulate(1.0, N=10, scheme="bogus")
+
+
+def test_lmm_predictor_corrector_removes_the_euler_drift_bias_of_caplet_prices():
+    forwards, tau, vols = np.full(6, 0.06), np.ones(6), np.full(6, 0.3)
+    lmm = fs_rate.LMM(forwards, tau, vols, beta=0.1)
+    err = {}
+    for scheme in ("pc", "euler"):
+        paths = lmm.simulate(300_000, substeps=1, random_state=4, scheme=scheme)
+        errs = []
+        for i in (1, 2, 3, 4, 5):
+            pay = tau[i] * np.maximum(paths[:, i, i] - 0.06, 0.0)
+            num = np.ones(len(pay))
+            for k in range(i + 1):
+                num *= 1.0 + tau[k] * paths[:, k, k]
+            x = pay / num
+            se = x.std() / math.sqrt(len(x))
+            errs.append((x.mean() - lmm.caplet_price_black(i, 0.06)) / se)
+        err[scheme] = np.array(errs)
+    assert np.all(np.abs(err["pc"]) < 3.5)
+    assert np.mean(np.abs(err["pc"])) < np.mean(np.abs(err["euler"]))
+    with pytest.raises(ValueError):
+        lmm.simulate(10, scheme="bogus")
+
+
+def test_lsm_out_of_sample_and_andersen_broadie_bounds_bracket_the_binomial_price():
+    ref = fs_op.BinomialTree(100, 100, 1, 0.05, 0.2, n_steps=2000).put_price(american=True)
+    ls = fs_op.LongstaffSchwartz(100, 100, 1, 0.05, 0.2, n_steps=50)
+    res = ls.price("put", n_paths=60_000, random_state=1, out_of_sample=True, upper_bound=True,
+                   n_nested=100, n_paths_upper=500)
+    assert res.estimate <= ref + 3 * res.std_error
+    assert res.extras["upper"] >= ref - 3 * res.extras["upper_se"]
+    assert res.extras["duality_gap"] == pytest.approx(res.extras["upper"] - res.estimate)
+    assert res.extras["duality_gap"] < 0.6
+    assert res.extras["in_sample"] >= res.estimate - 3 * res.std_error
+    plain = ls.price("put", n_paths=20_000, random_state=2)
+    assert not plain.extras or "upper" not in plain.extras

@@ -50,46 +50,19 @@ execution, reproducibility, data cleaning, serialization, interop). See
 
 ## Known Limitations
 
-- **PyPI lags the repository** (`0.6.4` published vs. `0.20.0` here — no tag pushed since the
-  early modules). Install from source for the current code; see [Download](#download).
-- **`utils`'s pandas/torch/jax/numba/cupy interop is lazy, confined to `utils/_backends.py`**,
-  and never a runtime dependency; `cupy` is untested on real GPU hardware (CI fakes it).
-  `n_jobs=`/`backend=` results are reproducible but not bit-identical to the legacy serial
-  stream (`n_jobs=None`/`backend=None`, the defaults, are unaffected). `goodness_of_fit`
-  p-values aren't corrected for estimated parameters. `queueing`'s unseeded calls no longer
-  use hidden default seeds. Details: `stochpylib/utils/README.md`.
-- **`viz` renders natively to SVG; matplotlib is optional**, backing only
-  `.to_matplotlib()`/`.save()`. No interactivity, no 3-D, approximate SVG text metrics.
-- **`statistics`'s two-sample KS p-value uses the classical asymptotic formula**, not
-  scipy's finite-sample refinement (no `scipy.special` equivalent exists).
-- **Multivariate distributions expose `.pdf()` (not `.pmf()`) and omit `.mgf()/.cf()`** —
-  the one sanctioned interface deviation.
-- **GP expectation propagation is experimental** — prefer Laplace or VI.
-- **`advanced_mcmc` has no built-in autodiff** — finite differences by default;
-  `utils.torch_interface`/`jax_interface` supply exact gradients when installed.
-- **`numerical_methods`'s `FEniCS_Interface` solves natively by default** (FEniCS only for
-  `.to_fenics()`); its BDF solver is fixed-step, 2-D elements are P1-only.
-- **The full test suite is slow** (tens of minutes locally — GARCH/VARMA/vine-copula
-  convergence tests); CI runs the same suite every push, so slow-but-green is normal.
-- **`bayesian` has no autodiff or general-purpose PPL** — non-conjugate posteriors use a
-  numerical grid, Laplace, VI, importance sampling or MCMC; `MixtureModel`/`DirichletProcess`
-  cover Gaussian/1-D Poisson only; `BayesianNetwork` is discrete-only.
-- **`robust_statistics`'s randomized estimators fall back to seeded subsampling** above
-  5000 candidate subsets (`MCD`/`MVE`/`LTS`/`RANSAC`/etc.); `OGK` isn't affine equivariant;
-  `Sn`/`Qn` estimators aren't sub-quadratic.
-- **`nonparametric`'s Anderson-Darling/Cramér-von Mises p-values use asymptotic/table
-  approximations**, not finite-sample corrections; local regressors are O(n) per query.
-- **`optimization`'s metaheuristics (CMA-ES/DE/SA) are single-run**, with no restart
-  schemes; `InteriorPoint` needs a feasible start; no autodiff means O(dim²)
-  finite-difference Hessians.
-- **`experimental_design`'s optimal designs are multi-start point-exchange** (local optima
-  only); coverage gaps in some `BoxBehnken`/`GraecoLatin`/`Plackett_Burman` orders; plots
-  are data-only with a `viz`-backed `to_figure()`.
-- **`spatial_statistics` supports box observation windows only**; `CoKriging` is
-  Markov-Model-1 with one secondary variable; cluster point processes fit by minimum
-  contrast, not closed form.
+- **`GPUBackend("cupy")` has not been validated on real GPU hardware.** CI exercises it only
+  through an injected fake module (hosted runners have no GPU); every other optional backend
+  (pandas, torch, jax, numba, matplotlib) runs for real in its own CI job.
+- **PyPI lags the repository** (`0.6.4` published; `0.20.5` is the repository version) until
+  the `v0.20.5` tag is pushed. Install from source for the current code; see
+  [Download](#download).
 
-Per-module detail for every bullet above lives in that module's own README (linked in
+Every other capability gap listed in earlier versions is closed in V0.20.5; the properties
+that remain by mathematics or design (for example Tracy-Widom finite-size corrections, the
+`O(n^3)` global kriging system, exact optimal-design NP-hardness) are documented under
+"Notes" in each module's own README.
+
+Per-module detail lives in that module's own README (linked in
 [Module Documentation](#module-documentation)); exact per-name spec status is in
 [`development/Implementation-Checklist.md`](development/Implementation-Checklist.md).
 
@@ -185,7 +158,7 @@ For local development (this repo cloned, a virtual environment active):
 pip install -e ".[dev]"     # runtime deps + pytest
 pytest tests/ -v            # full test suite must be green before you start changing things
 spl --version               # verify your editable install
-spl --test                  # embedded self-check (291 checks), no pytest needed
+spl --test                  # embedded self-check (297 checks), no pytest needed
 ```
 
 Then implement or improve one module at a time and run the wrap-up procedure described in
@@ -278,7 +251,7 @@ flowchart TB
     B --> B3["spl console CLI (cli.py)"]
     C["Testing"] --> C1["pytest (tests/, outside the package)"]
     C --> C2["scipy.stats / statsmodels / lifelines as test oracles"]
-    C --> C3["spl --test embedded self-check (291 checks)"]
+    C --> C3["spl --test embedded self-check (297 checks)"]
     D["CI / release"] --> D1["GitHub Actions: ci.yml, publish.yml, release.yml"]
     E["Design vault"] --> E1["Stochpylib-Obsidian-Vault (private, generated code graph)"]
 ```
@@ -397,7 +370,7 @@ conventions and its documented limitations — this table is the index:
 pytest tests/ -v
 ```
 
-**2937 passed / 2 skipped** (the 2 skips are documented VonMises/Kumaraswamy scipy
+**3453 passed / 2 skipped** (the 2 skips are documented VonMises/Kumaraswamy scipy
 cross-checks, covered by dedicated checks instead).
 
 - Deterministic — fixed seeds everywhere, lives outside the installed package.
@@ -408,6 +381,7 @@ cross-checks, covered by dedicated checks instead).
   per public name, guarded so a new name can't ship without one.
 - CI runs one visible `smoke (<module>)` job per module (oracle suite + sweep + `spl demo`).
 - `spl --test` re-verifies any installation in seconds, no pytest needed.
+- Fast local loop: `pytest tests/ -m "not slow"` skips the longest statistical tests (CI runs everything).
 
 ## CLI Reference
 
@@ -425,7 +399,7 @@ Every install (PyPI wheel or `pip install -e .`) registers one console command, 
 
 ```bash
 $ spl --version
-0.20.0
+0.20.5
 latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 ```
 
@@ -440,7 +414,7 @@ latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 
 ```bash
 $ spl --version --list
-0.20.0
+0.20.5
 latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 3 published versions:
   0.1.0
@@ -454,7 +428,7 @@ latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 
 ### `spl --test`
 
-- The embedded self-check suite shipped inside the wheel (**291 checks**): package sanity,
+- The embedded self-check suite shipped inside the wheel (**297 checks**): package sanity,
   per-module spec conformance, one closed-form spot check per distribution family, Monte
   Carlo convergence sanity, cross-module workflows, offline CLI-helper logic.
 - Works after any `pip install` — no pytest, no source checkout — the quickest way to
@@ -565,7 +539,8 @@ Publishing.
 
 All 23 modules of the design spec are implemented (794/794 public names). Ongoing work:
 
-- Close the documented [Known Limitations](#known-limitations) above.
+- Validate `GPUBackend("cupy")` on real CUDA hardware (the one open item in
+  [Known Limitations](#known-limitations)) and publish the `v0.20.5` release to PyPI.
 - Whatever [`todo.md`](todo.md) sets as the next objective.
 
 Full history: [`development/CHANGELOG.md`](development/CHANGELOG.md).

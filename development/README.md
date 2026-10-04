@@ -14,6 +14,8 @@ working on the library — they hold the structure and plan context.
 | [`Probleme.md`](Probleme.md) | Audit log of bugs and infrastructure issues, each with a severity rating (1–10) and a status from the legend at the top (fixed / partial / closed). Add an entry for every bug you find and fix |
 | [`Implementation-Checklist.md`](Implementation-Checklist.md) | Every planned module/submodule/public name as checkboxes — the single-glance progress tracker (currently 794/794). Update it whenever you implement |
 
+Helper scripts live in [`scripts/`](scripts/README.md).
+
 All twenty-three modules are complete and tested (794/794 spec names) — see
 [`Implementation-Checklist.md`](Implementation-Checklist.md) for the authoritative
 per-name state.

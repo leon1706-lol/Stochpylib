@@ -128,6 +128,53 @@ class _LocScaleT:
         return f"_LocScaleT(df={self.df:.3g}, loc={self.loc:.3g}, scale={self.scale:.3g})"
 
 
+class _CompoundGamma:
+    """Predictive of a ``Gamma(shape=k, rate=theta)`` draw with ``theta ~ Gamma(alpha, rate=beta)``:
+    ``Y = beta * W`` with ``W ~ BetaPrime(k, alpha)``, i.e. ``Y = (beta k / alpha) F(2k, 2 alpha)``,
+    built on ``distributions.F`` (the library has no beta-prime class)."""
+
+    is_discrete = False
+
+    def __init__(self, k, alpha, beta):
+        if k <= 0 or alpha <= 0 or beta <= 0:
+            raise ValueError("k, alpha and beta must be > 0")
+        from stochpylib.distributions import F
+        self.k, self.alpha, self.beta = float(k), float(alpha), float(beta)
+        self._scale = self.beta * self.k / self.alpha
+        self._f = F(2.0 * self.k, 2.0 * self.alpha)
+
+    def support(self):
+        return (0.0, np.inf)
+
+    def pdf(self, x):
+        x = np.asarray(x, dtype=float)
+        return self._f.pdf(x / self._scale) / self._scale
+
+    def cdf(self, x):
+        return self._f.cdf(np.asarray(x, dtype=float) / self._scale)
+
+    def ppf(self, q):
+        return self._scale * np.asarray(self._f.ppf(q))
+
+    def rvs(self, size=1, random_state=None):
+        return self._scale * np.asarray(self._f.rvs(size, random_state=random_state))
+
+    def mean(self):
+        return self.beta * self.k / (self.alpha - 1.0) if self.alpha > 1 else np.nan
+
+    def var(self):
+        if self.alpha <= 2:
+            return np.inf
+        k, a = self.k, self.alpha
+        return self.beta ** 2 * k * (k + a - 1.0) / ((a - 2.0) * (a - 1.0) ** 2)
+
+    def std(self):
+        return np.sqrt(self.var())
+
+    def __repr__(self):
+        return f"_CompoundGamma(k={self.k:.3g}, alpha={self.alpha:.3g}, beta={self.beta:.3g})"
+
+
 class _NormalInverseGamma:
     """Normal-Inverse-Gamma(mu, kappa, alpha, beta): mu | sigma2 ~ N(mu0, sigma2/kappa),
     sigma2 ~ InvGamma(alpha, scale=beta). The conjugate joint prior/posterior for a normal

@@ -98,26 +98,18 @@ to_json(est, path="estimate.json")
   function that actually needs it is called, and a missing or broken one raises one
   clear `ImportError` naming the extra to install.
 
-## Known limitations
+## New in V0.20.5
 
-- **`Generator`/`SeedSequence` are numpy's own classes**, re-exported for convenience —
-  not stochpylib wrappers, so numpy's own documentation/semantics apply directly.
-- **cupy is exercised in CI only through an injected fake module** (GitHub Actions
-  runners have no GPU); `GPUBackend("cupy")` itself is untested against real hardware.
-- **`goodness_of_fit`'s KS/Anderson-Darling/Cramer-von Mises p-values are not corrected
-  for parameters estimated from the same data** (no Lilliefors-type correction) — treat
-  them as approximate when `dist` was fit to `data` itself, as `fit()` -> `goodness_of_fit()`
-  naturally does.
-- **`missing_imputation`'s `"mice"` is capped at 20 chained iterations** regardless of
-  `max_iter`, and its per-column model is always OLS (no logistic/count-model chaining
-  for categorical/count columns).
-- **`JIT_compile(backend="jax")`/`jax_interface`/`GPUBackend("jax")` enable
-  `jax_enable_x64` globally** the first time any of them runs, a documented jax-wide
-  side effect (jax defaults to float32 otherwise).
-- **`torch_interface`/`jax_interface` distribution mapping is a fixed list** (Normal,
-  Exponential, Gamma, Beta, Uniform, LogNormal, Student_t, Laplace, Cauchy, Poisson,
-  Bernoulli, Binomial for torch; a smaller `jax.scipy.stats`-backed subset for jax) — any
-  other `Distribution` raises a `TypeError` naming the supported set.
+- **Native automatic differentiation**: `grad`, `jacobian`, `hessian`, `value_and_grad` (forward-mode jets with exact second derivatives; `AutodiffError` and a finite-difference fallback for unsupported callables). It powers `gradient="auto"` across `advanced_mcmc`, `optimization`, `numerical_methods`, `bayesian`, `survival`, `timeseries` and `statistics`.
+- **`goodness_of_fit(correction="auto")`** bootstraps the KS/AD/CvM p-values when parameters were estimated from the data (Lilliefors-type correction; `extras["p_uncorrected"]`).
+- **`missing_imputation`**: real `max_iter`/`tol` handling, per-column logistic/Poisson/Bayesian-OLS models for `"mice"`, multiple imputation (`n_imputations`), and an EM M-step with the conditional-covariance term.
+- **`torch_interface`/`jax_interface`** map many more distributions (subclasses by MRO) and wrap any other `Distribution` generically; `jax` runs inside a scoped float64 context.
+
+## Notes
+
+- `Generator`/`SeedSequence` are numpy's own classes, re-exported for convenience; numpy's semantics apply.
+- Results are independent of the worker count by design (`n_jobs=` spawns per-task streams); `n_jobs=None` keeps the single legacy stream. The thread/process choice is `parallel_backend=` (default `"thread"`).
+- `cupy` is exercised in CI only through an injected fake module (GitHub runners have no GPU); `GPUBackend("cupy")` has not been validated on real hardware.
 
 Spec: vault `Modules/utils.md` (private). Tests: `tests/utils/tests.py` (oracles:
 `scipy.stats`, `scipy.special`, real pandas), `tests/utils/e2e.py` (API sweep), and

@@ -9,7 +9,9 @@ import numpy as np
 from scipy import optimize
 
 from stochpylib._parallel import parallelizable
-from stochpylib.financial_stochastics._common import _bs_price, _mc_result, _norm_cdf, _rng
+from stochpylib.financial_stochastics._common import (
+    _bs_price, _mc_result, _norm_cdf, _rng, _solve_tridiagonal,
+)
 
 __all__ = [
     "HullWhiteModel", "CIRProcess", "VasicekModel", "HoLeeModel",
@@ -473,8 +475,11 @@ class G2ppModel:
 
 
 class BlackKarasinski:
-    """``d ln r = kappa (ln theta - ln r) dt + sigma dW`` — no closed-form ZCB;
-    priced by Monte Carlo (log-space exact OU simulation)."""
+    """``d ln r = kappa (ln theta - ln r) dt + sigma dW`` -- no closed-form ZCB. ``zcb_price`` is a
+    Monte Carlo estimate (log-space exact OU simulation) by default; ``method="pde"`` (or
+    :meth:`zcb_price_pde`) solves the pricing PDE ``u_tau = kappa (ln theta - x) u_x +
+    sigma^2/2 u_xx - e^x u`` (``x = ln r``, ``u = 1`` at maturity) with Crank-Nicolson on a
+    uniform ``x`` grid and returns a plain float."""
 
     def __init__(self, r0, kappa, theta, sigma):
         if r0 <= 0 or kappa <= 0 or theta <= 0 or sigma <= 0:
@@ -504,8 +509,46 @@ class BlackKarasinski:
         Var_x = sigma**2 * (1.0 - ekt**2) / (2.0 * kappa) if kappa > 1e-10 else sigma**2 * t
         return math.exp(E_x + 0.5 * Var_x)
 
+    def zcb_price_pde(self, T, n_x=400, n_t=400, width=8.0):
+        """Zero-coupon bond price ``E exp(-int_0^T r dt)`` by Crank-Nicolson on ``x = ln r``
+        (grid spacing aligned so ``ln r0`` is a node; Dirichlet ``u = 1`` at ``r -> 0`` and ``u = 0`` at
+        large ``r``; ``width`` stationary standard deviations on each side)."""
+        kappa, sigma = self.kappa, self.sigma
+        a = math.log(self.theta)
+        x0 = math.log(self.r0)
+        sd = sigma / math.sqrt(2.0 * kappa)
+        half = width * sd + abs(x0 - a)
+        lo, hi = min(x0, a) - half, max(x0, a) + half
+        h = (hi - lo) / n_x
+        k_lo = int(math.ceil((x0 - lo) / h))
+        x = x0 + h * (np.arange(n_x + 1) - k_lo)
+        idx0 = k_lo
+        dtau = T / n_t
+        drift = kappa * (a - x[1:-1])
+        # upwinding where convection dominates the diffusion on a cell
+        diff = np.maximum(0.5 * sigma ** 2, 0.5 * np.abs(drift) * h)
+        low = diff / h ** 2 - drift / (2.0 * h)
+        mid = -2.0 * diff / h ** 2 - np.exp(x[1:-1])
+        up = diff / h ** 2 + drift / (2.0 * h)
+        u = np.ones(n_x + 1)
+        u[-1] = 0.0
+        for _ in range(n_t):
+            rhs = u[1:-1] + 0.5 * dtau * (low * u[:-2] + mid * u[1:-1] + up * u[2:])
+            lower = np.concatenate([[0.0], -0.5 * dtau * low[1:]])
+            diag = 1.0 - 0.5 * dtau * mid
+            upper = np.concatenate([-0.5 * dtau * up[:-1], [0.0]])
+            rhs[0] += 0.5 * dtau * low[0] * 1.0
+            u[1:-1] = _solve_tridiagonal(lower, diag, upper, rhs)
+            u[0] = 1.0
+            u[-1] = 0.0
+        return float(u[idx0])
+
     @parallelizable("n_paths")
-    def zcb_price(self, T, N=100, n_paths=100_000, random_state=None):
+    def zcb_price(self, T, N=100, n_paths=100_000, random_state=None, method="mc"):
+        if method == "pde":
+            return self.zcb_price_pde(T)
+        if method != "mc":
+            raise ValueError("method must be 'mc' or 'pde'")
         r = self.simulate(T, N=N, n_paths=n_paths, random_state=random_state)
         dt = T / N
         integral = np.trapezoid(r, dx=dt, axis=1) if hasattr(np, "trapezoid") \
@@ -536,16 +579,19 @@ class LMM:
     def discount_factors(self):
         return np.cumprod(1.0 / (1.0 + self.tau * self.forwards))
 
-    def simulate(self, n_paths, substeps=4, random_state=None):
-        """Spot-measure log-Euler simulation over the tenor structure.
+    def simulate(self, n_paths, substeps=4, random_state=None, scheme="pc"):
+        """Spot-measure simulation over the tenor structure.
 
-        Forward ``F_j`` is stochastic until its own reset date ``T_j`` and
-        frozen (constant) thereafter — the output at step ``j*substeps``
-        (time ``T_j``) is therefore its realized fixing. Drift during period
-        ``p = [T_p, T_{p+1})`` runs over the still-live forwards
-        ``j >= p+1``, summing correlated forwards ``k`` from ``p+1`` to ``j``
-        (the standard spot-LIBOR-measure LMM drift).
+        Forward ``F_j`` is stochastic until its own reset date ``T_j`` and frozen (constant) thereafter
+        -- the output at step ``j*substeps`` (time ``T_j``) is therefore its realized fixing. Drift during
+        period ``p = [T_p, T_{p+1})`` runs over the still-live forwards ``j >= p+1``, summing correlated
+        forwards ``k`` from ``p+1`` to ``j`` (the standard spot-LIBOR-measure LMM drift).
+        ``scheme="pc"`` (default) is the predictor-corrector of Hunter, Jaeckel & Joshi (2001): the drift
+        is averaged between the start of the step and a predicted end point, removing the leading Euler
+        drift bias; ``scheme="euler"`` freezes the drift at the start of the step.
         """
+        if scheme not in ("pc", "euler"):
+            raise ValueError("scheme must be 'pc' or 'euler'")
         rng = _rng(random_state)
         n = self.n
         L = np.linalg.cholesky(self.corr + 1e-12 * np.eye(n))
@@ -553,20 +599,30 @@ class LMM:
         out = np.empty((n_paths, n * substeps + 1, n))
         out[:, 0, :] = F
         step_idx = 1
+        tau, vols = self.tau, self.vols
+
+        def drift(Fm, live, clow):
+            A = tau[live] * vols[live] * Fm[:, live] / (1.0 + tau[live] * Fm[:, live])
+            return vols[live] * (A @ clow.T)
+
         for p in range(n):
-            dt = self.tau[p] / substeps
+            dt = tau[p] / substeps
             sqrt_dt = math.sqrt(dt)
-            live = list(range(p + 1, n))
+            live = np.arange(p + 1, n)
+            clow = np.tril(self.corr[np.ix_(live, live)]) if live.size else np.zeros((0, 0))
             for _ in range(substeps):
                 Z = rng.standard_normal((n_paths, n)) @ L.T
-                for j in live:
-                    acc = np.zeros(n_paths)
-                    for k in range(p + 1, j + 1):
-                        acc += (self.corr[j, k] * self.tau[k] * self.vols[k] * F[:, k]
-                               / (1.0 + self.tau[k] * F[:, k]))
-                    drift = self.vols[j] * acc
-                    F[:, j] = F[:, j] * np.exp((drift - 0.5 * self.vols[j] ** 2) * dt
-                                               + self.vols[j] * sqrt_dt * Z[:, j])
+                if live.size:
+                    shock = vols[live] * sqrt_dt * Z[:, live]
+                    d0 = drift(F, live, clow)
+                    F_new = F[:, live] * np.exp((d0 - 0.5 * vols[live] ** 2) * dt + shock)
+                    if scheme == "pc":
+                        Fp = F.copy()
+                        Fp[:, live] = F_new
+                        d1 = drift(Fp, live, clow)
+                        F_new = F[:, live] * np.exp((0.5 * (d0 + d1) - 0.5 * vols[live] ** 2) * dt
+                                                    + shock)
+                    F[:, live] = F_new
                 out[:, step_idx, :] = F
                 step_idx += 1
         return out

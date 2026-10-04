@@ -157,8 +157,8 @@ class ADVI:
         if rank not in ("mean-field", "full"):
             raise ValueError("rank must be 'mean-field' or 'full'")
         self.rank = rank
-        self.lower = np.full(dim, -np.inf) if lower is None else np.asarray(lower, dtype=float)
-        self.upper = np.full(dim, np.inf) if upper is None else np.asarray(upper, dtype=float)
+        self.lower = np.full(dim, -np.inf) if lower is None else             np.array(np.broadcast_to(np.asarray(lower, dtype=float), (dim,)))
+        self.upper = np.full(dim, np.inf) if upper is None else             np.array(np.broadcast_to(np.asarray(upper, dtype=float), (dim,)))
         self.n_iter = int(n_iter)
         self.n_mc = int(n_mc)
         self.lr = float(lr)
@@ -248,13 +248,43 @@ class ADVI:
             zeta = self.mean_ + eps @ self.scale_tril_.T
         return np.array([self.transform(z) for z in zeta])
 
+    def _inverse_transform(self, theta):
+        """Constrained theta -> unconstrained zeta, with ``log|dtheta/dzeta|`` per coordinate."""
+        zeta = np.empty_like(theta)
+        for i in range(len(theta)):
+            a, b = self.lower[i], self.upper[i]
+            t = theta[i]
+            if np.isneginf(a) and np.isposinf(b):
+                zeta[i] = t
+            elif np.isposinf(b):
+                zeta[i] = np.log(t - a) if t > a else -np.inf
+            elif np.isneginf(a):
+                zeta[i] = np.log(b - t) if t < b else -np.inf
+            else:
+                u = (t - a) / (b - a)
+                zeta[i] = special.logit(u) if 0.0 < u < 1.0 else -np.inf
+        return zeta
+
     def log_prob(self, theta):
+        """Log density of the fitted approximation at ``theta`` in the constrained space: the
+        Gaussian in the unconstrained space minus the log-Jacobian of the bound transform."""
         theta = np.atleast_2d(np.asarray(theta, dtype=float))
         out = np.empty(len(theta))
         for i, t in enumerate(theta):
-            # Density is reported only in the unconstrained-Gaussian sense (std_/scale_tril_); no
-            # numerical inversion needed.
-            out[i] = float("nan")
+            zeta = self._inverse_transform(t)
+            if not np.all(np.isfinite(zeta)):
+                out[i] = -np.inf
+                continue
+            _, logJ = _transform_bounds(zeta, self.lower, self.upper)
+            d = zeta - self.mean_
+            if self.rank == "mean-field":
+                quad = float(np.sum((d / self.std_) ** 2))
+                logdet = float(np.sum(np.log(self.std_)))
+            else:
+                sol = np.linalg.solve(self.scale_tril_, d)
+                quad = float(sol @ sol)
+                logdet = float(np.sum(np.log(np.abs(np.diag(self.scale_tril_)))))
+            out[i] = -0.5 * quad - logdet - self.dim * _HALF_LOG_2PI - float(logJ.sum())
         return out
 
     def __repr__(self):
@@ -331,8 +361,10 @@ class NormalizingFlows:
     """
 
     def __init__(self, log_prob, dim, n_layers=4, grad_log_prob=None, n_iter=2000, n_mc=128,
-                 lr=0.01, init_scale=0.1, weight_decay=0.01, grad_clip=5.0, max_u_norm=4.0):
+                 lr=0.01, init_scale=0.1, weight_decay=0.01, grad_clip=5.0, max_u_norm=4.0,
+                 n_restarts=1):
         self.target = LogDensity(log_prob, grad_log_prob)
+        self.n_restarts = max(1, int(n_restarts))
         self.dim = int(dim)
         self.n_layers = int(n_layers)
         self.n_iter = int(n_iter)
@@ -510,7 +542,22 @@ class NormalizingFlows:
         return per_layer_grads, norm
 
     def fit(self, random_state=None):
+        """Train ``n_restarts`` independently initialised flows and keep the one with the best
+        trailing-average ELBO (``restart_elbos_`` lists them)."""
         rng = _rng(random_state)
+        best, scores = None, []
+        for _ in range(self.n_restarts):
+            params, history, score = self._fit_once(rng)
+            scores.append(score)
+            if best is None or score > best[2]:
+                best = (params, history, score)
+        self.params_, self.elbo_history_ = best[0], best[1]
+        self.restart_elbos_ = np.array(scores)
+        self.n_iter_ = self.n_iter
+        self.converged_ = _elbo_converged(self.elbo_history_)
+        return self
+
+    def _fit_once(self, rng):
         self.params_ = self._init_params(rng)
         adams = [{"u": _Adam(self.dim, lr=self.lr), "w": _Adam(self.dim, lr=self.lr),
                   "b": _Adam((), lr=self.lr)} for _ in range(self.n_layers)]
@@ -559,9 +606,49 @@ class NormalizingFlows:
                                    for l in self.params_]
         if best_params is not None:
             self.params_ = best_params
-        self.elbo_history_ = np.array(history)
-        self.n_iter_ = self.n_iter
-        return self
+        else:
+            best_elbo = float(np.mean(history[-window:])) if history else -np.inf
+        return self.params_, np.array(history), best_elbo
+
+    def inverse(self, y):
+        """Exact inverse of :meth:`forward` for ``y`` of shape ``(dim,)`` or ``(n, dim)``.
+
+        Each planar layer ``z -> z + u tanh(w.z + b)`` reduces to the scalar monotone equation
+        ``a + (w.u) tanh(a) = w.y + b`` for ``a = w.z + b`` (monotone because ``1 + w.u tanh'
+        >= margin > 0``), solved by bisection plus Newton polishing; then ``z = y - u tanh(a)``.
+        """
+        Y = np.asarray(y, dtype=float)
+        single = Y.ndim == 1
+        Z = np.atleast_2d(Y).copy()
+        for layer in reversed(self.params_):
+            u, w, b = layer["u"], layer["w"], layer["b"]
+            wu = float(w @ u)
+            c = Z @ w + b
+            lo, hi = c - abs(wu) - 1e-9, c + abs(wu) + 1e-9
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                gm = mid + wu * np.tanh(mid) - c
+                up = gm > 0.0
+                hi = np.where(up, mid, hi)
+                lo = np.where(up, lo, mid)
+            a = 0.5 * (lo + hi)
+            for _ in range(3):
+                t = np.tanh(a)
+                a = a - (a + wu * t - c) / (1.0 + wu * (1.0 - t * t))
+            Z = Z - np.tanh(a)[:, None] * u[None, :]
+        return Z[0] if single else Z
+
+    def log_prob(self, y):
+        """Log density of the flow at arbitrary points ``y`` (via :meth:`inverse` and the
+        accumulated log-determinant); a scalar for one point, an array for ``(n, dim)``."""
+        Y = np.asarray(y, dtype=float)
+        single = Y.ndim == 1
+        Z = np.atleast_2d(self.inverse(np.atleast_2d(Y)))
+        out = np.empty(len(Z))
+        for i, z in enumerate(Z):
+            _, logdet = self.forward(z)
+            out[i] = -0.5 * float(z @ z) - self.dim * _HALF_LOG_2PI - logdet
+        return float(out[0]) if single else out
 
     def sample(self, n=1, random_state=None, return_log_prob=False):
         rng = _rng(random_state)
@@ -580,6 +667,18 @@ class NormalizingFlows:
     def log_det_jacobian(self, z):
         _, logdet = self.forward(np.asarray(z, dtype=float))
         return logdet
+
+    def to_figure(self):
+        """ELBO training curve (needs ``stochpylib.viz``, an optional extra)."""
+        from stochpylib.viz import Figure
+
+        if not hasattr(self, "elbo_history_"):
+            raise RuntimeError("fit() must be called first")
+        fig = Figure()
+        fig.ax.line(np.arange(1, len(self.elbo_history_) + 1), self.elbo_history_)
+        fig.ax.set(title="Flow training", xlabel="iteration", ylabel="ELBO")
+        fig.data = {"elbo": np.asarray(self.elbo_history_)}
+        return fig
 
     def __repr__(self):
         return f"NormalizingFlows(dim={self.dim}, n_layers={self.n_layers})"

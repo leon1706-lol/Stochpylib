@@ -135,8 +135,28 @@ def _multivariate_workflow(name):
     assert np.all(np.isfinite(np.asarray(d.mean(), dtype=float)))
     assert np.all(np.isfinite(np.asarray(d.var(), dtype=float)))
     for meth in ("pdf", "cdf", "ppf", "rvs", "mean", "var", "skewness", "kurtosis",
-                 "entropy", "fit", "ks_test"):
+                 "entropy", "mgf", "cf", "fit", "ks_test"):
         assert callable(getattr(d, meth))
+    k = x.shape[-1] if x.ndim == 2 else len(np.atleast_1d(d.mean()))
+    if name in ("Wishart", "InverseWishart"):
+        T = 0.05 * np.eye(d.p)
+        if name == "Wishart":
+            assert np.isfinite(d.mgf(T)) and abs(d.cf(T)) <= 1.0 + 1e-12
+            assert np.isfinite(d.entropy())
+        else:
+            with pytest.raises(ValueError):
+                d.mgf(T)
+            assert np.isfinite(d.entropy())
+        return
+    t = np.full(k, -0.05)
+    if name != "MultivariateT":
+        assert np.isfinite(d.mgf(t)) and d.mgf(t) > 0
+    assert abs(d.cf(t)) <= 1.0 + 1e-9
+    assert np.asarray(d.cf(np.stack([t, 2 * t]))).shape == (2,)
+    assert np.asarray(d.skewness()).shape == (k,) and np.asarray(d.kurtosis()).shape == (k,)
+    if name != "Multinomial":
+        stat, p = d.ks_test(x)
+        assert 0 <= stat <= 1 and 0 <= p <= 1
 
 
 for _name in UNIVARIATE:

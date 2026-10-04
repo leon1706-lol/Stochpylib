@@ -15,14 +15,17 @@ Growth policies:
 - ``DVine`` : path adjacency following a variable order (greedy tau-MST order
   by default).
 - ``RVine`` : maximum-spanning-tree selection on |Kendall's tau| among all
-  proximity-admissible pairs at each level (Disshmann-style heuristic under
-  the simplifying assumption — documented deviation from full search).
+  proximity-admissible pairs at each level (Dissmann-style greedy heuristic), or
+  ``structure="exhaustive"``: every regular vine for ``d <= 5`` (3, 24, 480 structures for
+  ``d`` = 3, 4, 5) scored by total ``|tau|`` or by AIC, with edge fits shared across structures.
 
 Likelihood and simulation replay the stored structure: the likelihood sums
 pair log-densities over recomputed fitting columns; the sequential sampler
 draws every newly introduced variable as ``h_inv(p | conditioning column)``
 in introduction order.
 """
+
+from itertools import combinations
 
 import numpy as np
 
@@ -45,6 +48,7 @@ class _LeafNode:
         self.var = int(var)
         self.column = column
         self.head = self.var
+        self.key = ("L", self.var)
 
     def exposed(self, side="a"):
         return self.column
@@ -69,6 +73,7 @@ class _EdgeNode:
         self.introduced = None
         self._col_a = col_a
         self._col_b = col_b
+        self.key = ("E", frozenset((child_a.key, child_b.key)))
 
     @property
     def heads(self):
@@ -91,6 +96,52 @@ def _shared_child(A, B):
             if ca is cb:
                 return ca
     return None
+
+
+def _spanning_trees(n, edges):
+    """Every spanning tree of the graph on ``n`` nodes with the given ``(i, j)`` edges."""
+    for subset in combinations(edges, n - 1):
+        parent = list(range(n))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        ok = True
+        for i, j in subset:
+            ri, rj = find(i), find(j)
+            if ri == rj:
+                ok = False
+                break
+            parent[ri] = rj
+        if ok:
+            yield list(subset)
+
+
+def _enumerate_regular_vines(d):
+    """All regular-vine structures on ``d`` variables as merge scripts: per tree, the list of node
+    index pairs (indices into that tree's position-sorted node list, mirroring ``_VineBase._build``).
+    The proximity condition makes tree ``k + 1`` a spanning tree of the graph joining tree-``k``
+    edges that share a node."""
+    out = []
+
+    def rec(active, script):
+        if len(active) <= 1:
+            out.append(script)
+            return
+        level0 = not script
+        adj = [(i, j) for i in range(len(active)) for j in range(i + 1, len(active))
+               if level0 or (active[i][2] & active[j][2])]
+        for tree in _spanning_trees(len(active), adj):
+            new = [(active[i][0], ("E", frozenset((active[i][1], active[j][1]))),
+                    frozenset((active[i][1], active[j][1]))) for i, j in tree]
+            new.sort(key=lambda t: t[0])
+            rec(new, script + [tree])
+
+    rec([(pos, ("L", pos), frozenset()) for pos in range(d)], [])
+    return out
 
 
 def _tau_mst_order(u):
@@ -142,7 +193,7 @@ class _VineBase(BaseCopula):
         """Choose node-index pairs among admissible ``adj`` pairs."""
         raise NotImplementedError
 
-    def _build(self, u):
+    def _build(self, u, script=None, cache=None):
         order = self._leaf_order(u)
         nodes_meta = [(pos, _LeafNode(var, u[:, var]))
                       for pos, var in enumerate(order)]
@@ -157,7 +208,8 @@ class _VineBase(BaseCopula):
                    if self._admissible(active, i, j, len(levels))]
             if not adj:
                 break
-            merges = self._choose_merges(adj, active, len(levels))
+            merges = script[len(levels)] if script is not None \
+                else self._choose_merges(adj, active, len(levels))
             new_meta = []
             for i, j in merges:
                 A, B = active[i], active[j]
@@ -165,22 +217,30 @@ class _VineBase(BaseCopula):
                 sb = self._away_side(B, A)
                 if sa is None or sb is None:
                     continue
-                x = np.clip(A.exposed(sa), _EPS, 1.0 - _EPS)
-                y = np.clip(B.exposed(sb), _EPS, 1.0 - _EPS)
-                pair = PairCopulaConstruction.fit(
-                    x, y, families=self.families,
-                    allow_rotations=self.allow_rotations)
+                ck = (A.key, B.key)
+                if cache is not None and ck in cache:
+                    pair, col_a, col_b, tau_abs = cache[ck]
+                else:
+                    x = np.clip(A.exposed(sa), _EPS, 1.0 - _EPS)
+                    y = np.clip(B.exposed(sb), _EPS, 1.0 - _EPS)
+                    pair = PairCopulaConstruction.fit(
+                        x, y, families=self.families,
+                        allow_rotations=self.allow_rotations)
+                    col_a = np.clip(pair.h(x, y), _EPS, 1 - _EPS)
+                    col_b = np.clip(pair.h(y, x), _EPS, 1 - _EPS)
+                    tau_abs = float(abs(kendall_tau_estimate(x, y)))
+                    if cache is not None:
+                        cache[ck] = (pair, col_a, col_b, tau_abs)
+
                 def _away_head(node, side):
                     return node.var if node.is_leaf else \
                         (node.head_a if side == "a" else node.head_b)
 
-                edge = _EdgeNode(A, B, pair,
-                                 col_a=np.clip(pair.h(x, y), _EPS, 1 - _EPS),
-                                 col_b=np.clip(pair.h(y, x), _EPS, 1 - _EPS),
+                edge = _EdgeNode(A, B, pair, col_a=col_a, col_b=col_b,
                                  head_a=_away_head(A, sa),
                                  head_b=_away_head(B, sb),
                                  side_a=sa, side_b=sb)
-                edge._tau = float(abs(kendall_tau_estimate(x, y)))
+                edge._tau = tau_abs
                 all_edges.append(edge)
                 pos = self._pos_of(nodes_meta, active[i])
                 new_meta.append((pos, edge))
@@ -345,6 +405,17 @@ class _VineBase(BaseCopula):
                             f"{e.pair.describe()} | |tau|={e._tau:.2f}")
         return "\n".join(rows)
 
+    def cdf(self, u, n_samples=100_000, random_state=None):
+        """Monte Carlo estimate of ``C(u)`` (a vine copula has no closed-form CDF): the fraction of
+        ``n_samples`` simulated points below each row of ``u``. ``cdf_se_`` holds the binomial
+        standard errors of the last call."""
+        self._require_fit()
+        u = as_u_matrix(u)
+        sims = self.sample(int(n_samples), random_state=random_state)
+        p = np.array([np.mean(np.all(sims <= row, axis=1)) for row in u])
+        self.cdf_se_ = np.sqrt(np.maximum(p * (1.0 - p), 0.0) / len(sims))
+        return p
+
     def sample(self, n, random_state=None):
         """Sequential Rosenblatt simulation following the deepest-first
         introduction plan; every sibling subtree is fully seeded before its
@@ -446,14 +517,57 @@ class CVine(_VineBase):
 
 
 class RVine(_VineBase):
-    """R-vine with Disshmann-style MST selection on |tau|."""
+    """R-vine. ``structure="mst"`` (default): Dissmann-style greedy maximum spanning trees on
+    |Kendall's tau| tree by tree. ``structure="exhaustive"`` (``d <= 5``): every regular vine is
+    fitted (edge fits are shared between structures that contain the same edge) and the best by
+    ``criterion`` is kept -- ``"tau"`` maximises the summed |tau| over all edges, ``"aic"``
+    minimises AIC (``d <= 4``). ``n_structures_``/``structure_scores_`` record the search."""
 
     structure_type = "R"
+
+    def __init__(self, order=None, families=PAIR_FAMILIES, allow_rotations=True,
+                 structure="mst", criterion="tau"):
+        super().__init__(order=order, families=families, allow_rotations=allow_rotations)
+        if structure not in ("mst", "exhaustive"):
+            raise ValueError("structure must be 'mst' or 'exhaustive'")
+        if criterion not in ("tau", "aic"):
+            raise ValueError("criterion must be 'tau' or 'aic'")
+        self.structure = structure
+        self.criterion = criterion
+
+    def _build(self, u, script=None, cache=None):
+        if self.structure != "exhaustive" or script is not None:
+            return super()._build(u, script, cache)
+        d = u.shape[1]
+        if d > 5 or (self.criterion == "aic" and d > 4):
+            raise ValueError("exhaustive R-vine search supports d <= 5 (criterion='aic': d <= 4)")
+        scripts = _enumerate_regular_vines(d)
+        cache = {}
+        scores = []
+        for sc in scripts:
+            try:
+                super()._build(u, sc, cache)
+            except RuntimeError:
+                scores.append(np.nan)
+                continue
+            if self.criterion == "tau":
+                scores.append(float(sum(e._tau for e in self._all_edges)))
+            else:
+                ll = self._total_loglik(u)
+                n_par = sum(getattr(e.pair.copula, "_n_params", 1) for e in self._all_edges)
+                scores.append(-(-2.0 * ll + 2.0 * n_par))
+        scores = np.array(scores)
+        if not np.any(np.isfinite(scores)):
+            raise RuntimeError("no regular vine could be built")
+        best = int(np.nanargmax(scores))
+        super()._build(u, scripts[best], cache)
+        self.n_structures_ = len(scripts)
+        self.structure_scores_ = scores
+        self.best_structure_ = scripts[best]
 
     def _choose_merges(self, adj, nodes, level_idx):
         weights = []
         for i, j in adj:
-            x = nodes[i].exposed("l") if hasattr(nodes[i], "exposed") else None
             x = nodes[i].exposed("a")
             y = nodes[j].exposed("a")
             weights.append(abs(kendall_tau_estimate(x, y)))
@@ -507,13 +621,13 @@ class VineCopula(BaseCopula):
               "CVine": CVine, "DVine": DVine, "RVine": RVine}
 
     def __init__(self, type="RVine", order=None, families=PAIR_FAMILIES,
-                 allow_rotations=True):
+                 allow_rotations=True, **kwargs):
         super().__init__()
         if type not in self._types:
             raise ValueError(f"unknown vine type {type!r}")
         self.type = type
         self.vine_ = self._types[type](order=order, families=families,
-                                       allow_rotations=allow_rotations)
+                                       allow_rotations=allow_rotations, **kwargs)
 
     def _require_fit(self):
         self.vine_._require_fit()
@@ -530,9 +644,10 @@ class VineCopula(BaseCopula):
     def sample(self, n, random_state=None):
         return self.vine_.sample(n, random_state=random_state)
 
-    def cdf(self, u):
-        raise NotImplementedError("vine copula CDF has no closed form; "
-                                  "use the likelihood instead")
+    def cdf(self, u, n_samples=100_000, random_state=None):
+        out = self.vine_.cdf(u, n_samples=n_samples, random_state=random_state)
+        self.cdf_se_ = self.vine_.cdf_se_
+        return out
 
     def loglik(self, data=None, raw=True):
         return self.vine_.loglik(data, raw=raw)

@@ -172,7 +172,10 @@ class RankCorrelation(DependenceMeasure):
             all_pairs = n * (n - 1) / 2.0
             tx = np.sum(KendallTau._tie_groups(x) * (KendallTau._tie_groups(x) - 1) / 2.0)
             ty = np.sum(KendallTau._tie_groups(y) * (KendallTau._tie_groups(y) - 1) / 2.0)
-            nc_plus_nd = all_pairs - tx - ty
+            _, joint = np.unique(np.column_stack([np.asarray(x, float), np.asarray(y, float)]),
+                                 axis=0, return_counts=True)
+            txy = np.sum(joint * (joint - 1) / 2.0)
+            nc_plus_nd = all_pairs - tx - ty + txy
             nc = (con_minus_dis + nc_plus_nd) / 2.0
             nd = nc_plus_nd - nc
             gamma = (nc - nd) / (nc + nd) if (nc + nd) > 0 else float("nan")

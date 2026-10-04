@@ -1,19 +1,22 @@
 """Spatial point processes and their second-order summary functions.
 
 ``RipleyK``/``PairCorrelation`` are plain functions (per the spec's ``()`` convention)
-returning a ``SpatialFunction``. Edge correction weights (translation, and a
-quadrature-evaluated isotropic/Ripley correction for 2-D rectangles) are shared between the
-two. ``SpatialPointProcess`` subclasses fit by minimum contrast against an empirical
-``RipleyK`` (Diggle's ``K**(1/4)`` criterion), except the two Poisson processes (closed-form
-MLE).
+returning a ``SpatialFunction``. Windows are :class:`~stochpylib.spatial_statistics.ObservationWindow`
+objects (boxes in any dimension, polygons with holes in 2-D) or plain ``((lo, hi), ...)`` boxes. Edge
+corrections (translation through the window's set covariance, isotropic through the exact fraction of
+each pair circle inside the window, and the border method) are shared between the two functions.
+``SpatialPointProcess`` cluster subclasses fit by minimum contrast against an empirical ``RipleyK``
+(Diggle's ``K**(1/4)`` criterion) or by Palm likelihood (Tanaka, Ogata & Stoyan 2008); the two Poisson
+processes have closed-form MLEs.
 """
 
 import numpy as np
-from scipy import integrate, optimize
+from scipy import integrate, optimize, special
 
-from stochpylib.spatial_statistics._common import _ball_volume, _box_window, _in_window, _rng
+from stochpylib.spatial_statistics._common import _ball_volume, _rng
 from stochpylib.spatial_statistics._result import SpatialFunction
 from stochpylib.spatial_statistics.variogram import SpatialCovariance, Variogram
+from stochpylib.spatial_statistics.windows import ObservationWindow
 
 __all__ = [
     "SpatialPointProcess", "PoissonPointProcess", "InhomogeneousPoisson", "ThomasProcess",
@@ -33,67 +36,46 @@ def _pw(A, B=None):
     return np.sqrt(np.maximum(((A[:, None, :] - B[None, :, :]) ** 2).sum(-1), 0.0))
 
 
-def _ripley_frac_inside(X, D, W, n_theta=180):
-    """Fraction of each pairwise-distance circle (centered at i, radius d_ij) inside W.
+def _sphere_area(d):
+    """Surface area of the unit sphere in ``d`` dimensions."""
+    return 2.0 * np.pi ** (d / 2.0) / special.gamma(d / 2.0)
 
-    Evaluated by quadrature over the circle (n_theta angular samples) rather than the
-    closed-form corner geometry -- exact in the n_theta -> infinity limit, accurate to
-    ~1/n_theta in practice, and far simpler to get right.
-    """
-    xlo, xhi = W[0]
-    ylo, yhi = W[1]
-    theta = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False)
-    cos_t, sin_t = np.cos(theta), np.sin(theta)
+
+def _edge_weights(X, D, win, correction):
     n = len(X)
-    frac = np.ones((n, n))
-    for i in range(n):
-        d_row = D[i]
-        finite = np.isfinite(d_row) & (d_row > 0)
-        if not np.any(finite):
-            continue
-        d_safe = np.where(finite, d_row, 0.0)  # avoid inf * 0 -> nan on the discarded rows
-        px, py = X[i]
-        xs = px + d_safe[:, None] * cos_t[None, :]
-        ys = py + d_safe[:, None] * sin_t[None, :]
-        inside = (xs >= xlo) & (xs <= xhi) & (ys >= ylo) & (ys <= yhi)
-        frac[i] = np.where(finite, inside.mean(axis=1), 1.0)
-    return frac
-
-
-def _edge_weights(X, D, W, correction):
     if correction == "none":
         return np.ones_like(D)
     if correction == "translation":
-        L = W[:, 1] - W[:, 0]
-        diff = np.abs(X[:, None, :] - X[None, :, :])
-        frac = np.prod(np.clip(L[None, None, :] - diff, 1e-300, None) / L[None, None, :], axis=2)
-        return np.where((frac > 0) & np.isfinite(frac), 1.0 / frac, 0.0)
+        diff = (X[:, None, :] - X[None, :, :]).reshape(n * n, -1)
+        gam = win.set_covariance(diff).reshape(n, n)
+        with np.errstate(divide="ignore"):
+            return np.where(gam > 0, win.volume / np.where(gam > 0, gam, 1.0), 0.0)
     if correction == "ripley":
-        if W.shape[0] != 2:
-            raise ValueError("correction='ripley' supports 2-D rectangular windows only")
-        frac = _ripley_frac_inside(X, D, W)
+        centres = np.repeat(X, n, axis=0)
+        radii = np.where(np.isfinite(D), D, 0.0).reshape(-1)
+        frac = win.isotropic_fraction(centres, radii).reshape(n, n)
         return 1.0 / np.clip(frac, 1e-6, 1.0)
     raise ValueError("correction must be 'none', 'translation', 'ripley' or 'border'")
 
 
-def _ripley_k_estimate(X, W, r, correction, lam):
+def _ripley_k_estimate(X, win, r, correction, lam):
     n = len(X)
     if n < 2:
         return np.zeros_like(r)
     D = _pw(X)
     np.fill_diagonal(D, np.inf)
     if correction == "border":
+        margin = win.distance_to_boundary(X)
         out = []
         for ri in r:
-            inside = np.all((X - W[:, 0] >= ri) & (W[:, 1] - X >= ri), axis=1)
-            ni = int(inside.sum())
-            if ni == 0:
+            inside = margin >= ri
+            if not inside.any():
                 out.append(np.nan)
                 continue
             counts = np.sum(D[inside] <= ri, axis=1)
             out.append(float(np.mean(counts)) / lam)
         return np.array(out)
-    w = _edge_weights(X, D, W, correction)
+    w = _edge_weights(X, D, win, correction)
     return np.array([np.sum(w[D <= ri]) for ri in r]) / (n * lam)
 
 
@@ -102,36 +84,43 @@ def _epanechnikov(x, b):
     return np.where(np.abs(u) < 1.0, 0.75 * (1.0 - u ** 2) / b, 0.0)
 
 
-def _pcf_estimate(X, W, r, b, correction, lam):
+def _pcf_estimate(X, win, r, b, correction, lam):
     n = len(X)
     if n < 2:
         return np.zeros_like(r)
     D = _pw(X)
     np.fill_diagonal(D, np.inf)
-    w = _edge_weights(X, D, W, "translation" if correction == "border" else correction)
+    w = _edge_weights(X, D, win, "translation" if correction == "border" else correction)
     finite = np.isfinite(D)
+    s_d = _sphere_area(win.dim)
     out = np.empty(len(r))
     for i, ri in enumerate(r):
         if ri <= 0:
             out[i] = np.nan
             continue
         k = np.where(finite, _epanechnikov(ri - D, b), 0.0)
-        out[i] = np.sum(w * k) / (2.0 * np.pi * ri * lam * n)
+        out[i] = np.sum(w * k) / (s_d * ri ** (win.dim - 1) * lam * n)
     return out
 
 
+def _default_radii(win):
+    rmax = 0.25 * float(np.min(win.bounds[:, 1] - win.bounds[:, 0]))
+    return np.linspace(rmax / 20.0, rmax, 15)
+
+
 def RipleyK(points, window, r=None, correction="ripley", n_simulations=0, random_state=None):
-    """Ripley's K function, edge-corrected, with an optional Monte Carlo CSR envelope."""
+    """Ripley's K function, edge-corrected, with an optional Monte Carlo CSR envelope.
+
+    ``window`` is an ``ObservationWindow`` or a ``((lo, hi), ...)`` box. ``correction``: ``"ripley"``
+    (isotropic; exact circle / sphere fractions in 1-D, for 2-D boxes, and quadrature otherwise),
+    ``"translation"``, ``"border"`` or ``"none"``."""
     X = _as_pts(points)
-    W, vol = _box_window(window)
-    d = W.shape[0]
+    win = ObservationWindow.coerce(window)
+    d = win.dim
     n = len(X)
-    if r is None:
-        rmax = 0.25 * float(np.min(W[:, 1] - W[:, 0]))
-        r = np.linspace(rmax / 20.0, rmax, 15)
-    r = np.asarray(r, dtype=float)
-    lam = n / vol
-    estimate = _ripley_k_estimate(X, W, r, correction, lam)
+    r = _default_radii(win) if r is None else np.asarray(r, dtype=float)
+    lam = n / win.volume
+    estimate = _ripley_k_estimate(X, win, r, correction, lam)
     theoretical = _ball_volume(d, r)
     lower = upper = pvalue = None
     extras = {"dim": d, "n": n, "lambda_hat": lam}
@@ -139,8 +128,7 @@ def RipleyK(points, window, r=None, correction="ripley", n_simulations=0, random
         rng = _rng(random_state)
         sims = np.empty((int(n_simulations), len(r)))
         for s in range(int(n_simulations)):
-            pts = rng.uniform(W[:, 0], W[:, 1], size=(n, d))
-            sims[s] = _ripley_k_estimate(pts, W, r, correction, lam)
+            sims[s] = _ripley_k_estimate(win.sample_uniform(n, rng), win, r, correction, lam)
         lower, upper = np.nanmin(sims, axis=0), np.nanmax(sims, axis=0)
         dev = np.nanmax(np.abs(sims - theoretical[None, :]), axis=1)
         obs_dev = np.nanmax(np.abs(estimate - theoretical))
@@ -151,19 +139,17 @@ def RipleyK(points, window, r=None, correction="ripley", n_simulations=0, random
 
 def PairCorrelation(points, window, r=None, bandwidth=None, correction="translation",
                      n_simulations=0, random_state=None):
-    """Kernel-smoothed pair correlation function g(r), Epanechnikov kernel."""
+    """Kernel-smoothed pair correlation function g(r), Epanechnikov kernel, normalised by the sphere
+    area ``s_d r^(d-1)`` of the window's dimension."""
     X = _as_pts(points)
-    W, vol = _box_window(window)
-    d = W.shape[0]
+    win = ObservationWindow.coerce(window)
+    d = win.dim
     n = len(X)
-    lam = n / vol
-    if r is None:
-        rmax = 0.25 * float(np.min(W[:, 1] - W[:, 0]))
-        r = np.linspace(rmax / 20.0, rmax, 15)
-    r = np.asarray(r, dtype=float)
+    lam = n / win.volume
+    r = _default_radii(win) if r is None else np.asarray(r, dtype=float)
     if bandwidth is None:
         bandwidth = 0.15 / np.sqrt(max(lam, 1e-12))
-    estimate = _pcf_estimate(X, W, r, bandwidth, correction, lam)
+    estimate = _pcf_estimate(X, win, r, bandwidth, correction, lam)
     theoretical = np.ones_like(r)
     lower = upper = pvalue = None
     extras = {"dim": d, "n": n, "lambda_hat": lam, "bandwidth": bandwidth}
@@ -171,8 +157,7 @@ def PairCorrelation(points, window, r=None, bandwidth=None, correction="translat
         rng = _rng(random_state)
         sims = np.empty((int(n_simulations), len(r)))
         for s in range(int(n_simulations)):
-            pts = rng.uniform(W[:, 0], W[:, 1], size=(n, d))
-            sims[s] = _pcf_estimate(pts, W, r, bandwidth, correction, lam)
+            sims[s] = _pcf_estimate(win.sample_uniform(n, rng), win, r, bandwidth, correction, lam)
         lower, upper = np.nanmin(sims, axis=0), np.nanmax(sims, axis=0)
         dev = np.nanmax(np.abs(sims - 1.0), axis=1)
         obs_dev = np.nanmax(np.abs(estimate - 1.0))
@@ -181,14 +166,39 @@ def PairCorrelation(points, window, r=None, bandwidth=None, correction="translat
                             lower=lower, upper=upper, pvalue=pvalue, extras=extras)
 
 
+def _masked_integral(fn, win, n_per_axis):
+    """Integral of ``fn(points)`` over the window: Simpson on the bounding box for boxes, a masked
+    midpoint grid for polygons."""
+    W = win.bounds
+    if win.kind == "box":
+        axes = [np.linspace(lo, hi, n_per_axis) for lo, hi in W]
+        mesh = np.meshgrid(*axes, indexing="ij")
+        vals = np.asarray(fn(np.column_stack([m.ravel() for m in mesh])), dtype=float).reshape(mesh[0].shape)
+        for axis in reversed(range(len(axes))):
+            vals = integrate.simpson(vals, axes[axis], axis=axis)
+        return float(vals)
+    cell = (W[:, 1] - W[:, 0]) / n_per_axis
+    axes = [W[i, 0] + (np.arange(n_per_axis) + 0.5) * cell[i] for i in range(win.dim)]
+    mesh = np.meshgrid(*axes, indexing="ij")
+    pts = np.column_stack([m.ravel() for m in mesh])
+    inside = win.contains(pts)
+    vals = np.zeros(len(pts))
+    vals[inside] = np.asarray(fn(pts[inside]), dtype=float)
+    return float(vals.sum() * np.prod(cell))
+
+
 class SpatialPointProcess:
     """Base for point process models: ``sample``, ``intensity``, ``K``/``pcf``, ``fit``."""
 
     def __init__(self, window=((0.0, 1.0), (0.0, 1.0))):
         self.window = window
 
+    def _win(self):
+        return ObservationWindow.coerce(self.window)
+
     def _window_arr(self):
-        return _box_window(self.window)
+        win = self._win()
+        return win.bounds, win.volume
 
     def sample(self, random_state=None):
         raise NotImplementedError
@@ -207,39 +217,63 @@ class SpatialPointProcess:
     def pcf(self, r):
         raise NotImplementedError
 
-    def fit(self, points, window=None):
+    def fit(self, points, window=None, method="contrast"):
+        if method not in ("contrast", "palm"):
+            raise ValueError("method must be 'contrast' or 'palm'")
         if window is not None:
             self.window = window
         self.points_ = _as_pts(points)
-        W, vol = self._window_arr()
+        win = self._win()
         self.n_ = len(self.points_)
-        self.intensity_hat_ = self.n_ / vol
-        self._fit(self.points_, W, vol)
+        self.intensity_hat_ = self.n_ / win.volume
+        self.fit_method_ = method
+        self._fit(self.points_, win.bounds, win.volume, method)
         return self
 
-    def _fit(self, points, W, vol):
+    def _fit(self, points, W, vol, method="contrast"):
         raise NotImplementedError
 
-    def _minimum_contrast(self, points, W, x0, build):
-        """Diggle's K**(1/4) minimum-contrast fit against an empirical RipleyK.
+    def _minimum_contrast(self, points, W, x0, build, method="contrast"):
+        """Fit the clustering-shape parameters (e.g. kappa, sigma) -- never mu/the child count, which
+        only scales the first-order intensity; the caller derives ``mu_hat = (n / |W|) / kappa_hat``.
 
-        ``build`` takes only the *clustering-shape* parameters (e.g. kappa, sigma) --
-        never mu/the child count -- because K(r) for a Poisson-cluster process does not
-        depend on it (mu only scales the first-order intensity); the caller derives
-        mu_hat = (n / |W|) / kappa_hat separately from the fitted kappa.
-        """
+        ``method="contrast"`` is Diggle's ``K**(1/4)`` minimum contrast against an empirical RipleyK;
+        ``method="palm"`` maximises the Palm log-likelihood
+        ``sum_{i != j, r_ij <= R} log g(r_ij) - rho_hat sum_i int_{b(x_i, R) n W} g`` (Tanaka, Ogata &
+        Stoyan 2008, with the compensator restricted to the window) at ``rho_hat = n / |W|`` and ``R`` a
+        quarter of the smallest window extent."""
+        win = self._win()
         rmax = 0.25 * float(np.min(W[:, 1] - W[:, 0]))
-        r = np.geomspace(rmax / 50.0, rmax, 10)
-        emp = RipleyK(points, self.window, r=r, correction="translation")
+        if method == "palm":
+            D = _pw(points)
+            iu = D[np.triu_indices(len(points), k=1)]
+            pair_r = np.concatenate([iu[iu <= rmax]] * 2)
+            n, rho, d = len(points), len(points) / win.volume, win.dim
+            # compensator: sum_i rho * int_{b(x_i, R) n W} g = rho * int_0^R g(r) s_d r^(d-1) sum_i f_i(r) dr,
+            # f_i(r) the fraction of the circle around x_i inside the window (edge-aware Palm likelihood)
+            grid = np.linspace(0.0, rmax, 41)
+            frac_sum = np.array([win.isotropic_fraction(points, rr).sum() for rr in grid])
+            quad_w = np.full(len(grid), grid[1] - grid[0])
+            quad_w[[0, -1]] *= 0.5
+            shell = rho * _sphere_area(d) * grid ** (d - 1) * frac_sum * quad_w
 
-        def obj(theta):
-            model = build(np.exp(theta))
-            pred = model.K(r)
-            return float(np.sum((np.asarray(pred) ** 0.25 - emp.estimate ** 0.25) ** 2))
+            def obj(theta):
+                model = build(np.exp(theta))
+                g = np.maximum(np.asarray(model.pcf(pair_r), dtype=float), 1e-300)
+                g_grid = np.asarray(model.pcf(np.maximum(grid, 1e-12)), dtype=float)
+                return -float(np.sum(np.log(g)) - np.sum(shell * g_grid))
+        else:
+            r = np.geomspace(rmax / 50.0, rmax, 10)
+            emp = RipleyK(points, self.window, r=r, correction="translation")
+
+            def obj(theta):
+                model = build(np.exp(theta))
+                pred = model.K(r)
+                return float(np.sum((np.asarray(pred) ** 0.25 - emp.estimate ** 0.25) ** 2))
 
         log_x0 = np.log(np.maximum(np.asarray(x0, dtype=float), 1e-6))
-        # Multi-start (deterministic seed): the K**(1/4) surface has local optima, and each start
-        # stays in a wide-but-finite band so a flat direction can't run to a degenerate extreme.
+        # deterministic multi-start: the objective has local optima, and each start stays in a
+        # wide-but-finite band so a flat direction cannot run to a degenerate extreme
         rng = np.random.default_rng(0)
         starts = [log_x0] + [log_x0 + rng.normal(scale=1.5, size=log_x0.shape) for _ in range(3)]
         best = None
@@ -266,22 +300,21 @@ class PoissonPointProcess(SpatialPointProcess):
         return np.full(len(_as_pts(x)), self.lam)
 
     def expected_count(self):
-        return self.lam * self._window_arr()[1]
+        return self.lam * self._win().volume
 
     def K(self, r):
-        d = self._window_arr()[0].shape[0]
-        return _ball_volume(d, np.asarray(r, dtype=float))
+        return _ball_volume(self._win().dim, np.asarray(r, dtype=float))
 
     def pcf(self, r):
         return np.ones_like(np.asarray(r, dtype=float))
 
     def sample(self, random_state=None):
         rng = _rng(random_state)
-        W, vol = self._window_arr()
-        n = rng.poisson(self.lam * vol)
-        return rng.uniform(W[:, 0], W[:, 1], size=(n, W.shape[0]))
+        win = self._win()
+        n = rng.poisson(self.lam * win.volume)
+        return win.sample_uniform(n, rng)
 
-    def _fit(self, points, W, vol):
+    def _fit(self, points, W, vol, method="contrast"):
         n = len(points)
         self.lam = n / vol
         self.intensity_ = self.lam
@@ -304,29 +337,26 @@ class InhomogeneousPoisson(SpatialPointProcess):
         mesh = np.meshgrid(*axes, indexing="ij")
         return axes, mesh, np.column_stack([m.ravel() for m in mesh])
 
-    def _lambda_max(self, W):
+    def _lambda_max(self, win):
         if self.lambda_max is not None:
             return float(self.lambda_max)
-        _, _, pts = self._grid(W, 30)
-        return float(self.intensity(pts).max()) * 1.1
+        _, _, pts = self._grid(win.bounds, 30)
+        return float(self.intensity(pts[win.contains(pts)] if win.kind == "polygon" else pts).max()) * 1.1
 
     def sample(self, random_state=None):
         rng = _rng(random_state)
-        W, vol = self._window_arr()
-        lam_max = self._lambda_max(W)
-        n = rng.poisson(lam_max * vol)
+        win = self._win()
+        W = win.bounds
+        lam_max = self._lambda_max(win)
+        vol_box = float(np.prod(W[:, 1] - W[:, 0]))
+        n = rng.poisson(lam_max * vol_box)
         cand = rng.uniform(W[:, 0], W[:, 1], size=(n, W.shape[0]))
-        keep = rng.uniform(size=n) < self.intensity(cand) / lam_max
+        cand = cand[win.contains(cand)]
+        keep = rng.uniform(size=len(cand)) < self.intensity(cand) / lam_max
         return cand[keep]
 
     def expected_count(self):
-        W, vol = self._window_arr()
-        axes, mesh, pts = self._grid(W, 80)
-        vals = self.intensity(pts).reshape(mesh[0].shape)
-        result = vals
-        for axis in reversed(range(len(axes))):
-            result = integrate.simpson(result, axes[axis], axis=axis)
-        return float(result)
+        return _masked_integral(self.intensity, self._win(), 80 if self._win().kind == "box" else 200)
 
     def K(self, r):
         raise NotImplementedError("K has no closed form for a general intensity function")
@@ -344,17 +374,15 @@ class InhomogeneousPoisson(SpatialPointProcess):
         if window is not None:
             self.window = window
         self.points_ = _as_pts(points)
-        W, vol = self._window_arr()
+        win = self._win()
+        vol = win.volume
         self.n_ = len(self.points_)
         self.degree = int(degree)
         F = self._design(self.points_, self.degree)
+        n_grid = 40 if win.kind == "box" else 80
 
         def negloglik(beta):
-            axes, mesh, pts = self._grid(W, 40)
-            lam = np.exp(self._design(pts, self.degree) @ beta).reshape(mesh[0].shape)
-            integral = lam
-            for axis in reversed(range(len(axes))):
-                integral = integrate.simpson(integral, axes[axis], axis=axis)
+            integral = _masked_integral(lambda P: np.exp(self._design(P, self.degree) @ beta), win, n_grid)
             return -((F @ beta).sum() - integral)
 
         beta0 = np.zeros(F.shape[1])
@@ -366,7 +394,12 @@ class InhomogeneousPoisson(SpatialPointProcess):
 
 
 class ThomasProcess(SpatialPointProcess):
-    """Thomas cluster process: Poisson(kappa) parents, Poisson(mu) Gaussian-offset children."""
+    """Thomas cluster process: Poisson(kappa) parents, Poisson(mu) Gaussian-offset children.
+
+    ``K`` and ``pcf`` hold in any window dimension ``d``: the offset between two children of a parent is
+    ``N(0, 2 sigma^2 I_d)``, so ``K(r) = omega_d r^d + P(d/2, r^2 / (4 sigma^2)) / kappa`` (``P`` the
+    regularised incomplete gamma) and ``g(r) = 1 + exp(-r^2 / (4 sigma^2)) / (kappa (4 pi sigma^2)^(d/2))``.
+    """
 
     def __init__(self, kappa=1.0, mu=5.0, sigma=0.1, window=((0.0, 1.0), (0.0, 1.0))):
         super().__init__(window)
@@ -376,20 +409,24 @@ class ThomasProcess(SpatialPointProcess):
         return np.full(len(_as_pts(x)), self.kappa * self.mu)
 
     def expected_count(self):
-        return self.kappa * self.mu * self._window_arr()[1]
+        return self.kappa * self.mu * self._win().volume
 
     def K(self, r):
         r = np.asarray(r, dtype=float)
-        return np.pi * r ** 2 + (1.0 - np.exp(-r ** 2 / (4.0 * self.sigma ** 2))) / self.kappa
+        d = self._win().dim
+        return _ball_volume(d, r) + special.gammainc(d / 2.0, r ** 2 / (4.0 * self.sigma ** 2)) / self.kappa
 
     def pcf(self, r):
         r = np.asarray(r, dtype=float)
-        return 1.0 + np.exp(-r ** 2 / (4.0 * self.sigma ** 2)) / (4.0 * np.pi * self.kappa * self.sigma ** 2)
+        d = self._win().dim
+        return 1.0 + np.exp(-r ** 2 / (4.0 * self.sigma ** 2)) \
+            / (self.kappa * (4.0 * np.pi * self.sigma ** 2) ** (d / 2.0))
 
     def sample(self, random_state=None):
         rng = _rng(random_state)
-        W, vol = self._window_arr()
-        d = W.shape[0]
+        win = self._win()
+        W = win.bounds
+        d = win.dim
         pad = 4.0 * self.sigma
         Wp = W.copy()
         Wp[:, 0] -= pad
@@ -402,12 +439,12 @@ class ThomasProcess(SpatialPointProcess):
             if nc:
                 chunks.append(p + rng.normal(scale=self.sigma, size=(nc, d)))
         pts = np.vstack(chunks) if chunks else np.empty((0, d))
-        return pts[_in_window(pts, W)]
+        return pts[win.contains(pts)]
 
-    def _fit(self, points, W, vol):
+    def _fit(self, points, W, vol, method="contrast"):
         kappa, sigma = self._minimum_contrast(
             points, W, [self.kappa, self.sigma],
-            lambda p: ThomasProcess(kappa=p[0], mu=1.0, sigma=p[1], window=self.window))
+            lambda p: ThomasProcess(kappa=p[0], mu=1.0, sigma=p[1], window=self.window), method)
         kappa, sigma = float(kappa), float(sigma)
         self.kappa, self.sigma = kappa, sigma
         self.mu = (len(points) / vol) / kappa if kappa > 0 else self.mu
@@ -424,7 +461,7 @@ class MaternCluster(SpatialPointProcess):
         return np.full(len(_as_pts(x)), self.kappa * self.mu)
 
     def expected_count(self):
-        return self.kappa * self.mu * self._window_arr()[1]
+        return self.kappa * self.mu * self._win().volume
 
     def pcf(self, r):
         r = np.asarray(r, dtype=float)
@@ -449,7 +486,8 @@ class MaternCluster(SpatialPointProcess):
 
     def sample(self, random_state=None):
         rng = _rng(random_state)
-        W, vol = self._window_arr()
+        win = self._win()
+        W = win.bounds
         if W.shape[0] != 2:
             raise ValueError("MaternCluster.sample supports 2-D windows only")
         pad = self.radius
@@ -466,12 +504,12 @@ class MaternCluster(SpatialPointProcess):
                 rad = self.radius * np.sqrt(rng.uniform(0.0, 1.0, size=nc))
                 chunks.append(p + np.column_stack([rad * np.cos(ang), rad * np.sin(ang)]))
         pts = np.vstack(chunks) if chunks else np.empty((0, 2))
-        return pts[_in_window(pts, W)]
+        return pts[win.contains(pts)]
 
-    def _fit(self, points, W, vol):
+    def _fit(self, points, W, vol, method="contrast"):
         kappa, radius = self._minimum_contrast(
             points, W, [self.kappa, self.radius],
-            lambda p: MaternCluster(kappa=p[0], mu=1.0, radius=p[1], window=self.window))
+            lambda p: MaternCluster(kappa=p[0], mu=1.0, radius=p[1], window=self.window), method)
         kappa, radius = float(kappa), float(radius)
         self.kappa, self.radius = kappa, radius
         self.mu = (len(points) / vol) / kappa if kappa > 0 else self.mu
@@ -505,27 +543,31 @@ class LogGaussianCox(SpatialPointProcess):
         return np.full(len(_as_pts(x)), np.exp(self.mean + 0.5 * self._sill()))
 
     def expected_count(self):
-        return float(self.intensity(np.zeros((1, self._window_arr()[0].shape[0])))[0]) * self._window_arr()[1]
+        win = self._win()
+        return float(self.intensity(np.zeros((1, win.dim)))[0]) * win.volume
 
     def pcf(self, r):
         return np.exp(self._cov_call(np.asarray(r, dtype=float)))
 
     def K(self, r):
         r = np.atleast_1d(np.asarray(r, dtype=float))
+        d = self._win().dim
+        s_d = _sphere_area(d)
         out = np.empty_like(r)
         for i, ri in enumerate(r):
             if ri <= 0:
                 out[i] = 0.0
                 continue
             rr = np.linspace(1e-9, ri, 60)
-            out[i] = 2.0 * np.pi * integrate.simpson(rr * self.pcf(rr), rr)
+            out[i] = s_d * integrate.simpson(rr ** (d - 1) * self.pcf(rr), rr)
         return out if out.size > 1 else float(out[0])
 
     def sample(self, random_state=None):
         from stochpylib.spatial_statistics.random_fields import GaussianRandomField
 
         rng = _rng(random_state)
-        W, vol = self._window_arr()
+        win = self._win()
+        W = win.bounds
         d = W.shape[0]
         spacing = (W[:, 1] - W[:, 0]) / (np.array(self.grid_shape) - 1)
         grf = GaussianRandomField(covariance=self.covariance, mean=self.mean)
@@ -538,25 +580,32 @@ class LogGaussianCox(SpatialPointProcess):
             c = int(counts[tuple(idx)])
             lo = W[:, 0] + idx * spacing
             chunks.append(rng.uniform(lo, lo + spacing, size=(c, d)))
-        return np.vstack(chunks) if chunks else np.empty((0, d))
+        pts = np.vstack(chunks) if chunks else np.empty((0, d))
+        return pts[win.contains(pts)] if len(pts) else pts
 
-    def _fit(self, points, W, vol):
+    def _model(self, theta):
         from stochpylib.spatial_statistics.variogram import Semivariogram
 
+        variance, length_scale = np.asarray(theta, dtype=float)
+        cov = SpatialCovariance(Semivariogram(model="exponential", nugget=0.0, sill=variance,
+                                                range=3.0 * length_scale))
+        return LogGaussianCox(mean=0.0, covariance=cov, window=self.window)
+
+    def _fit(self, points, W, vol, method="contrast"):
         n = len(points)
         rmax = 0.25 * float(np.min(W[:, 1] - W[:, 0]))
-        r = np.linspace(rmax / 20.0, rmax, 12)
-        emp = RipleyK(points, self.window, r=r, correction="translation")
+        if method == "palm":
+            variance, length_scale = self._minimum_contrast(points, W, [1.0, max(rmax / 3.0, 1e-3)],
+                                                            self._model, "palm")
+        else:
+            r = np.linspace(rmax / 20.0, rmax, 12)
+            emp = RipleyK(points, self.window, r=r, correction="translation")
 
-        def obj(theta):
-            variance, length_scale = np.exp(theta)
-            cov = SpatialCovariance(Semivariogram(model="exponential", nugget=0.0,
-                                                    sill=variance, range=3.0 * length_scale))
-            model = LogGaussianCox(mean=0.0, covariance=cov, window=self.window)
-            return float(np.sum((np.asarray(model.K(r)) ** 0.5 - emp.estimate ** 0.5) ** 2))
+            def obj(theta):
+                model = self._model(np.exp(theta))
+                return float(np.sum((np.asarray(model.K(r)) ** 0.5 - emp.estimate ** 0.5) ** 2))
 
-        res = optimize.minimize(obj, np.log([1.0, max(rmax / 3.0, 1e-3)]), method="Nelder-Mead")
-        variance, length_scale = np.exp(res.x)
-        self.covariance = SpatialCovariance(Semivariogram(model="exponential", nugget=0.0,
-                                                            sill=variance, range=3.0 * length_scale))
+            res = optimize.minimize(obj, np.log([1.0, max(rmax / 3.0, 1e-3)]), method="Nelder-Mead")
+            variance, length_scale = np.exp(res.x)
+        self.covariance = self._model([variance, length_scale]).covariance
         self.mean = float(np.log(max(n / vol, 1e-9)) - variance / 2.0)

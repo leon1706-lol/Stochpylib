@@ -47,12 +47,15 @@ an honest standard error and confidence interval.
     `utils.GPUBackend`) to move the exp/arithmetic — never the random draw
     itself — onto that device.
 
-## Known limitations
+## New in V0.20.5
 
-- Exact (t,m,s)-net balance for non-Sobol digital nets in dimensions >= 2 is
-  within ±1 rather than certified (GF(2) fallback path only).
-- Historical VaR/ES are quantile-based on simulated paths, not filtered
-  (no GARCH-coupled simulation yet).
+- **True Niederreiter base-2 nets** (`NiederreiterSequence(construction="niederreiter")`, the Bratley-Fox-Niederreiter generator matrices; `"recurrence"` keeps the earlier generator) and **`DigitalNetBase2.t_value(m)`** by GF(2) rank, so net quality is certified, not within +-1.
+- **Sobol in up to 1111 dimensions** (Joe-Kuo direction numbers stored compactly, the matrix built lazily), equal to `scipy.stats.qmc.Sobol` set-wise.
+- **`risk_analysis(method="filtered")`**: filtered historical simulation (GARCH(1,1) volatility, bootstrapped standardised residuals) with horizon scaling and quantile standard errors.
+
+## Notes
+
+- Historical VaR/ES (`method="historical"`) are quantile estimates on the raw sample; use `"filtered"` for volatility-clustered returns.
 
 Spec: vault `Modules/montecarlo.md` (private). Tests:
 `tests/montecarlo/tests.py`.

@@ -155,8 +155,11 @@ class RegressionResult:
         hi = self.coef_ + z * self.std_errors_
         return lo, hi
 
-    def predict(self, X):
-        return self.extras["_predict"](X)
+    def predict(self, X, offset=None):
+        """Predictions; GLM fits also accept ``offset`` (added on the linear-predictor scale)."""
+        if offset is None:
+            return self.extras["_predict"](X)
+        return self.extras["_predict"](X, offset)
 
     def predict_proba(self, X):
         if "_predict_proba" not in self.extras:
@@ -209,6 +212,7 @@ class FactorResult:
     method: str
     mean_: np.ndarray
     scale_: np.ndarray
+    extras: dict = field(default_factory=dict)
 
     def transform(self, X):
         """Regression (Thomson) factor scores."""
@@ -276,3 +280,4 @@ class MDSResult:
     method: str
     eigenvalues_: np.ndarray | None = None
     n_iter_: int | None = None
+    extras: dict = field(default_factory=dict)

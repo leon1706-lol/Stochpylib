@@ -9,7 +9,7 @@ import numpy as np
 from scipy import special
 
 from stochpylib.statistics._common import (
-    _as_1d, _chi2_sf, _f_cdf, _f_sf, _kolmogorov_sf, _norm_cdf, _norm_ppf,
+    _as_1d, _chi2_sf, _f_cdf, _f_sf, _kolmogorov_sf, _norm_cdf, _norm_ppf, _rng,
     _ptukey, _pvalue_from_t, _pvalue_from_z, _qtukey, _t_sf,
 )
 from stochpylib.statistics._result import TestResult
@@ -399,36 +399,46 @@ def MANOVA(Y, groups):
                        "MANOVA", table=table, extras={"wilks_lambda": wilks_L})
 
 
-def _mwu_exact_counts(n1, n2):
-    """Exact null distribution of the Mann-Whitney U1 statistic (no ties): returns a
-    length-``n1*n2+1`` array of Python ints, counts[u] = #arrangements with U1 = u.
+def _subset_sum_probs(scores, k):
+    """Exact distribution ``p[t] = P(sum = t)`` of the sum of a uniformly random ``k``-subset of
+    the integer ``scores``. Probability recursion ``p_j[c] = (1 - c/j) p_{j-1}[c] +
+    (c/j) shift(p_{j-1}[c-1], s_j)`` keeps every entry in [0, 1] (no big integers); the update
+    is restricted to the reachable rows/columns."""
+    scores = np.sort(np.asarray(scores, dtype=np.int64))
+    cum = np.cumsum(scores)
+    total = int(cum[-1])
+    dp = np.zeros((k + 1, total + 1))
+    dp[0, 0] = 1.0
+    c = np.arange(k + 1)[:, None]
+    for j, sj in enumerate(scores, start=1):
+        rows = min(k, j) + 1
+        hi = int(cum[j - 1])
+        new = dp[:rows, :hi + 1] * (1.0 - c[:rows] / j)
+        new[1:, sj:] += (c[1:rows] / j) * dp[:rows - 1, :hi + 1 - sj]
+        dp[:rows, :hi + 1] = new
+    return dp[k]
 
-    DP: think of placing n1+n2 ranked items left to right; each time a "y" item is
-    placed, it adds (number of x's already placed) to U1. dp[i][j][u] = ways to place
-    i x's and j y's with partial U1 = u; dp[i][j] = dp[i-1][j] + shift(dp[i][j-1], i).
-    """
-    maxu = n1 * n2
-    prev_row = [np.zeros(maxu + 1, dtype=object) for _ in range(n1 + 1)]
-    for i in range(n1 + 1):
-        prev_row[i][0] = 1
-    for _ in range(1, n2 + 1):
-        cur_row = [np.zeros(maxu + 1, dtype=object) for _ in range(n1 + 1)]
-        cur_row[0][0] = 1
-        for i in range(1, n1 + 1):
-            shifted = np.zeros(maxu + 1, dtype=object)
-            if i <= maxu:
-                shifted[i:] = prev_row[i][:maxu + 1 - i]
-            cur_row[i] = cur_row[i - 1] + shifted
-        prev_row = cur_row
-    return prev_row[n1]
+
+def _signed_rank_probs(scores):
+    """Exact null distribution of the sum of the positively signed integer ``scores``."""
+    scores = np.sort(np.asarray(scores, dtype=np.int64))
+    cum = np.cumsum(scores)
+    total = int(cum[-1])
+    p = np.zeros(total + 1)
+    p[0] = 1.0
+    for j, sj in enumerate(scores):
+        hi = int(cum[j])
+        new = 0.5 * p[:hi + 1]
+        new[sj:] += 0.5 * p[:hi + 1 - sj]
+        p[:hi + 1] = new
+    return p
 
 
 def mann_whitney(x, y, method="auto", continuity=True, alternative="two-sided"):
     """Mann-Whitney U test. ``statistic`` is U1 (the count of x_i > y_j pairs, with
-    ties counted as 1/2). ``method='exact'`` uses the exact null distribution (no tie
-    correction; requires no ties in the pooled sample); ``'auto'`` uses it whenever
-    ``max(n1, n2) <= 50`` and there are no ties, else falls back to the tie-corrected
-    normal approximation.
+    ties counted as 1/2). ``method='exact'`` uses the exact permutation distribution of the
+    mid-rank sum, valid with ties and for any sample sizes; ``'auto'`` uses it whenever
+    ``max(n1, n2) <= 50`` and there are no ties, else the tie-corrected normal approximation.
     """
     x = _as_1d(x)
     y = _as_1d(y)
@@ -442,21 +452,23 @@ def mann_whitney(x, y, method="auto", continuity=True, alternative="two-sided"):
     U2 = n1 * n2 - U1
 
     use_exact = method == "exact" or (method == "auto" and not has_ties and max(n1, n2) <= 50)
-    if use_exact and has_ties:
-        raise ValueError("exact method requires no ties in the pooled sample")
 
     if use_exact:
-        counts = _mwu_exact_counts(n1, n2)
-        total = int(np.sum(counts))
-        u_int = int(round(U1))
-        cdf = int(np.sum(counts[: u_int + 1]))
-        sf = int(np.sum(counts[u_int:]))
-        if alternative == "two-sided":
-            pvalue = min(1.0, 2.0 * min(cdf, sf) / total)
-        elif alternative == "greater":
-            pvalue = sf / total
+        scores = np.rint(2.0 * ranks).astype(np.int64)
+        total = int(scores.sum())
+        if n1 <= n2:
+            probs = _subset_sum_probs(scores, n1)
         else:
-            pvalue = cdf / total
+            probs = _subset_sum_probs(scores, n2)[::-1]
+        s_obs = int(round(2.0 * r1))
+        cdf = float(np.sum(probs[: s_obs + 1]))
+        sf = float(np.sum(probs[s_obs:]))
+        if alternative == "two-sided":
+            pvalue = min(1.0, 2.0 * min(cdf, sf))
+        elif alternative == "greater":
+            pvalue = sf
+        else:
+            pvalue = cdf
         method_name = "Mann-Whitney U (exact)"
     else:
         mu = n1 * n2 / 2.0
@@ -495,61 +507,70 @@ def _rank_with_ties(a):
     return ranks
 
 
-def _wilcoxon_exact_counts(n):
-    """Exact null distribution of the sum of positive-signed ranks under H0 (no
-    ties/zeros): counts[s] = #(2^n sign patterns) with positive-rank sum = s."""
-    maxs = n * (n + 1) // 2
-    dp = np.zeros(maxs + 1, dtype=object)
-    dp[0] = 1
-    for k in range(1, n + 1):
-        new_dp = dp.copy()
-        new_dp[k:] += dp[: maxs + 1 - k]
-        dp = new_dp
-    return dp
-
-
 def wilcoxon(x, y=None, method="auto", zero_method="wilcox", correction=False,
              alternative="two-sided"):
     """Wilcoxon signed-rank test on ``x`` (one-sample, H0: median 0) or ``x - y``
-    (paired). ``statistic`` is ``min(T+, T-)``. ``zero_method='wilcox'`` drops exact
-    zeros before ranking (the only supported mode). ``method='exact'`` requires no
-    ties/zeros in the (nonzero) differences; ``'auto'`` uses it when ``n <= 50``.
+    (paired). ``statistic`` is ``min(T+, T-)``. ``zero_method`` is ``'wilcox'`` (drop zeros
+    before ranking), ``'pratt'`` (rank with the zeros, then drop them) or ``'zsplit'`` (split
+    the zeros' ranks between both sums); the last two use the normal approximation when zero
+    differences are present. ``method='exact'`` uses the exact null distribution of the
+    mid-rank sum (valid with ties, any n); ``'auto'`` uses it when there are no ties and
+    ``n <= 50``.
     """
+    if zero_method not in ("wilcox", "pratt", "zsplit"):
+        raise ValueError("zero_method must be 'wilcox', 'pratt' or 'zsplit'")
     x = _as_1d(x)
     d = x if y is None else x - _as_1d(y)
-    d = d[d != 0]
+    n_zero = int(np.sum(d == 0))
+    if zero_method == "wilcox":
+        d = d[d != 0]
     n = len(d)
-    if n == 0:
+    if n == 0 or n == n_zero:
         raise ValueError("all differences are zero")
 
     abs_d = np.abs(d)
     ranks = _rank_with_ties(abs_d)
-    has_ties = len(np.unique(abs_d)) < n
+    nonzero = d != 0
+    has_ties = len(np.unique(abs_d[nonzero])) < int(nonzero.sum())
     T_plus = float(np.sum(ranks[d > 0]))
     T_minus = float(np.sum(ranks[d < 0]))
+    if zero_method == "zsplit":
+        r_zero = float(np.sum(ranks[d == 0]))
+        T_plus += r_zero / 2.0
+        T_minus += r_zero / 2.0
     T = min(T_plus, T_minus)
 
-    use_exact = method == "exact" or (method == "auto" and not has_ties and n <= 50)
-    if use_exact and has_ties:
-        raise ValueError("exact method requires no ties among the nonzero differences")
+    exact_ok = n_zero == 0 or zero_method == "wilcox"
+    if method == "exact" and not exact_ok:
+        raise ValueError("exact method needs zero_method='wilcox' when differences are zero")
+    use_exact = method == "exact" or (method == "auto" and not has_ties and n <= 50 and exact_ok)
 
     if use_exact:
-        counts = _wilcoxon_exact_counts(n)
-        total = int(np.sum(counts))
-        t_int = int(round(T))
-        cdf = int(np.sum(counts[: t_int + 1]))
+        probs = _signed_rank_probs(np.rint(2.0 * ranks[nonzero]).astype(np.int64))
+        s_obs = int(round(2.0 * T_plus))
+        s_min = int(round(2.0 * T))
         if alternative == "two-sided":
-            pvalue = min(1.0, 2.0 * cdf / total)
+            pvalue = min(1.0, 2.0 * float(np.sum(probs[: s_min + 1])))
+        elif alternative == "greater":
+            pvalue = float(np.sum(probs[s_obs:]))
         else:
-            pvalue = cdf / total  # both one-sided alternatives use the same min-tail statistic
+            pvalue = float(np.sum(probs[: s_obs + 1]))
         method_name = "Wilcoxon signed-rank (exact)"
     else:
-        mu = n * (n + 1) / 4.0
-        tie_term = 0.0
-        if has_ties:
-            _, tie_counts = np.unique(abs_d, return_counts=True)
-            tie_term = np.sum(tie_counts ** 3 - tie_counts) / 48.0
-        sigma = math.sqrt(n * (n + 1) * (2 * n + 1) / 24.0 - tie_term)
+        count = float(n)
+        mu = count * (count + 1.0) / 4.0
+        var24 = count * (count + 1.0) * (2.0 * count + 1.0)
+        used = abs_d
+        r_used = ranks
+        if zero_method == "pratt":
+            mu -= n_zero * (n_zero + 1.0) / 4.0
+            var24 -= n_zero * (n_zero + 1.0) * (2.0 * n_zero + 1.0)
+            used = abs_d[nonzero]
+            r_used = ranks[nonzero]
+        if np.unique(r_used).size < r_used.size:
+            _, tie_counts = np.unique(r_used, return_counts=True)
+            var24 -= 0.5 * float(np.sum(tie_counts * (tie_counts ** 2 - 1)))
+        sigma = math.sqrt(var24 / 24.0)
         stat_signed = T_plus - mu
         corr = 0.5 if correction else 0.0
         if alternative == "two-sided":
@@ -567,20 +588,38 @@ def wilcoxon(x, y=None, method="auto", zero_method="wilcox", correction=False,
                        alternative, extras={"T_plus": T_plus, "T_minus": T_minus})
 
 
-def ks_test(x, cdf_or_y, args=()):
+def _ks_2samp_exact_sf(d, n, m):
+    """Exact two-sided two-sample ``P(D >= d)`` for continuous data (Hodges 1958; the lattice
+    recursion of R's ``psmirnov2x``, vectorised per row: within a row the admissible columns
+    form one interval and the recursion there is a cumulative sum)."""
+    if m > n:
+        n, m = m, n
+    q = 0.5 + math.floor(d * m * n - 1e-7)
+    j = np.arange(n + 1)
+    u = (j * m <= q).astype(float)
+    for i in range(1, m + 1):
+        w = i / (i + n)
+        lo = max(0, int(math.ceil((i * n - q) / m)))
+        hi = min(n, int(math.floor((i * n + q) / m)))
+        new = np.zeros(n + 1)
+        if lo <= hi:
+            new[lo:hi + 1] = np.cumsum(w * u[lo:hi + 1])
+        u = new
+    return float(min(max(1.0 - u[n], 0.0), 1.0))
+
+
+def ks_test(x, cdf_or_y, args=(), method="auto"):
     """One-sample (against a CDF callable, a fitted ``Distribution`` instance, or a
     ``stochpylib.distributions`` class name + ``args``) or two-sample Kolmogorov-Smirnov
-    test. P-values use the classical asymptotic (``N -> infinity``) Kolmogorov
-    distribution (``scipy.special.kolmogorov``) -- matching
-    ``scipy.stats.kstest(..., method="asymp")`` exactly for the one-sample case, and
-    R's ``ks.test`` for the two-sample case. This differs from
-    ``scipy.stats.ks_2samp(..., method="asymp")``, which uses a more refined
-    finite-sample correction (the ``kstwo`` distribution) not expressible in terms of
-    ``scipy.special`` alone; the two agree closely for large samples and always agree
-    on the statistic itself.
+    test. The one-sample p-value uses the classical asymptotic Kolmogorov distribution
+    (``scipy.special.kolmogorov``). The two-sample p-value is exact for continuous data
+    (``method='exact'``, Hodges' lattice recursion) and the asymptotic Kolmogorov formula for
+    ``method='asymp'``; ``'auto'`` is exact when both samples have at most 10 000 points.
     """
     from stochpylib.distributions._base import Distribution
 
+    if method not in ("auto", "exact", "asymp"):
+        raise ValueError("method must be 'auto', 'exact' or 'asymp'")
     x = _as_1d(x)
     n = len(x)
 
@@ -593,7 +632,7 @@ def ks_test(x, cdf_or_y, args=()):
         cdf_fn = (lambda v: cdf_or_y(v, *args)) if args else cdf_or_y
     else:
         y = _as_1d(cdf_or_y)
-        return _ks_2samp(x, y)
+        return _ks_2samp(x, y, method)
 
     xs = np.sort(x)
     cdf_vals = np.asarray([float(cdf_fn(v)) for v in xs])
@@ -607,18 +646,21 @@ def ks_test(x, cdf_or_y, args=()):
                        "one-sample Kolmogorov-Smirnov test")
 
 
-def _ks_2samp(x, y):
+def _ks_2samp(x, y, method="auto"):
     n, m = len(x), len(y)
     all_sorted = np.sort(np.concatenate([x, y]))
     xs, ys = np.sort(x), np.sort(y)
     cdf_x = np.searchsorted(xs, all_sorted, side="right") / n
     cdf_y = np.searchsorted(ys, all_sorted, side="right") / m
     stat = float(np.max(np.abs(cdf_x - cdf_y)))
-    en = n * m / (n + m)
-    lam = math.sqrt(en) * stat
-    pvalue = float(_kolmogorov_sf(lam))
+    exact = method == "exact" or (method == "auto" and max(n, m) <= 10_000)
+    if exact:
+        pvalue = _ks_2samp_exact_sf(stat, n, m)
+    else:
+        pvalue = float(_kolmogorov_sf(math.sqrt(n * m / (n + m)) * stat))
     return TestResult(stat, pvalue, None, "x and y are drawn from the same distribution",
-                       "two-sample Kolmogorov-Smirnov test")
+                       "two-sample Kolmogorov-Smirnov test",
+                       extras={"method": "exact" if exact else "asymp"})
 
 
 _SW_C1 = (0.0, 0.221157, -0.147981, -2.071190, 4.434685, -2.706056)
@@ -634,48 +676,78 @@ def _poly(cc, x):
     return sum(c * x ** i for i, c in enumerate(cc))
 
 
-def shapiro_wilk(x):
-    """Shapiro-Wilk normality test (Royston 1992, Algorithm AS R94), ``3 <= n <= 5000``."""
+def _sw_coefficients(n):
+    """Royston's (1992) approximate Shapiro-Wilk weights for sample size ``n >= 3``."""
+    if n == 3:
+        return np.array([-math.sqrt(0.5), 0.0, math.sqrt(0.5)])
+    nn2 = n // 2
+    i = np.arange(1, nn2 + 1)
+    m = _norm_ppf((i - 0.375) / (n + 0.25))
+    summ2 = 2.0 * np.sum(m ** 2)
+    rsn = 1.0 / math.sqrt(n)
+    a1 = _poly(_SW_C1, rsn) - m[0] / math.sqrt(summ2)
+
+    a = np.zeros(nn2)
+    if n > 5:
+        a2 = -m[1] / math.sqrt(summ2) + _poly(_SW_C2, rsn)
+        fac = math.sqrt((summ2 - 2 * m[0] ** 2 - 2 * m[1] ** 2) / (1.0 - 2 * a1 ** 2 - 2 * a2 ** 2))
+        a[0], a[1] = a1, a2
+        i1 = 2
+    else:
+        fac = math.sqrt((summ2 - 2 * m[0] ** 2) / (1.0 - 2 * a1 ** 2))
+        a[0] = a1
+        i1 = 1
+    a[i1:] = -m[i1:] / fac
+
+    a_full = np.empty(n)
+    a_full[:nn2] = -a
+    a_full[n - nn2:] = a[::-1]
+    if n % 2 == 1:
+        a_full[nn2] = 0.0
+    return a_full
+
+
+def shapiro_wilk(x, method="auto", n_mc=2000, random_state=None):
+    """Shapiro-Wilk normality test (Royston 1992, Algorithm AS R94).
+
+    ``method='royston'`` uses Royston's normalising transformation (accurate for
+    ``3 <= n <= 5000``); ``method='mc'`` calibrates W by Monte Carlo against ``n_mc``
+    standard-normal samples of the same size (``p = (1 + #{W_b <= W}) / (n_mc + 1)``), valid
+    for any ``n``; ``'auto'`` is Royston up to n = 5000 and Monte Carlo above.
+    """
+    if method not in ("auto", "royston", "mc"):
+        raise ValueError("method must be 'auto', 'royston' or 'mc'")
     x = np.sort(_as_1d(x))
     n = len(x)
     if n < 3:
         raise ValueError("shapiro_wilk requires at least 3 observations")
-    if n > 5000:
-        raise ValueError("shapiro_wilk is only accurate for n <= 5000")
+    if method == "royston" and n > 5000:
+        raise ValueError("method='royston' is only accurate for n <= 5000; use method='mc'")
+    use_mc = method == "mc" or (method == "auto" and n > 5000)
 
-    if n == 3:
-        a_full = np.array([-math.sqrt(0.5), 0.0, math.sqrt(0.5)])
-    else:
-        nn2 = n // 2
-        i = np.arange(1, nn2 + 1)
-        m = _norm_ppf((i - 0.375) / (n + 0.25))
-        summ2 = 2.0 * np.sum(m ** 2)
-        rsn = 1.0 / math.sqrt(n)
-        a1 = _poly(_SW_C1, rsn) - m[0] / math.sqrt(summ2)
-
-        a = np.zeros(nn2)
-        if n > 5:
-            a2 = -m[1] / math.sqrt(summ2) + _poly(_SW_C2, rsn)
-            fac = math.sqrt((summ2 - 2 * m[0] ** 2 - 2 * m[1] ** 2) / (1.0 - 2 * a1 ** 2 - 2 * a2 ** 2))
-            a[0], a[1] = a1, a2
-            i1 = 2
-        else:
-            fac = math.sqrt((summ2 - 2 * m[0] ** 2) / (1.0 - 2 * a1 ** 2))
-            a[0] = a1
-            i1 = 1
-        a[i1:] = -m[i1:] / fac
-
-        a_full = np.empty(n)
-        a_full[:nn2] = -a
-        a_full[n - nn2:] = a[::-1]
-        if n % 2 == 1:
-            a_full[nn2] = 0.0
-
+    a_full = _sw_coefficients(n)
     xbar = np.mean(x)
     num = float(np.sum(a_full * x)) ** 2
     denom = float(np.sum((x - xbar) ** 2))
-    w = num / denom
-    w = min(w, 1.0)
+    w = min(num / denom, 1.0)
+
+    if use_mc:
+        rng = _rng(random_state)
+        chunk = max(1, 4_000_000 // n)
+        hits = 0
+        done = 0
+        while done < n_mc:
+            k = min(chunk, n_mc - done)
+            z = np.sort(rng.standard_normal((k, n)), axis=1)
+            zc = z - z.mean(axis=1, keepdims=True)
+            wb = (z @ a_full) ** 2 / np.sum(zc ** 2, axis=1)
+            hits += int(np.sum(wb <= w))
+            done += k
+        pw = (1.0 + hits) / (n_mc + 1.0)
+        return TestResult(float(w), float(pw), None, "the sample is drawn from a normal distribution",
+                           "Shapiro-Wilk test (Monte Carlo)",
+                           extras={"method": "mc", "n_mc": int(n_mc),
+                                   "mc_se": float(math.sqrt(pw * (1.0 - pw) / n_mc))})
 
     if n == 3:
         pw = 6.0 / math.pi * (math.asin(math.sqrt(w)) - math.asin(math.sqrt(0.75)))
@@ -696,7 +768,7 @@ def shapiro_wilk(x):
         pw = float(_norm_cdf(-z))
 
     return TestResult(float(w), pw, None, "the sample is drawn from a normal distribution",
-                       "Shapiro-Wilk test")
+                       "Shapiro-Wilk test", extras={"method": "royston"})
 
 
 def levene(*groups, center="median"):

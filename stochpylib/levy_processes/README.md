@@ -70,16 +70,15 @@ dependencies.
   origin and a linear grid badly misrepresents it (see
   `development/Probleme.md`).
 
-## Known limitations
+## New in V0.20.5
 
-- `CGMYProcess` simulation (`simulate`/`_increment`) requires `Y < 1` (the
-  small-jump mean diverges for `Y >= 1`); `characteristic_function` remains
-  valid for all `Y` in `(0, 2)`.
-- `MultivariateHawkes` has no MLE fitting — simulation and the branching
-  matrix only (documented scope limitation).
-- `BatesModel`'s variance process is a full-truncation Euler scheme, not an
-  exact CIR sampler — accurate for moderate `xi`/`kappa` but not unconditionally
-  positivity-preserving at large steps.
+- **`CGMYProcess`** simulates for every `Y` in `(0, 2)` (Asmussen-Rosinski for `Y >= 1`) with a corrected jump count and a cf that is finite at `Y = 1`.
+- **`MultivariateHawkes.fit(times, dims, T)`** exact-likelihood MLE with autodiff gradients and a spectral-radius penalty (`mu_`, `alpha_`, `beta_`, `ks_residuals()`); the simulator now rejects thinned proposals.
+- **`BatesModel.simulate(scheme="exact")`** (the default) uses the non-central chi-square CIR transition; `"euler"` keeps the old scheme, `antithetic=True` is available.
+
+## Notes
+
+- The exact Bates scheme preserves positivity of the variance at any step; the Euler scheme is retained for comparison.
 
 Spec: vault `Modules/levy_processes.md` (private). Tests:
 `tests/levy_processes/tests.py`.

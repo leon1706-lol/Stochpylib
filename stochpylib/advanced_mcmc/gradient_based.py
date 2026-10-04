@@ -158,9 +158,6 @@ class HamiltonianMonteCarlo(MCMCSampler):
         self._divergences = 0
         self._warmup_i = 0
         self._dim = dim
-        if not hasattr(self, "_divergences_per_chain"):
-            self._divergences_per_chain = []
-        self._divergences_per_chain.append(0)
 
     def _find_init_step(self, theta, grad, rng):
         return _find_reasonable_step_size(self.target, theta, grad, self._inv_mass, rng, self._diag)
@@ -181,7 +178,6 @@ class HamiltonianMonteCarlo(MCMCSampler):
         accept_stat = 0.0 if divergent else min(1.0, float(np.exp(min(delta, 0.0))))
         if divergent:
             self._divergences += 1
-            self._divergences_per_chain[-1] += 1
         accepted = (not divergent) and (np.log(rng.uniform()) < delta)
         new_state = {"theta": theta1, "logp": logp1, "grad": grad1} if accepted else state
         if adapt:
@@ -209,13 +205,13 @@ class HamiltonianMonteCarlo(MCMCSampler):
         self.mass_matrix_ = (1.0 / self._inv_mass) if self._diag else np.linalg.inv(self._inv_mass)
         # divergences_ counts only post-warmup transitions; warmup divergences aren't diagnostic.
         self._divergences = 0
-        self._divergences_per_chain[-1] = 0
 
-    def sample(self, theta_init, random_state=None):
-        self._divergences_per_chain = []
-        result = super().sample(theta_init, random_state)
-        self.divergences_ = int(sum(self._divergences_per_chain))
-        return result
+    def _chain_stats(self):
+        return {"divergences": int(self._divergences)}
+
+    def _merge_chain_stats(self, stats):
+        self.divergences_per_chain_ = np.array([st["divergences"] for st in stats], dtype=int)
+        self.divergences_ = int(self.divergences_per_chain_.sum())
 
 
 class NoUTurnSampler(HamiltonianMonteCarlo):
@@ -349,7 +345,6 @@ class NoUTurnSampler(HamiltonianMonteCarlo):
                 tree["sum_accept"] += subtree["sum_accept"]
                 if subtree["divergent"]:
                     self._divergences += 1
-                    self._divergences_per_chain[-1] += 1
                 break
             merged = self._combine(tree, subtree, direction, rng) if direction == 1 else self._combine(subtree, tree, -1, rng)
             tree = merged
@@ -377,16 +372,19 @@ class NoUTurnSampler(HamiltonianMonteCarlo):
             self._warmup_i += 1
         return new_state, accept_stat
 
-    def sample(self, theta_init, random_state=None):
-        result = super().sample(theta_init, random_state)
-        n = self.n_samples * self.thin
-        depths = np.array(self._tree_depths[-self.n_samples * self.thin:]) if self._tree_depths else np.array([0])
-        kept = depths[self.thin - 1::self.thin][:self.n_samples] if self.thin > 1 else depths[:self.n_samples]
-        if len(kept) < self.n_samples:
-            kept = np.pad(kept, (0, self.n_samples - len(kept)), constant_values=(kept[-1] if len(kept) else 0))
-        self.tree_depths_ = kept.reshape(1, -1) if self.n_chains == 1 else kept.reshape(self.n_chains, -1)
+    def _chain_stats(self):
+        stats = super()._chain_stats()
+        depths = np.asarray(self._tree_depths, dtype=int)[self.thin - 1::self.thin][:self.n_samples]
+        if len(depths) < self.n_samples:
+            fill = depths[-1] if len(depths) else 0
+            depths = np.pad(depths, (0, self.n_samples - len(depths)), constant_values=fill)
+        stats["tree_depths"] = depths
+        return stats
+
+    def _merge_chain_stats(self, stats):
+        super()._merge_chain_stats(stats)
+        self.tree_depths_ = np.stack([st["tree_depths"] for st in stats])
         self.mean_tree_depth_ = float(np.mean(self.tree_depths_))
-        return result
 
     def _end_warmup(self):
         super()._end_warmup()
@@ -449,41 +447,72 @@ class MALA(MCMCSampler):
         self.step_size_ = self._eps
 
 
+def _softabs(lam, alpha):
+    return np.where(np.abs(lam) < 1e-12, 1.0 / alpha, lam / np.tanh(alpha * lam))
+
+
 def _softabs_metric(H, alpha):
     lam, Q = np.linalg.eigh(H)
-    lam_soft = np.where(np.abs(lam) < 1e-12, 1.0 / alpha, lam / np.tanh(alpha * lam))
-    return Q @ np.diag(lam_soft) @ Q.T
+    return Q @ np.diag(_softabs(lam, alpha)) @ Q.T
 
 
-class MMALA(MCMCSampler):
+def _softabs_bundle(H, alpha):
+    """SoftAbs metric plus its inverse and log-determinant from the one eigendecomposition."""
+    lam, Q = np.linalg.eigh(H)
+    soft = _softabs(lam, alpha)
+    return (Q * soft) @ Q.T, (Q / soft) @ Q.T, float(np.sum(np.log(soft)))
+
+
+class _MetricMixin:
+    """``metric`` is ``None`` (SoftAbs of the negative Hessian), ``"diagonal_softabs"`` (SoftAbs of
+    the negative Hessian diagonal only -- an ``O(dim)`` metric, no eigendecomposition) or a
+    callable ``theta -> SPD matrix``. ``_metric_bundle`` returns ``(G, G^-1, log|G|)`` computed once."""
+
+    def _metric_bundle(self, theta):
+        fn = self.metric_fn
+        if callable(fn):
+            G = np.asarray(fn(theta), dtype=float)
+            return G, np.linalg.inv(G), float(np.linalg.slogdet(G)[1])
+        H = self.target.hessian(theta)
+        if fn == "diagonal_softabs":
+            soft = _softabs(-np.diag(H), self.softabs_alpha)
+            return np.diag(soft), np.diag(1.0 / soft), float(np.sum(np.log(soft)))
+        return _softabs_bundle(-H, self.softabs_alpha)
+
+    def _metric(self, theta):
+        return self._metric_bundle(theta)[0]
+
+    @staticmethod
+    def _check_metric(metric):
+        if metric is not None and not callable(metric) and metric not in ("softabs", "diagonal_softabs"):
+            raise ValueError("metric must be None, 'softabs', 'diagonal_softabs' or a callable")
+        return None if metric == "softabs" else metric
+
+
+class MMALA(_MetricMixin, MCMCSampler):
     """Simplified manifold MALA (Girolami & Calderhead 2011) with a position-dependent
     metric and no Christoffel-symbol correction term.
 
     ``metric(theta) -> (dim, dim)`` SPD; defaults to the SoftAbs-regularised negative
-    Hessian of ``log_prob`` (finite-differenced if no analytic Hessian is supplied).
+    Hessian of ``log_prob`` (autodiff, else finite-differenced); ``metric="diagonal_softabs"`` keeps
+    only the Hessian diagonal. The eigendecomposition is computed once per state and reused for
+    the inverse and the log-determinant.
     """
 
     def __init__(self, log_prob, grad_log_prob=None, metric=None, n_samples=1000,
                  n_warmup=None, n_chains=1, thin=1, step_size=0.5, adapt_step_size=True,
                  target_accept=0.574, softabs_alpha=1e6):
         super().__init__(log_prob, n_samples, n_warmup, n_chains, thin, grad_log_prob)
-        self.metric_fn = metric
+        self.metric_fn = self._check_metric(metric)
         self.step_size = float(step_size)
         self.adapt_step_size = bool(adapt_step_size)
         self.target_accept = float(target_accept)
         self.softabs_alpha = float(softabs_alpha)
 
-    def _metric(self, theta):
-        if self.metric_fn is not None:
-            return np.asarray(self.metric_fn(theta), dtype=float)
-        H = self.target.hessian(theta)
-        return _softabs_metric(-H, self.softabs_alpha)
-
     def _init_state(self, theta, rng):
         logp = self.target(theta)
         grad = self.target.grad(theta)
-        G = self._metric(theta)
-        return {"theta": theta, "logp": logp, "grad": grad, "G": G}
+        return {"theta": theta, "logp": logp, "grad": grad, "B": self._metric_bundle(theta)}
 
     def _start_chain(self, dim, rng):
         self._eps = self.step_size
@@ -493,18 +522,16 @@ class MMALA(MCMCSampler):
         return theta + 0.5 * eps ** 2 * G_inv @ grad
 
     def _step(self, state, rng, adapt):
-        theta, logp, grad, G = state["theta"], state["logp"], state["grad"], state["G"]
-        G_inv = np.linalg.inv(G)
+        theta, logp, grad = state["theta"], state["logp"], state["grad"]
+        G, G_inv, logdet_old = state["B"]
         L = _cholesky_psd(G_inv)
         mean_fwd = self._mean(theta, grad, G_inv, self._eps)
         new = mean_fwd + self._eps * (L @ rng.standard_normal(len(theta)))
         logp_new = self.target(new)
         grad_new = self.target.grad(new)
-        G_new = self._metric(new)
-        G_new_inv = np.linalg.inv(G_new)
+        B_new = self._metric_bundle(new)
+        G_new, G_new_inv, logdet_new = B_new
         mean_bwd = self._mean(new, grad_new, G_new_inv, self._eps)
-        sign_old, logdet_old = np.linalg.slogdet(G)
-        sign_new, logdet_new = np.linalg.slogdet(G_new)
         diff_fwd = new - mean_fwd
         diff_bwd = theta - mean_bwd
         log_q_fwd = -0.5 * diff_fwd @ G @ diff_fwd / self._eps ** 2 + 0.5 * logdet_old
@@ -512,7 +539,7 @@ class MMALA(MCMCSampler):
         log_alpha = (logp_new - logp) + (log_q_bwd - log_q_fwd)
         accept_stat = min(1.0, float(np.exp(min(log_alpha, 0.0)))) if np.isfinite(log_alpha) else 0.0
         accepted = _log_accept(np.log(rng.uniform()), log_alpha)
-        new_state = {"theta": new, "logp": logp_new, "grad": grad_new, "G": G_new} if accepted else state
+        new_state = {"theta": new, "logp": logp_new, "grad": grad_new, "B": B_new} if accepted else state
         if adapt and self.adapt_step_size:
             self._eps = self._dual.update(accept_stat)
         return new_state, accept_stat
@@ -523,14 +550,16 @@ class MMALA(MCMCSampler):
         self.step_size_ = self._eps
 
 
-class RiemannianHMC(MCMCSampler):
+class RiemannianHMC(_MetricMixin, MCMCSampler):
     """Riemannian manifold HMC (Girolami & Calderhead 2011) with the generalized
     (implicit midpoint) leapfrog integrator solved by fixed-point iteration.
 
     ``metric(theta) -> (dim, dim)`` SPD (default: SoftAbs of the negative Hessian, as in
     :class:`MMALA`); ``metric_grad(theta) -> (dim, dim, dim)`` with axis 0 indexing
     ``dG/dtheta_i`` (default: central finite differences of ``metric``). Cost is
-    ``O(dim**3)`` per fixed-point iteration -- intended for modest dimension.
+    ``O(dim**3)`` per fixed-point iteration for the dense SoftAbs metric (one eigendecomposition per
+    state, reused for the inverse and log-determinant; ``dG`` is carried across leapfrog steps rather
+    than recomputed) and far less with ``metric="diagonal_softabs"``.
     """
 
     def __init__(self, log_prob, grad_log_prob=None, metric=None, metric_grad=None,
@@ -538,7 +567,7 @@ class RiemannianHMC(MCMCSampler):
                  n_leapfrog=5, n_fixed_point=5, adapt_step_size=True, target_accept=0.8,
                  softabs_alpha=1e6, fd_eps=1e-5):
         super().__init__(log_prob, n_samples, n_warmup, n_chains, thin, grad_log_prob)
-        self.metric_fn = metric
+        self.metric_fn = self._check_metric(metric)
         self.metric_grad_fn = metric_grad
         self.step_size = float(step_size)
         self.n_leapfrog = int(n_leapfrog)
@@ -547,12 +576,6 @@ class RiemannianHMC(MCMCSampler):
         self.target_accept = float(target_accept)
         self.softabs_alpha = float(softabs_alpha)
         self.fd_eps = float(fd_eps)
-
-    def _metric(self, theta):
-        if self.metric_fn is not None:
-            return np.asarray(self.metric_fn(theta), dtype=float)
-        H = self.target.hessian(theta)
-        return _softabs_metric(-H, self.softabs_alpha)
 
     def _metric_grad(self, theta):
         dim = len(theta)
@@ -567,9 +590,8 @@ class RiemannianHMC(MCMCSampler):
             dG[i] = (self._metric(tp) - self._metric(tm)) / (2 * step)
         return dG
 
-    def _H(self, theta, p, G):
-        sign, logdet = np.linalg.slogdet(G)
-        G_inv = np.linalg.inv(G)
+    def _H(self, theta, p, B):
+        _, G_inv, logdet = B
         return -self.target(theta) + 0.5 * logdet + 0.5 * float(p @ G_inv @ p)
 
     def _dH_dtheta(self, theta, p, G, G_inv, dG):
@@ -581,36 +603,34 @@ class RiemannianHMC(MCMCSampler):
             out[i] -= 0.5 * float(p @ G_inv @ dG[i] @ G_inv @ p)
         return out
 
-    def _generalized_leapfrog(self, theta, p, eps, rng):
+    def _generalized_leapfrog(self, theta, p, eps, rng, B=None):
         theta = theta.copy()
         p = p.copy()
-        G = self._metric(theta)
+        B = self._metric_bundle(theta) if B is None else B
+        G, G_inv, _ = B
+        dG = self._metric_grad(theta)
         for _ in range(self.n_leapfrog):
-            dG = self._metric_grad(theta)
-            G_inv = np.linalg.inv(G)
             p_half = p.copy()
             for _ in range(self.n_fixed_point):
                 dHdtheta = self._dH_dtheta(theta, p_half, G, G_inv, dG)
                 p_half = p - 0.5 * eps * dHdtheta
             theta_new = theta.copy()
-            G_new = G
-            G_new_inv = G_inv
+            B_new = B
             for _ in range(self.n_fixed_point):
                 v_theta = G_inv @ p_half
-                v_new = G_new_inv @ p_half
+                v_new = B_new[1] @ p_half
                 theta_new = theta + 0.5 * eps * (v_theta + v_new)
-                G_new = self._metric(theta_new)
-                G_new_inv = np.linalg.inv(G_new)
+                B_new = self._metric_bundle(theta_new)
+            G_new, G_new_inv, _ = B_new
             dG_new = self._metric_grad(theta_new)
             dHdtheta_new = self._dH_dtheta(theta_new, p_half, G_new, G_new_inv, dG_new)
-            p_new = p_half - 0.5 * eps * dHdtheta_new
-            theta, p, G = theta_new, p_new, G_new
-        return theta, p, G
+            p = p_half - 0.5 * eps * dHdtheta_new
+            theta, B, G, G_inv, dG = theta_new, B_new, G_new, G_new_inv, dG_new
+        return theta, p, B
 
     def _init_state(self, theta, rng):
         logp = self.target(theta)
-        G = self._metric(theta)
-        return {"theta": theta, "logp": logp, "G": G}
+        return {"theta": theta, "logp": logp, "B": self._metric_bundle(theta)}
 
     def _start_chain(self, dim, rng):
         self._eps = self.step_size
@@ -618,20 +638,20 @@ class RiemannianHMC(MCMCSampler):
         self._dim = dim
 
     def _step(self, state, rng, adapt):
-        theta, logp, G = state["theta"], state["logp"], state["G"]
-        L = _cholesky_psd(G)
+        theta, logp, B = state["theta"], state["logp"], state["B"]
+        L = _cholesky_psd(B[0])
         p0 = L @ rng.standard_normal(self._dim)
-        H0 = self._H(theta, p0, G)
+        H0 = self._H(theta, p0, B)
         try:
-            theta1, p1, G1 = self._generalized_leapfrog(theta, p0, self._eps, rng)
-            H1 = self._H(theta1, p1, G1)
+            theta1, p1, B1 = self._generalized_leapfrog(theta, p0, self._eps, rng, B)
+            H1 = self._H(theta1, p1, B1)
         except np.linalg.LinAlgError:
             H1 = np.inf
-            theta1, G1 = theta, G
+            theta1, B1 = theta, B
         log_alpha = H0 - H1
         accept_stat = min(1.0, float(np.exp(min(log_alpha, 0.0)))) if np.isfinite(log_alpha) else 0.0
         accepted = _log_accept(np.log(rng.uniform()), log_alpha)
-        new_state = {"theta": theta1, "logp": self.target(theta1), "G": G1} if accepted else state
+        new_state = {"theta": theta1, "logp": self.target(theta1), "B": B1} if accepted else state
         if adapt and self.adapt_step_size:
             self._eps = self._dual.update(accept_stat)
         return new_state, accept_stat
@@ -661,13 +681,14 @@ class NeutraHMC(MCMCSampler):
         self.inner = inner
         self.inner_kwargs = dict(inner_kwargs) if inner_kwargs else {}
 
-    def sample(self, theta_init, random_state=None):
+    def sample(self, theta_init, random_state=None, n_jobs=None, backend="thread"):
         from stochpylib.advanced_mcmc._base import LogDensity
         from stochpylib.advanced_mcmc._common import _rng as rng_fn
         from stochpylib.advanced_mcmc.variational import NormalizingFlows
 
         rng = rng_fn(random_state)
-        dim = np.atleast_1d(np.asarray(theta_init, dtype=float)).shape[-1]
+        theta0 = np.atleast_1d(np.asarray(theta_init, dtype=float))
+        dim = theta0.shape[-1]
 
         flow = self.flow
         if flow is None:
@@ -695,7 +716,16 @@ class NeutraHMC(MCMCSampler):
                                           n_samples=self.n_samples, n_warmup=self.n_warmup,
                                           n_chains=self.n_chains, thin=self.thin, **self.inner_kwargs)
         z_init = 0.1 * rng.standard_normal((self.n_chains, dim))
-        inner.sample(z_init, random_state=rng)
+        if hasattr(flow, "inverse"):
+            try:
+                z0 = np.asarray(flow.inverse(np.atleast_2d(theta0)), dtype=float)
+                z0 = np.broadcast_to(z0.reshape(-1, dim), (self.n_chains, dim))
+                if np.all(np.isfinite(z0)) and np.all(np.isfinite(
+                        [z_log_prob(z) for z in z0])):
+                    z_init = np.array(z0)
+            except (ValueError, np.linalg.LinAlgError, NotImplementedError):
+                pass
+        inner.sample(z_init, random_state=rng, n_jobs=n_jobs, backend=backend)
         self.inner_ = inner
         self.z_chains_ = inner.chains_
         chains = np.empty_like(inner.chains_)
@@ -709,5 +739,6 @@ class NeutraHMC(MCMCSampler):
         self.log_probs_ = logps
         self.acceptance_rates_ = inner.acceptance_rates_
         self.acceptance_rate_ = inner.acceptance_rate_
+        self.divergences_ = int(getattr(inner, "divergences_", 0))
         self.dim_ = dim
         return self

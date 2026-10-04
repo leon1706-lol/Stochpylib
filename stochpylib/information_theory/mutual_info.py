@@ -166,14 +166,8 @@ class MultiInformation:
         if n_vars < 2:
             raise ValueError("need at least two variables")
         individual_h = sum(EntropyProxy(c).h for c in cols)
-        encoded = np.zeros(len(cols[0]))
-        for j, col in enumerate(cols):
-            _, codes = np.unique(col, return_inverse=True)
-            if j == 0:
-                encoded = codes.astype(float)
-            else:
-                prev_cardinality = int(encoded.max()) + 1
-                encoded = encoded * prev_cardinality + codes
+        _, encoded = np.unique(np.column_stack(cols), axis=0, return_inverse=True)
+        encoded = encoded.ravel()
         h_joint = _entropy_bits(_normalise(
             np.bincount(encoded.astype(int))))
         self.result_ = individual_h - h_joint

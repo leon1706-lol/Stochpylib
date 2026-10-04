@@ -97,6 +97,8 @@ def _ab():
 def _bdf():
     sol = mod.BDF(order=2).solve(lambda t, y: np.array([-1000 * y[0]]), (0, 1), [1.0], h=0.01)
     assert _finite(sol.y) and sol.success
+    adaptive = mod.BDF(order=3).solve(lambda t, y: np.array([-1000 * (y[0] - np.cos(t))]), (0, 1), [0.0])
+    assert adaptive.success and adaptive.n_steps < 200
 
 
 @exercise("Euler_Maruyama_SDE")
@@ -112,6 +114,10 @@ def _mil_sde():
                            diffusion_dx=lambda t, x: 0.2 * np.ones_like(x)).solve(
         (0, 1.0), [100.0], n_steps=100, n_paths=200, random_state=0)
     assert _finite(sol.terminal)
+    gen = mod.Milstein_SDE(lambda t, x: 0.05 * x, lambda t, x: np.stack([0.2 * x, 0.1 * x], axis=2),
+                           noise="commutative", n_brownian=2).solve(
+        (0, 1.0), [100.0], n_steps=50, n_paths=100, random_state=0)
+    assert _finite(gen.terminal)
 
 
 @exercise("MatrixExponential")

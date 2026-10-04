@@ -458,7 +458,9 @@ class MonteCarloOptionPricing:
 class LongstaffSchwartz:
     """American option pricing via Longstaff-Schwartz (2001) least-squares MC."""
 
-    def __init__(self, S, K, T, r, sigma, q=0.0, n_steps=50, basis="laguerre", degree=3):
+    def __init__(self, S, K, T, r, sigma, q=0.0, n_steps=50, basis="laguerre", degree=3,
+                 value_degree=6):
+        self.value_degree = int(value_degree)
         self.S, self.K, self.T = float(S), float(K), float(T)
         self.r, self.sigma, self.q = float(r), float(sigma), float(q)
         self.n_steps = int(n_steps)
@@ -467,30 +469,100 @@ class LongstaffSchwartz:
         self.exercise_boundary_ = None
         self.coefficients_ = None
 
-    def _basis_matrix(self, x):
+    def _basis_matrix(self, x, degree=None):
+        degree = self.degree if degree is None else degree
         if self.basis == "laguerre":
             cols = [np.exp(-x / 2.0) * np.polynomial.laguerre.lagval(x, [0] * k + [1])
-                    for k in range(self.degree + 1)]
+                    for k in range(degree + 1)]
         else:
-            cols = [x**k for k in range(self.degree + 1)]
+            cols = [x**k for k in range(degree + 1)]
         return np.column_stack(cols)
 
     def _payoff(self, S_t, kind):
         return np.maximum(S_t - self.K, 0.0) if kind == "call" else np.maximum(self.K - S_t, 0.0)
 
-    def price(self, kind="put", n_paths=100_000, random_state=None, paths=None, payoff=None):
+    def _simulate(self, n_paths, rng):
+        n = self.n_steps
+        dt = self.T / n
+        drift = (self.r - self.q - 0.5 * self.sigma**2) * dt
+        vol = self.sigma * math.sqrt(dt)
+        Z = rng.standard_normal((n_paths, n))
+        log_paths = np.concatenate(
+            [np.zeros((n_paths, 1)), np.cumsum(drift + vol * Z, axis=1)], axis=1)
+        return self.S * np.exp(log_paths)
+
+    def _apply_policy(self, paths, pay_fn):
+        """Discounted cash flows of the fitted exercise policy on fresh ``paths``."""
+        n = paths.shape[1] - 1
+        disc = math.exp(-self.r * self.T / n)
+        n_paths = paths.shape[0]
+        alive = np.ones(n_paths, dtype=bool)
+        cash = np.zeros(n_paths)
+        for t in range(1, n):
+            coef = self.coefficients_.get(t)
+            if coef is None:
+                continue
+            S_t = paths[:, t]
+            intrinsic = pay_fn(S_t)
+            cand = alive & (intrinsic > 0)
+            if not cand.any():
+                continue
+            cont = self._basis_matrix(S_t[cand] / self.K) @ coef
+            go = np.zeros(n_paths, dtype=bool)
+            go[np.where(cand)[0][intrinsic[cand] > cont]] = True
+            cash[go] = intrinsic[go] * disc ** t
+            alive &= ~go
+        cash[alive] = pay_fn(paths[alive, -1]) * disc ** n
+        return cash
+
+    def _upper_bound(self, pay_fn, n_outer, n_nested, rng):
+        """Andersen-Broadie (2004) dual upper bound ``E max_t (Z_t - M_t)`` with the martingale built
+        from the regression value function ``max(h_t, C_t)`` and nested simulation of its one-step
+        conditional expectation."""
+        n = self.n_steps
+        dt = self.T / n
+        disc = math.exp(-self.r * dt)
+        paths = self._simulate(n_outer, rng)
+
+        def value(S_t, t):
+            h = pay_fn(S_t)
+            coef = self._value_coefficients_.get(t)
+            if t == n or coef is None:
+                return h
+            return np.maximum(h, self._basis_matrix(S_t / self.K, self.value_degree) @ coef)
+
+        drift = (self.r - self.q - 0.5 * self.sigma**2) * dt
+        vol = self.sigma * math.sqrt(dt)
+        M = np.zeros(n_outer)
+        best = pay_fn(paths[:, 0]).astype(float)
+        for t in range(1, n + 1):
+            S_prev = paths[:, t - 1]
+            nested = S_prev[:, None] * np.exp(drift + vol * rng.standard_normal((n_outer, n_nested)))
+            expect = np.mean(value(nested.ravel(), t).reshape(n_outer, n_nested), axis=1)
+            Vt = value(paths[:, t], t)
+            M += disc ** t * (Vt - expect)
+            best = np.maximum(best, disc ** t * pay_fn(paths[:, t]) - M)
+        return best
+
+    def price(self, kind="put", n_paths=100_000, random_state=None, paths=None, payoff=None,
+              out_of_sample=False, n_paths_oos=None, upper_bound=False, n_nested=200,
+              n_paths_upper=1000):
+        """Least-squares Monte Carlo price.
+
+        With ``out_of_sample=True`` the exercise policy fitted on the first set of paths is applied
+        to ``n_paths_oos`` (default ``n_paths``) fresh paths, giving an honest low-biased estimate
+        whose standard error is not optimistic (``extras["in_sample"]`` holds the in-sample value).
+        With ``upper_bound=True`` an Andersen-Broadie dual upper bound is computed from
+        ``n_paths_upper`` outer paths with ``n_nested`` nested paths per step and reported in
+        ``extras["upper"]``, ``["upper_se"]`` and ``["duality_gap"]``.
+        """
         _check_kind(kind)
         n = self.n_steps
         dt = self.T / n
         disc = math.exp(-self.r * dt)
+        rng = _rng(random_state)
         if paths is None:
-            rng = _rng(random_state)
-            drift = (self.r - self.q - 0.5 * self.sigma**2) * dt
-            vol = self.sigma * math.sqrt(dt)
-            Z = rng.standard_normal((n_paths, n))
-            log_paths = np.concatenate(
-                [np.zeros((n_paths, 1)), np.cumsum(drift + vol * Z, axis=1)], axis=1)
-            paths = self.S * np.exp(log_paths)
+            paths = self._simulate(n_paths, rng)
         else:
             n_paths = paths.shape[0]
             n = paths.shape[1] - 1
@@ -499,16 +571,22 @@ class LongstaffSchwartz:
         CF = pay_fn(paths[:, -1])
         exercise_time = np.full(n_paths, n)
         boundary = [None] * (n + 1)
+        coefficients = {}
+        value_coefficients = {}
 
         for t in range(n - 1, 0, -1):
             S_t = paths[:, t]
             intrinsic = pay_fn(S_t)
             itm = intrinsic > 0
             discounted_cf = CF * disc ** (exercise_time - t)
+            if upper_bound:
+                Xa = self._basis_matrix(S_t / self.K, self.value_degree)
+                value_coefficients[t] = np.linalg.lstsq(Xa, discounted_cf, rcond=None)[0]
             if itm.sum() >= self.degree + 2:
                 X = self._basis_matrix(S_t[itm] / self.K)
                 y = discounted_cf[itm]
                 coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+                coefficients[t] = coef
                 continuation = X @ coef
                 exercise_now = intrinsic[itm] > continuation
                 idx = np.where(itm)[0][exercise_now]
@@ -521,8 +599,21 @@ class LongstaffSchwartz:
                 exercise_time[idx] = t
 
         self.exercise_boundary_ = boundary
+        self.coefficients_ = coefficients
+        self._value_coefficients_ = value_coefficients
         discounted_cf = CF * disc ** exercise_time
-        return _mc_result(discounted_cf, "longstaff-schwartz")
+        extras = {}
+        result_sample = discounted_cf
+        if out_of_sample:
+            extras["in_sample"] = float(discounted_cf.mean())
+            fresh = self._simulate(int(n_paths_oos or n_paths), rng)
+            result_sample = self._apply_policy(fresh, pay_fn)
+        if upper_bound:
+            ub = self._upper_bound(pay_fn, int(n_paths_upper), int(n_nested), rng)
+            extras["upper"] = float(ub.mean())
+            extras["upper_se"] = float(ub.std(ddof=1) / math.sqrt(len(ub)))
+            extras["duality_gap"] = extras["upper"] - float(result_sample.mean())
+        return _mc_result(result_sample, "longstaff-schwartz", extras=extras or None)
 
 
 class FourierOptionPricing:

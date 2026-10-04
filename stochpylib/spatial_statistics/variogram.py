@@ -77,6 +77,23 @@ class Variogram:
             raise ValueError("covariance() needs a bounded (finite-sill) variogram")
         return self.sill - self(h)
 
+    def matrix(self, X, Y=None):
+        """``gamma`` between every row of ``X`` and every row of ``Y`` (default ``X``): the hook the kriging
+        classes call, so a variogram over richer coordinates (space-time) only overrides this."""
+        X = _as_coords(X)
+        Y = X if Y is None else _as_coords(Y)
+        return self(_pairwise(X, Y))
+
+    def covariance_matrix(self, X, Y=None):
+        """``sill - gamma`` between the rows of ``X`` and ``Y`` (bounded variograms)."""
+        return self.sill - self.matrix(X, Y)
+
+    def distance(self, X, Y=None):
+        """Distance used to pick the neighbours of a local kriging system."""
+        X = _as_coords(X)
+        Y = X if Y is None else _as_coords(Y)
+        return _pairwise(X, Y)
+
     def __add__(self, other):
         parts = (self.components if isinstance(self, _NestedVariogram) else [self])
         parts = parts + (other.components if isinstance(other, _NestedVariogram) else [other])
@@ -259,7 +276,10 @@ class SpatialCovariance:
 
 
 class ExperimentalVariogram:
-    """Binned empirical semivariogram: Matheron, Cressie-Hawkins or Dowd estimators."""
+    """Binned empirical semivariogram: Matheron, Cressie-Hawkins or Dowd estimators.
+
+    ``direction`` (degrees, 2-D) keeps pairs within ``tolerance`` degrees of that bearing; ``bandwidth``
+    additionally cuts pairs whose perpendicular offset from the bearing exceeds it."""
 
     def __init__(self, bins=15, max_dist=None, estimator="matheron", direction=None,
                  tolerance=22.5, bandwidth=None):
@@ -278,6 +298,8 @@ class ExperimentalVariogram:
         n = len(X)
         if n < 2:
             raise ValueError("need at least 2 points")
+        if self.bandwidth is not None and self.direction is None:
+            raise ValueError("bandwidth (the perpendicular cut-off of a directional variogram) needs a direction")
         H = _pairwise(X)
         iu = np.triu_indices(n, 1)
         hij = H[iu]
@@ -292,6 +314,8 @@ class ExperimentalVariogram:
             target = float(self.direction) % 180.0
             diff = np.abs(((ang - target + 90.0) % 180.0) - 90.0)
             mask = diff <= self.tolerance
+            if self.bandwidth is not None:
+                mask &= hij * np.sin(np.radians(diff)) <= float(self.bandwidth)
             hij, dz = hij[mask], dz[mask]
             if hij.size == 0:
                 raise ValueError("no pairs fall within the directional tolerance")

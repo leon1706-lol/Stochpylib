@@ -169,9 +169,11 @@ def _laplace():
 
 @exercise("ExpectationPropagation")
 def _ep():
-    ep = mod.ExpectationPropagation(kernel=mod.RBFKernel(0.5), max_iter=10).fit(X, Y_CLS)
-    p = np.asarray(ep.predict_proba(XT))
-    assert p.shape == (3,) and np.all(np.isfinite(p))
+    ep = mod.ExpectationPropagation(kernel=mod.RBFKernel(0.5)).fit(X, Y_CLS)
+    p = np.asarray(ep.predict_proba(X))
+    assert p.shape == X.shape[:1] and np.all(np.isfinite(p))
+    assert np.mean((p > 0.5) == (Y_CLS > 0.5)) > 0.9
+    assert np.isfinite(ep.log_marginal_likelihood())
 
 
 @exercise("VariationalInference")
@@ -194,8 +196,8 @@ for _name in ("FITC", "VFE", "SparseVFE", "InducingPointGP", "SparseGaussianProc
 
 @exercise("DeepGP")
 def _deep():
-    deep = mod.DeepGP(kernel_latent=mod.RBFKernel(1.0), kernel_observed=mod.RBFKernel(0.8),
-                      n_inducing=12, noise_obs=0.05, noise_latent=0.01, random_state=0).fit(X, Y)
+    deep = mod.DeepGP(kernels=[mod.RBFKernel(1.0), mod.RBFKernel(0.8)], noise=0.05,
+                      layer_noise=0.01, n_restarts=1, max_iter=60, random_state=0).fit(X, Y)
     mu, sd = deep.predict(XT, return_std=True)
     assert mu.shape == (3,) and np.all(sd > 0)
 

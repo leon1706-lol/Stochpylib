@@ -34,13 +34,15 @@ test oracle for the nonparametric core.
 - Fluent `.fit(durations, events)` returning self; `random_state=` on sampling
   methods; native numpy/scipy only.
 
-## Known limitations
+## New in V0.20.5
 
-- FineGray uses naive inverse-information variance (documented).
-- Aalen increments are skipped when the risk-set design becomes rank-deficient
-  or too small (stabilisation guards, not silent zeros).
-- LogLogistic/Gompertz MLEs use Nelder-Mead (no analytic gradients);
-  Gompertz exponent is clipped against overflow ([34]).
+- **`FineGrayModel`**: published subdistribution weights, `variance="sandwich"` (default) / `"bootstrap"` / `"naive"`, `converged_`; fits are vectorised.
+- **`AalenAdditiveModel(penalizer=...)`** ridge increments (rank-deficient risk sets no longer skipped when `penalizer > 0`; otherwise `skipped_times_` lists them).
+- **Parametric fitters** (`LogLogistic`, `Gompertz`, AFT) use jet-safe likelihoods with autodiff L-BFGS in log space, return `variance_matrix_`, `standard_errors_`, `confidence_intervals_`, and no longer clip the likelihood.
+
+## Notes
+
+- The sandwich variance ignores the variability of the estimated censoring weights, which makes it slightly conservative (Fine & Gray 1999); use `variance="bootstrap"` to include it.
 
 Spec: vault `Modules/survival.md` (private). Tests:
 `tests/survival/tests.py`.

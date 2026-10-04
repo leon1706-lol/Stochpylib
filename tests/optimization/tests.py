@@ -33,7 +33,7 @@ from stochpylib.optimization._common import (
     _backtracking_armijo, _converged, _modified_cholesky_solve, _normalize_bounds,
     _strong_wolfe,
 )
-from stochpylib.optimization.constrained import _relaxed_log
+from stochpylib.optimization.constrained import _kaczmarz_feasible, _relaxed_log
 
 _RNG = np.random.default_rng(0)
 
@@ -772,9 +772,13 @@ def test_lagrangian_relaxation_never_returns_a_feasible_but_unoptimized_start():
     assert opt.fun_ < 1.0
 
 
-def test_interior_point_requires_a_strictly_feasible_start():
-    with pytest.raises(ValueError):
-        InteriorPoint(constraints=_INEQ).minimize(_CIRCLE, [0.0, 0.0])
+def test_interior_point_phase_one_recovers_from_an_infeasible_start_and_flags_infeasibility():
+    opt = InteriorPoint(constraints=_INEQ).minimize(_CIRCLE, [0.0, 0.0])
+    assert opt.result_.extras["phase1_iterations"] >= 1
+    np.testing.assert_allclose(opt.x_, [0.5, 0.5], atol=1e-4)
+    empty = [{"type": "ineq", "fun": lambda x: np.array([-1.0 - x[0] ** 2])}]
+    with pytest.raises(ValueError, match="infeasible"):
+        InteriorPoint(constraints=empty).minimize(_CIRCLE, [1.0, 1.0])
 
 
 def test_interior_point_iterates_stay_inside_the_feasible_region():
@@ -981,3 +985,162 @@ def test_quickstart_example_runs():
     ).minimize(lambda x: float(x[0] ** 2 + x[1] ** 2), [2.0, -1.0])
     assert np.allclose(solved.x_, [0.5, 0.5], atol=1e-6)
     assert solved.result_.extras["feasible"]
+
+
+def _rastrigin(x):
+    return 10.0 * len(x) + float(np.sum(x ** 2 - 10.0 * np.cos(2.0 * np.pi * x)))
+
+
+def _rosen(x):
+    return 100.0 * (x[1] - x[0] ** 2) ** 2 + (1.0 - x[0]) ** 2
+
+
+def test_cma_es_ipop_restarts_escape_local_minima_on_rastrigin_and_are_reproducible():
+    x0 = np.full(5, 3.0)
+    kw = dict(bounds=(-5.12, 5.12), sigma0=2.0, n_iter=300, random_state=1)
+    single = CMA_ES(**kw).minimize(_rastrigin, x0).result_
+    multi = CMA_ES(restarts=5, restart_strategy="ipop", **kw).minimize(_rastrigin, x0).result_
+    again = CMA_ES(restarts=5, restart_strategy="ipop", **kw).minimize(_rastrigin, x0).result_
+    assert single.fun > 0.9
+    assert multi.fun < 1e-6
+    assert multi.fun <= single.fun
+    np.testing.assert_array_equal(multi.x, again.x)
+    lams = [r[1] for r in multi.extras["restart_history"]]
+    assert lams[:3] == [lams[0], 2 * lams[0], 4 * lams[0]]
+    assert multi.extras["n_restarts"] == len(lams) - 1
+
+
+def test_cma_es_bipop_and_budget_cap():
+    x0 = np.full(3, 2.0)
+    res = CMA_ES(bounds=(-5.12, 5.12), sigma0=2.0, n_iter=200, restarts=4,
+                 restart_strategy="bipop", max_fevals=4000,
+                 random_state=2).minimize(_rastrigin, x0).result_
+    assert {r[0] for r in res.extras["restart_history"]} <= {"initial", "large", "small"}
+    assert res.fun <= res.extras["restart_history"][0][2] + 1e-12
+    with pytest.raises(ValueError):
+        CMA_ES(restart_strategy="nope")
+
+
+@pytest.mark.parametrize("cls,kw", [(DifferentialEvolution, {"n_iter": 40}),
+                                    (SimulatedAnnealing, {"n_iter": 800})])
+def test_de_and_sa_restarts_never_return_a_worse_best(cls, kw):
+    x0 = np.full(4, 3.0)
+    one = cls(bounds=(-5.12, 5.12), random_state=3, **kw).minimize(_rastrigin, x0).result_
+    many = cls(bounds=(-5.12, 5.12), random_state=3, restarts=3, **kw).minimize(
+        _rastrigin, x0).result_
+    assert many.fun <= one.fun + 1e-12
+    assert many.extras["n_restarts"] == 3 and len(many.extras["restart_history"]) == 4
+    assert many.extras["restart_history"][0] == pytest.approx(one.fun)
+    assert np.all(np.diff(many.history) <= 1e-12)
+
+
+def test_lr_schedule_removes_the_constant_step_neighbourhood_of_rmsprop():
+    f = lambda x: float(np.sum((x - np.array([1.0, -2.0])) ** 2 * np.array([1.0, 10.0])))
+    const = RMSProp(learning_rate=0.05, max_iter=1500, gtol=0.0, ftol=0.0).minimize(
+        f, np.zeros(2)).x_
+    decay = RMSProp(learning_rate=0.05, max_iter=1500, gtol=0.0, ftol=0.0,
+                    lr_schedule="inverse_sqrt", lr_decay=0.05).minimize(f, np.zeros(2)).x_
+    target = np.array([1.0, -2.0])
+    assert np.linalg.norm(decay - target) < 1e-2
+    assert np.linalg.norm(decay - target) < 0.2 * np.linalg.norm(const - target)
+    for sched in ("inverse", "exponential", lambda t: 1.0 / t ** 0.5):
+        x = AdamOptimizer(lr_schedule=sched, lr_decay=0.005).minimize(f, np.zeros(2)).x_
+        np.testing.assert_allclose(x, target, atol=1e-2)
+    with pytest.raises(ValueError):
+        AdamOptimizer(lr_schedule="bogus").minimize(f, np.zeros(2))
+
+
+def test_rmsprop_centered_and_adagrad_initial_accumulator_converge():
+    f = lambda x: float(np.sum((x - np.array([1.0, -2.0])) ** 2 * np.array([1.0, 10.0])))
+    c = RMSProp(centered=True, learning_rate=0.05, lr_schedule="inverse_sqrt", lr_decay=0.05,
+                max_iter=3000).minimize(f, np.zeros(2)).x_
+    a = AdaGrad(initial_accumulator=0.1).minimize(f, np.zeros(2)).x_
+    np.testing.assert_allclose(c, [1.0, -2.0], atol=1e-4)
+    np.testing.assert_allclose(a, [1.0, -2.0], atol=1e-4)
+
+
+def test_first_order_methods_evaluate_the_gradient_once_per_iteration():
+    calls = []
+
+    def g(x):
+        calls.append(1)
+        return _A @ x - _B
+
+    opt = AdamOptimizer(max_iter=5, gtol=0.0, ftol=0.0).minimize(_quad, np.zeros(2), grad=g)
+    assert len(calls) == opt.result_.nit
+
+
+def test_interior_point_equalities_are_met_to_tolerance_not_to_the_penalty_order():
+    cons = [{"type": "eq", "fun": lambda x: np.array([x[0] + x[1] - 1.0])},
+            {"type": "ineq", "fun": lambda x: np.array([x[0] - 0.2])}]
+    f = lambda x: (x[0] - 2.0) ** 2 + (x[1] - 2.0) ** 2
+    opt = InteriorPoint(constraints=cons).minimize(f, [0.5, 0.5])
+    assert opt.result_.extras["violation"] < 1e-8
+    np.testing.assert_allclose(opt.x_, [0.5, 0.5], atol=1e-3)
+
+
+def test_lagrangian_relaxation_polish_and_averaging_restore_feasibility():
+    cons = [{"type": "eq", "fun": lambda x: np.array([x[0] + x[1] - 1.0])},
+            {"type": "ineq", "fun": lambda x: np.array([x[0] - 0.2])}]
+    f = lambda x: (x[0] - 2.0) ** 2 + (x[1] - 2.0) ** 2
+    opt = LagrangianRelaxation(constraints=cons, primal_recovery="averaging",
+                               polish=True).minimize(f, [0.0, 0.0])
+    ex = opt.result_.extras
+    assert ex["violation"] < 1e-6 and ex["polished"]
+    assert opt.fun_ == pytest.approx(4.5, abs=1e-5)
+    assert ex["dual_bound"] <= 4.5 + 1e-8
+    with pytest.raises(ValueError):
+        LagrangianRelaxation(primal_recovery="nope")
+
+
+def test_lagrangian_relaxation_nit_is_the_actual_iteration_count():
+    opt = LagrangianRelaxation(constraints=_EQ, n_outer=400).minimize(_CIRCLE, [2.0, -1.0])
+    assert opt.result_.nit < 400
+
+
+def test_active_set_honours_bounds_and_infeasible_starts():
+    f = lambda x: (x[0] - 2.0) ** 2 + (x[1] - 2.0) ** 2
+    opt = ActiveSet(bounds=[(0, 1), (0, 1)]).minimize(f, [0.5, 0.5])
+    np.testing.assert_allclose(opt.x_, [1.0, 1.0], atol=1e-8)
+    far = ActiveSet(bounds=[(0, 1), (0, 1)]).minimize(f, [5.0, -3.0])
+    np.testing.assert_allclose(far.x_, [1.0, 1.0], atol=1e-8)
+    assert far.result_.extras["feasible"]
+
+
+def test_kaczmarz_projection_reaches_a_point_of_the_polyhedron():
+    A_eq, b_eq = np.array([[1.0, 1.0]]), np.array([1.0])
+    A_ub, b_ub = np.array([[1.0, 0.0], [0.0, 1.0]]), np.array([0.2, 0.2])
+    x, ok = _kaczmarz_feasible(A_eq, b_eq, A_ub, b_ub, np.array([5.0, -4.0]))
+    assert ok and abs(x.sum() - 1.0) < 1e-10 and np.all(x >= 0.2 - 1e-10)
+
+
+def test_active_set_sqp_matches_slsqp_on_constrained_rosenbrock():
+    cons = [{"type": "ineq", "fun": lambda x: 1.0 - x[0] ** 2 - x[1] ** 2}]
+    mine = ActiveSet(sqp=True, constraints=cons).minimize(_rosen, [-1.0, 0.0])
+    ref = sopt.minimize(_rosen, [-1.0, 0.0], method="SLSQP", constraints=cons,
+                        options={"ftol": 1e-14})
+    assert mine.result_.converged and mine.result_.extras["violation"] < 1e-8
+    np.testing.assert_allclose(mine.x_, ref.x, atol=1e-6)
+    ce = [{"type": "eq", "fun": lambda x: x[0] + x[1] ** 2 - 1.0}]
+    bnds = [(-2, 0.9), (-2, 2)]
+    mine = ActiveSet(sqp=True, constraints=ce, bounds=bnds).minimize(_rosen, [0.0, 0.5])
+    ref = sopt.minimize(_rosen, [0.0, 0.5], method="SLSQP", constraints=ce, bounds=bnds,
+                        options={"ftol": 1e-14})
+    np.testing.assert_allclose(mine.x_, ref.x, atol=1e-5)
+    assert np.all(mine.x_ <= np.array([0.9, 2.0]) + 1e-9)
+
+
+def test_bayesian_optimization_polish_and_length_scale_fit_find_the_branin_minimum():
+    def branin(x):
+        b, c, t = 5.1 / (4 * np.pi ** 2), 5.0 / np.pi, 1.0 / (8 * np.pi)
+        return ((x[1] - b * x[0] ** 2 + c * x[0] - 6.0) ** 2
+                + 10.0 * (1 - t) * np.cos(x[0]) + 10.0)
+
+    bnd = [(-5, 10), (0, 15)]
+    opt = BayesianOptimization(bounds=bnd, n_iter=30, random_state=2).minimize(
+        branin, np.array([2.5, 7.5]))
+    assert opt.fun_ < 0.6
+    assert opt.result_.extras["length_scale"] > 0
+    plain = BayesianOptimization(bounds=bnd, n_iter=2, random_state=2, polish=False,
+                                 fit_hyperparams=False).minimize(branin, np.array([2.5, 7.5]))
+    assert len(plain.result_.extras["y_observed"]) == 8 + 2
