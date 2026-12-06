@@ -64,3 +64,4 @@ CuPy arrays.
 - Measured on the 4 GB development PC (v0.21.0): `import stochpylib` 3.7 s → 0.22 s,
   `spl --version` 3.6 s → 0.65 s; numba GARCH(1,1) fit (n = 3000) 3.1 s → 0.17 s with identical
   variances.
+- Measured on the Ryzen 9 9950X3D / RTX 5080 workstation (v0.21.0.3, other processes running, so timings are indicative): speedup over the default configuration, all answers checked. CuPy float32 / float64: `pi_mc` 71x / 51x, `sde_paths` 21x / 10x, `gbm_option` 2.5x / 2.4x; numba `garch_fit` 27x; threads `pi_mc` / `sde_paths` / `bootstrap` 2.4x / 3.0x / 2.6x; float32 on the CPU 1.2-1.9x. Process workers lose on these short workloads (start-up cost) and threads slow `mcmc_rwm` to 0.47x, so `n_jobs` pays only for long runs.
