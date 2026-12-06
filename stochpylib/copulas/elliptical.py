@@ -9,7 +9,8 @@ regularized incomplete beta function — no ``scipy.stats`` anywhere.
 """
 
 import numpy as np
-from scipy import integrate, optimize, special
+from scipy import special
+from stochpylib._lazy import integrate, optimize
 
 from stochpylib.copulas._base import BaseCopula
 from stochpylib.copulas._utils import as_u_matrix, kendall_tau_estimate, student_t_ppf

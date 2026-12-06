@@ -7,6 +7,7 @@ finite-difference fallback.
 
 import numpy as np
 
+from stochpylib._config import _UNSET
 from stochpylib.advanced_mcmc._base import MCMCSampler
 from stochpylib.advanced_mcmc._common import _DualAveraging, _Welford, _cholesky_psd, _log_accept
 
@@ -681,7 +682,7 @@ class NeutraHMC(MCMCSampler):
         self.inner = inner
         self.inner_kwargs = dict(inner_kwargs) if inner_kwargs else {}
 
-    def sample(self, theta_init, random_state=None, n_jobs=None, backend="thread"):
+    def sample(self, theta_init, random_state=None, n_jobs=_UNSET, backend=_UNSET):
         from stochpylib.advanced_mcmc._base import LogDensity
         from stochpylib.advanced_mcmc._common import _rng as rng_fn
         from stochpylib.advanced_mcmc.variational import NormalizingFlows

@@ -10,7 +10,7 @@ variogram (global, or local over the nearest neighbours in the model's space-tim
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib.spatial_statistics._common import _as_coords, _as_values, _pairwise
 from stochpylib.spatial_statistics.kriging import Kriging

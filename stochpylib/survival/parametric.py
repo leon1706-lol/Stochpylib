@@ -10,7 +10,7 @@ natural-parameter scale by the delta method), ``standard_errors_`` and ``confide
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib import _autodiff
 from stochpylib.survival._base import SurvivalFitter, _check_durations_events

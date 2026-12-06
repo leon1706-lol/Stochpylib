@@ -5,7 +5,7 @@ Black-Litterman, and risk parity.
 import math
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 __all__ = [
     "PortfolioOptimization", "MeanVariance", "BlackLitterman",

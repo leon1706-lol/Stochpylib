@@ -234,6 +234,57 @@ class JaxAutodiffLogDensity:
                                dtype=float)
 
 
+def numba_jit(fn, cache=True):
+    """``fn`` compiled with ``numba.njit`` (no fastmath, so results match plain Python)."""
+    numba = import_backend("numba")
+    return numba.njit(cache=cache)(fn)
+
+
+def numba_facts():
+    """``{installed, version}`` for numba, or ``{installed, error}`` when it is broken."""
+    if not is_installed("numba"):
+        return {"installed": False}
+    try:
+        numba = importlib.import_module("numba")
+    except Exception as exc:
+        return {"installed": True, "error": f"import failed: {exc}"}
+    return {"installed": True, "version": numba.__version__}
+
+
+def cupy_facts():
+    """What CuPy and its CUDA runtime see: version, runtime/driver, device name, capability, VRAM."""
+    if not is_installed("cupy"):
+        return {"installed": False}
+    try:
+        cupy = importlib.import_module("cupy")
+    except Exception as exc:
+        return {"installed": True, "error": f"import failed: {exc}"}
+    out = {"installed": True, "version": cupy.__version__}
+    try:
+        rt = cupy.cuda.runtime
+        out["cuda_runtime"] = int(rt.runtimeGetVersion())
+        out["cuda_driver"] = int(rt.driverGetVersion())
+        out["device_count"] = int(rt.getDeviceCount())
+        if out["device_count"]:
+            props = rt.getDeviceProperties(0)
+            name = props["name"]
+            out["name"] = name.decode() if isinstance(name, bytes) else str(name)
+            out["capability"] = f"{props['major']}.{props['minor']}"
+            out["vram_gb"] = round(props["totalGlobalMem"] / 1e9, 1)
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def cupy_kernel_check():
+    """Compile and run a tiny kernel (proves NVRTC can target this GPU's architecture)."""
+    cupy = import_backend("cupy")
+    kernel = cupy.ElementwiseKernel("float64 x", "float64 y", "y = x * 2.0 + 1.0",
+                                    "stochpylib_probe")
+    x = cupy.arange(8, dtype=cupy.float64)
+    return bool(cupy.allclose(kernel(x), x * 2.0 + 1.0))
+
+
 def cupy_has_device():
     """Whether cupy is installed *and* sees a CUDA device."""
     if not is_installed("cupy"):

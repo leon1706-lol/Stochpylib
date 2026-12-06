@@ -15,10 +15,13 @@ Thesis: one coherent package replaces scipy.stats + statsmodels + lifelines + co
 
 - **State:** all 23 planned modules implemented (794 / 794 spec names).
 - **Runtime deps:** NumPy, SciPy (`special`/`optimize`/`integrate` only; never `scipy.stats` or `scipy.spatial` — neighbour searches use the native `stochpylib/_neighbors.py`, derivatives the native `stochpylib/_autodiff.py`).
+  Performance options (`stochpylib/_config.py`) are opt-in and off by default: with no option set
+  every result must stay byte-identical to the previous release.
   **Test deps:** pytest. Nothing else, ever — except `matplotlib`, an optional,
   lazily-imported `viz` backend (`stochpylib/viz/_mpl.py` only, never at module import
   time), and pandas/torch/jax/numba/cupy, optional lazily-imported `utils` interop
-  (`stochpylib/utils/_backends.py` only, never at module import time); `viz`'s default
+  (`stochpylib/utils/_backends.py` only, never at module import time; cupy ships as the
+  `gpu`/`gpu-cuda13` extras, numba also backs the `_kernels.py` loops); `viz`'s default
   SVG rendering and every other module never require any of them installed.
 - **Docs move with code:** a change not reflected in the relevant docs in the
   same task isn't done (§5 step 5).
@@ -84,9 +87,12 @@ Thesis: one coherent package replaces scipy.stats + statsmodels + lifelines + co
 stochpylib/                 # installable package
   __init__.py               # re-exports all subpackages, __version__
   cli.py / cli_pypi.py / cli_demo.py / selftest.py   # spl command
+  _config.py _kernels.py _lazy.py   # performance options, numba-compatible loops, lazy scipy proxies
+  cli_machine.py cli_bench.py cli_migrate.py   # spl hardware / bench / migrate
   <module>/{__init__.py, README.md, *.py}
 tests/<module>/{tests.py, e2e.py}   # outside the package, one folder per module:
                                      # oracle suite + end-to-end sweep of every public name
+tests/machine/tests.py               # spl hardware/bench/migrate and the dev scripts
 development/                # dev docs
 Stochpylib-Obsidian-Vault/  # design spec (private)
 ```
@@ -110,10 +116,12 @@ manual real repro — green unit tests alone have missed real bugs here.
    `pytest tests/` over the whole tree plus one `smoke (<module>)` job per
    module; a new module must be added to the `module-smoke` matrix
    (`tests/docs` asserts it equals `stochpylib.__all__`).
-4. **`pytest tests/ -v`** must be green; fix failures now, not later. This sandbox's
-   ~4GB RAM can't run it monolithically (verify in 1-3-module `run_in_background`
-   batches instead — see `todo.md`'s environment note for the exact pattern). A
-   backgrounded run already delivers its own completion notification automatically;
+4. **`pytest tests/ -v`** must be green; fix failures now, not later. Run `spl hardware show` once:
+   on a `small` machine (< 8 GB RAM, like the old 4 GB sandbox) the monolithic run can't fit, so
+   verify in 1-3-module `run_in_background` batches (see `todo.md`'s environment note); on
+   `standard`/`server`/`workstation` use `python development/scripts/run_tests.py --workers auto`
+   (one pytest process per test folder) or the monolithic `pytest tests/ -v`. A backgrounded run
+   already delivers its own completion notification automatically;
    **don't poll `ReadNotifications`/process-CPU in a tight loop while waiting** — that
    burns tokens for no new information. Either just continue the turn (the notification
    arrives on its own) or arm one `Monitor` on the run's own log/exit rather than
@@ -181,6 +189,6 @@ preference.
   GitHub Release. Bump both version files before tagging.
 - `spl`: `--help` (inventory from `__all__`), `--version [--list]`,
   `--test` (embedded self-check), `update`, `info`, `show <Name>`,
-  `demo [module]`, `cite`.
+  `demo [module]`, `cite`, `hardware show|verify|profile`, `bench`, `migrate export|import|verify`.
 
 *Update when conventions change.*

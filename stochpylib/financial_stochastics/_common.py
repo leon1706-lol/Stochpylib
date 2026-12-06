@@ -6,7 +6,8 @@ off the same kernel; scipy.special/optimize only, never scipy.stats.
 """
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 from stochpylib.montecarlo._result import MCResult
 

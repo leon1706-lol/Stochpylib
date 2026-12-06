@@ -5,7 +5,8 @@ inverses) the same way NumPy is — none of these are packaged distribution obje
 """
 
 import numpy as np
-from scipy import integrate, optimize, special
+from scipy import special
+from stochpylib._lazy import integrate, optimize
 
 from stochpylib.distributions._base import Distribution
 from stochpylib._rng import as_generator as _rng

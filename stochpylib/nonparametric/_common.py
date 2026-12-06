@@ -11,6 +11,8 @@ the test suite's independent oracle only, per AGENTS.md).
 import numpy as np
 from scipy import special
 
+from stochpylib._parallel import parallel_resample  # noqa: F401  (re-exported for siblings)
+
 from stochpylib.statistics._common import (  # noqa: F401  (re-exported for siblings)
     _as_1d, _as_2d, _chi2_cdf, _chi2_ppf, _chi2_sf, _norm_cdf, _norm_pdf,
     _norm_ppf, _rng, _t_ppf, _t_sf,
@@ -295,3 +297,11 @@ def _u_center(D):
     out = D - row - col + grand
     np.fill_diagonal(out, 0.0)
     return out
+
+
+def _perm_null(stat, x, y, size, rng):
+    """``size`` null replicates of ``stat(x, y[perm])`` over random permutations of ``y``."""
+    null = np.empty(size)
+    for b in range(size):
+        null[b] = stat(x, y[rng.permutation(len(x))])
+    return null

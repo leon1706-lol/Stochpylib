@@ -7,7 +7,8 @@ oracle only, per AGENTS.md).
 """
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 
 from stochpylib._rng import as_generator as _rng

@@ -76,6 +76,12 @@ dependencies.
 - **`MultivariateHawkes.fit(times, dims, T)`** exact-likelihood MLE with autodiff gradients and a spectral-radius penalty (`mu_`, `alpha_`, `beta_`, `ks_residuals()`); the simulator now rejects thinned proposals.
 - **`BatesModel.simulate(scheme="exact")`** (the default) uses the non-central chi-square CIR transition; `"euler"` keeps the old scheme, `antithetic=True` is available.
 
+## New in V0.21.0
+
+- The jump-diffusion, Lévy, subordinator and SDE path simulators take `n_jobs=`/`parallel_backend=` (default from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md))); the paths are split into chunks with per-chunk streams, so the result is identical for any worker count.
+- `Euler_Maruyama`, `Milstein` and `Runge_Kutta_SDE` take `dtype="float32"` and `backend=` (a CuPy `GPUBackend`; `drift`/`diffusion` must use NumPy ufuncs, not `float()`/`math.*`). `StochasticTaylor` stays float64 on the CPU.
+- Not parallelised: Hawkes, Cox and branching processes (no path-count argument).
+
 ## Notes
 
 - The exact Bates scheme preserves positivity of the variance at any step; the Euler scheme is retained for comparison.

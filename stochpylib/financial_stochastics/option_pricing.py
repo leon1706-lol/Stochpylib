@@ -5,9 +5,11 @@ Fourier-transform methods, all sharing the Black-76 kernel in ``_common``.
 import math
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
-from stochpylib._parallel import parallelizable
+from stochpylib import _config
+from stochpylib._config import _UNSET
+from stochpylib._parallel import parallel_paths, parallelizable
 from stochpylib.financial_stochastics import greeks as _greeks
 from stochpylib.financial_stochastics._common import (
     _bs_d1d2,
@@ -320,17 +322,21 @@ class MonteCarloOptionPricing:
         self.S, self.K, self.T = float(S), float(K), float(T)
         self.r, self.sigma, self.q = float(r), float(sigma), float(q)
 
-    def simulate_paths(self, n_paths, n_steps, random_state=None, backend=None):
+    @parallel_paths("n_paths")
+    def simulate_paths(self, n_paths, n_steps, random_state=None, backend=_UNSET, dtype=_UNSET):
         """GBM price paths, shape ``(n_paths, n_steps + 1)``.
 
-        ``backend=None`` (default) runs the plain numpy formula below, unchanged
-        from pre-V0.20.0. ``backend="torch"``/``"cupy"``/``"jax"`` (or a
+        ``backend`` unset follows the performance options (``device``, numpy by default);
+        ``backend=None`` forces the plain numpy formula below, unchanged
+        from pre-V0.20.0. ``dtype="float32"`` simulates and returns float32 paths.
+        ``backend="torch"``/``"cupy"``/``"jax"`` (or a
         :class:`~stochpylib.utils.GPUBackend` instance) runs the same GBM
         simulation on that device via ``GPUBackend.simulate_gbm`` -- the random
         draws still come from numpy's ``Generator`` (so both paths are
         numerically equal to float tolerance), only the exp/cumsum arithmetic
         moves to the device.
         """
+        backend = _config.resolve_backend(backend)
         if backend is not None:
             from stochpylib.utils.performance import GPUBackend
 
@@ -338,13 +344,14 @@ class MonteCarloOptionPricing:
             return gb.simulate_gbm(self.S, self.r - self.q, self.sigma, self.T, n_steps,
                                    n_paths, random_state=random_state)
         rng = _rng(random_state)
+        fdt = _config.np_dtype(dtype)
         dt = self.T / n_steps
         drift = (self.r - self.q - 0.5 * self.sigma**2) * dt
         vol = self.sigma * math.sqrt(dt)
-        Z = rng.standard_normal((n_paths, n_steps))
+        Z = rng.standard_normal((n_paths, n_steps), dtype=fdt)
         log_incr = drift + vol * Z
         log_paths = np.concatenate(
-            [np.zeros((n_paths, 1)), np.cumsum(log_incr, axis=1)], axis=1)
+            [np.zeros((n_paths, 1), dtype=fdt), np.cumsum(log_incr, axis=1)], axis=1)
         return self.S * np.exp(log_paths)
 
     def _payoff(self, S_T, kind):
@@ -354,16 +361,19 @@ class MonteCarloOptionPricing:
                     reject_if=lambda a: "qmc=True (scrambling loses its low-discrepancy "
                     "guarantee if split into independently-seeded chunks)" if a["qmc"] else None)
     def price(self, kind="call", n_paths=100_000, antithetic=True,
-              control_variate=False, qmc=False, random_state=None, backend=None):
-        """``backend=None`` (default): unchanged numpy formula. ``backend=`` a
+              control_variate=False, qmc=False, random_state=None, backend=_UNSET, dtype=_UNSET):
+        """``backend`` unset follows the performance options (numpy by default);
+        ``backend=None`` forces the unchanged numpy formula. ``backend=`` a
         device name or :class:`~stochpylib.utils.GPUBackend` moves the
-        exp/arithmetic (not the random draw itself) to that device -- see
-        :meth:`simulate_paths`."""
+        exp/arithmetic to that device -- see :meth:`simulate_paths`. ``dtype="float32"``
+        halves the draw memory; payoff statistics are accumulated in float64."""
         _check_kind(kind)
         disc = math.exp(-self.r * self.T)
         if qmc:
             return self._price_qmc(kind, n_paths, disc, random_state)
         rng = _rng(random_state)
+        fdt = _config.np_dtype(dtype)
+        backend = _config.resolve_backend(backend)
         gb = None
         if backend is not None:
             from stochpylib.utils.performance import GPUBackend
@@ -373,7 +383,7 @@ class MonteCarloOptionPricing:
             drift = (self.r - self.q - 0.5 * self.sigma**2) * self.T
             vol = self.sigma * math.sqrt(self.T)
             if gb is None:
-                Z = rng.standard_normal(m)
+                Z = rng.standard_normal(m, dtype=fdt)
                 up = self.S * np.exp(drift + vol * Z)
                 down = self.S * np.exp(drift - vol * Z)
             else:
@@ -386,7 +396,7 @@ class MonteCarloOptionPricing:
             drift = (self.r - self.q - 0.5 * self.sigma**2) * self.T
             vol = self.sigma * math.sqrt(self.T)
             if gb is None:
-                Z = rng.standard_normal(n_paths)
+                Z = rng.standard_normal(n_paths, dtype=fdt)
                 S_T = self.S * np.exp(drift + vol * Z)
             else:
                 Z = gb.standard_normal((n_paths,), random_state=rng)

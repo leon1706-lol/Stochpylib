@@ -9,7 +9,8 @@ import math
 import warnings
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 from stochpylib.statistics._common import _as_1d, _design, _f_sf, _t_sf
 from stochpylib.statistics._result import RegressionResult

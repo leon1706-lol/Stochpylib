@@ -1,5 +1,6 @@
 """Rank-based and distance-based bivariate dependence measures."""
 
+import functools
 import math
 
 import numpy as np
@@ -8,8 +9,10 @@ from stochpylib._rng import as_generator as _rng
 from stochpylib.copulas._utils import kendall_tau_estimate, spearman_rho_estimate
 from stochpylib.nonparametric._base import DependenceMeasure
 from stochpylib.nonparametric._common import (
-    _chi2_sf, _double_center, _norm_cdf, _pairwise_dist, _rank_ties, _u_center,
+    _chi2_sf, _double_center, _norm_cdf, _pairwise_dist, _perm_null, _rank_ties, _u_center,
 )
+from stochpylib._parallel import parallel_resample
+
 
 __all__ = ["SpearmanCorrelation", "KendallTau", "RankCorrelation",
            "DistanceCorrelation", "BrownianCorrelation", "HoeffdingD"]
@@ -220,10 +223,8 @@ class DistanceCorrelation(DependenceMeasure):
         dcor = math.sqrt(max(dcov2, 0.0) / denom) if denom > 0 else 0.0
         rng = _rng(self.random_state)
         obs = dcov2
-        null = np.empty(self.n_resamples)
-        for b in range(self.n_resamples):
-            perm = rng.permutation(n)
-            null[b] = self._dcov2(x, y[perm])
+        null = parallel_resample(functools.partial(_perm_null, self._dcov2, x, y),
+                                 self.n_resamples, rng)
         pvalue = float((np.sum(null >= obs) + 1) / (self.n_resamples + 1))
         return float(dcor), pvalue, {"dcov2": dcov2, "dvarx2": dvarx2, "dvary2": dvary2}
 
@@ -258,10 +259,8 @@ class BrownianCorrelation(DependenceMeasure):
         denom = math.sqrt(max(dvarx2, 0.0) * max(dvary2, 0.0))
         dcor = math.sqrt(max(dcov2, 0.0) / denom) if denom > 0 else 0.0
         rng = _rng(self.random_state)
-        null = np.empty(self.n_resamples)
-        for b in range(self.n_resamples):
-            perm = rng.permutation(n)
-            null[b] = self._dcov2(x, y[perm])
+        null = parallel_resample(functools.partial(_perm_null, self._dcov2, x, y),
+                                 self.n_resamples, rng)
         pvalue = float((np.sum(null >= dcov2) + 1) / (self.n_resamples + 1))
         return float(dcor), pvalue, {"dcov2": dcov2}
 
@@ -308,9 +307,7 @@ class HoeffdingD(DependenceMeasure):
         n = len(x)
         obs = self._stat(x, y)
         rng = _rng(self.random_state)
-        null = np.empty(self.n_resamples)
-        for b in range(self.n_resamples):
-            perm = rng.permutation(n)
-            null[b] = self._stat(x, y[perm])
+        null = parallel_resample(functools.partial(_perm_null, self._stat, x, y),
+                                 self.n_resamples, rng)
         pvalue = float((np.sum(null >= obs) + 1) / (self.n_resamples + 1))
         return obs, pvalue, {}

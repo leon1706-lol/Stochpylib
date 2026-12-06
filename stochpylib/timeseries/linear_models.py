@@ -18,8 +18,9 @@ fractional filter with convolution-based forecast variance. All are flagged in d
 import warnings
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
+from stochpylib import _kernels
 from stochpylib._rng import as_generator as _rng
 from stochpylib.timeseries._result import ForecastResult
 from stochpylib.timeseries._utils import (
@@ -36,6 +37,10 @@ from stochpylib.timeseries._utils import (
 
 def _innovations(y, c, ar_map, ma_map):
     """Conditional-sum-of-squares innovations with zero pre-sample residuals."""
+    kernel = _kernels.get("arma_innovations")
+    if kernel is not None:
+        return kernel(np.ascontiguousarray(y, dtype=float), float(c), *_kernels.lag_arrays(ar_map),
+                      *_kernels.lag_arrays(ma_map))
     n = len(y)
     e = np.zeros(n)
     ar_items = list(ar_map.items())
@@ -165,16 +170,21 @@ class _UnivariateBase:
         ar_map, ma_map = self._maps()
         max_lag = max(max(ar_map, default=0), max(ma_map, default=0), 1)
         e = rng.normal(scale=float(np.sqrt(self.sigma2_)), size=total)
-        y = np.zeros(total)
-        for t in range(total):
-            s = self.intercept_
-            for lag, coef in ar_map.items():
-                if t - lag >= 0:
-                    s += coef * y[t - lag]
-            for lag, coef in ma_map.items():
-                if t - lag >= 0:
-                    s += coef * e[t - lag]
-            y[t] = s + e[t]
+        kernel = _kernels.get("arma_simulate")
+        if kernel is not None:
+            y = kernel(e, float(self.intercept_), *_kernels.lag_arrays(ar_map),
+                       *_kernels.lag_arrays(ma_map))
+        else:
+            y = np.zeros(total)
+            for t in range(total):
+                s = self.intercept_
+                for lag, coef in ar_map.items():
+                    if t - lag >= 0:
+                        s += coef * y[t - lag]
+                for lag, coef in ma_map.items():
+                    if t - lag >= 0:
+                        s += coef * e[t - lag]
+                y[t] = s + e[t]
         out = y[burnin:]
         return out[0] if n == 1 else out
 

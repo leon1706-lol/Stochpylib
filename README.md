@@ -50,14 +50,15 @@ execution, reproducibility, data cleaning, serialization, interop). See
 
 ## Known Limitations
 
-- **`GPUBackend("cupy")` has not been validated on real GPU hardware.** CI exercises it only
-  through an injected fake module (hosted runners have no GPU); every other optional backend
+- **The CuPy / CUDA paths (`device="cuda"`, `GPUBackend("cupy")`) have not been validated on real GPU hardware.** CI exercises them only
+  through an injected fake module (hosted runners have no GPU); `spl hardware verify` is the real-device proof and
+  runs on the RTX 5080 workstation next (Probleme #205). Every other optional backend
   (pandas, torch, jax, numba, matplotlib) runs for real in its own CI job.
-- **PyPI lags the repository** (`0.6.4` published; `0.20.5` is the repository version) until
-  the `v0.20.5` tag is pushed. Install from source for the current code; see
+- **PyPI lags the repository** (`0.6.4` published; `0.21.0` is the repository version) until
+  the `v0.21.0` tag is pushed. Install from source for the current code; see
   [Download](#download).
 
-Every other capability gap listed in earlier versions is closed in V0.20.5; the properties
+Every other capability gap listed in earlier versions is closed in V0.21.0; the properties
 that remain by mathematics or design (for example Tracy-Widom finite-size corrections, the
 `O(n^3)` global kriging system, exact optimal-design NP-hardness) are documented under
 "Notes" in each module's own README.
@@ -70,6 +71,7 @@ Per-module detail lives in that module's own README (linked in
 
 - [Known Limitations](#known-limitations)
 - [Quickstart](#quickstart)
+- [High performance](#high-performance)
 - [Download](#download)
 - [Getting Started](#getting-started)
 - [Requirements](#requirements)
@@ -89,6 +91,9 @@ Per-module detail lives in that module's own README (linked in
   - [`spl show`](#spl-show)
   - [`spl demo`](#spl-demo)
   - [`spl cite`](#spl-cite)
+  - [`spl hardware`](#spl-hardware)
+  - [`spl bench`](#spl-bench)
+  - [`spl migrate`](#spl-migrate)
 - [Release Process](#release-process)
 - [Roadmap](#roadmap)
 
@@ -132,6 +137,25 @@ fit = CopulaFit().fit(returns_2d)                   # dependence modeling
 simulated = fit.best_.sample(10_000)                # best family by AIC
 ```
 
+## High performance
+
+Every speed-up is opt-in; with no option set the results are byte-identical to v0.20.5.
+
+```python
+import stochpylib
+from stochpylib import financial_stochastics as fs
+
+with stochpylib.options(preset="fast"):      # all cores, numba kernels when installed
+    px = fs.MonteCarloOptionPricing(100, 100, 1, 0.05, 0.2).price(n_paths=4_000_000, random_state=1)
+
+with stochpylib.options(device="cuda", dtype="float32"):   # CuPy; estimates stay float64
+    px = fs.MonteCarloOptionPricing(100, 100, 1, 0.05, 0.2).price(n_paths=20_000_000, random_state=1)
+```
+
+Options, presets, the opt-in profile and the numerics rules are in
+[`development/performance.md`](development/performance.md); `spl hardware verify` and
+`spl bench --matrix` prove them on a given machine.
+
 ## Download
 
 If you just want to *use* stochpylib rather than develop on it, no source checkout is needed:
@@ -158,7 +182,7 @@ For local development (this repo cloned, a virtual environment active):
 pip install -e ".[dev]"     # runtime deps + pytest
 pytest tests/ -v            # full test suite must be green before you start changing things
 spl --version               # verify your editable install
-spl --test                  # embedded self-check (297 checks), no pytest needed
+spl --test                  # embedded self-check (302 checks), no pytest needed
 ```
 
 Then implement or improve one module at a time and run the wrap-up procedure described in
@@ -169,7 +193,8 @@ Then implement or improve one module at a time and run the wrap-up procedure des
 - **Python ≥ 3.10**
 - **NumPy** and **SciPy** (the only runtime dependencies)
 - **pytest** for the development extras (`pip install -e ".[dev]"`)
-- No compilers, no GPU, no other system packages — pure Python/NumPy/SciPy by design
+- No compilers and no system packages — pure Python/NumPy/SciPy by design; a GPU is optional
+  (`pip install "stochpylib[gpu-cuda13]"`) and so is numba (`stochpylib[numba]`)
 - **matplotlib is optional** — `stochpylib.viz` renders natively to SVG with no extra
   dependency; installing matplotlib additionally unlocks `Figure.to_matplotlib()` and
   `.save('*.png'/'*.pdf')`
@@ -251,7 +276,7 @@ flowchart TB
     B --> B3["spl console CLI (cli.py)"]
     C["Testing"] --> C1["pytest (tests/, outside the package)"]
     C --> C2["scipy.stats / statsmodels / lifelines as test oracles"]
-    C --> C3["spl --test embedded self-check (297 checks)"]
+    C --> C3["spl --test embedded self-check (302 checks)"]
     D["CI / release"] --> D1["GitHub Actions: ci.yml, publish.yml, release.yml"]
     E["Design vault"] --> E1["Stochpylib-Obsidian-Vault (private, generated code graph)"]
 ```
@@ -347,6 +372,7 @@ conventions and its documented limitations — this table is the index:
 | [`development/README.md`](development/README.md) | Index of this folder |
 | [`development/architecture.md`](development/architecture.md) | The full system architecture: objective, diagrams, module map, the common distribution contract, cross-cutting conventions, package layout rules |
 | [`development/infrastructure.md`](development/infrastructure.md) | Build/packaging/CI runbook: local setup, the `spl` CLI, GitHub Actions workflows, the PyPI release pipeline |
+| [`development/performance.md`](development/performance.md) | Performance options, presets, GPU/float32/numba rules and proof commands |
 | [`development/project_structure.md`](development/project_structure.md) | The annotated directory tree of the repository |
 | [`development/Development.md`](development/Development.md) | Layout decisions & workflow notes |
 | [`development/CHANGELOG.md`](development/CHANGELOG.md) | Append-only log, one entry per build phase |
@@ -370,7 +396,7 @@ conventions and its documented limitations — this table is the index:
 pytest tests/ -v
 ```
 
-**3453 passed / 2 skipped** (the 2 skips are documented VonMises/Kumaraswamy scipy
+**3586 passed / 2 skipped** (the 2 skips are documented VonMises/Kumaraswamy scipy
 cross-checks, covered by dedicated checks instead).
 
 - Deterministic — fixed seeds everywhere, lives outside the installed package.
@@ -399,7 +425,7 @@ Every install (PyPI wheel or `pip install -e .`) registers one console command, 
 
 ```bash
 $ spl --version
-0.20.5
+0.21.0
 latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 ```
 
@@ -414,7 +440,7 @@ latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 
 ```bash
 $ spl --version --list
-0.20.5
+0.21.0
 latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 3 published versions:
   0.1.0
@@ -428,7 +454,7 @@ latest on PyPI: 0.6.4  (installed version is newer / unreleased)
 
 ### `spl --test`
 
-- The embedded self-check suite shipped inside the wheel (**297 checks**): package sanity,
+- The embedded self-check suite shipped inside the wheel (**302 checks**): package sanity,
   per-module spec conformance, one closed-form spot check per distribution family, Monte
   Carlo convergence sanity, cross-module workflows, offline CLI-helper logic.
 - Works after any `pip install` — no pytest, no source checkout — the quickest way to
@@ -517,6 +543,31 @@ Bare `spl demo` lists the available demos.
 - Plain-text citation plus a ready-to-paste BibTeX entry.
 - Versioned with the installed release.
 
+### `spl hardware`
+
+- `spl hardware show [--json]` — CPU, RAM, GPU, CuPy, numba, BLAS, the machine class
+  (`small` / `standard` / `server` / `workstation`) and one hint per gap.
+- `spl hardware verify [--cpu-only] [--quick] [--out FILE]` — nine checks that run every
+  performance path and compare it with the plain CPU result (parallel invariance, float32,
+  numba, CuPy kernel, GPU agreement, GPU pricing); writes a JSON report, exit 1 on any failure.
+- `spl hardware profile [--set workstation|server|default] [--option KEY=VALUE] [--clear]` — the
+  saved profile in `~/.stochpylib/profile.json`, applied only with `STOCHPYLIB_PROFILE=1` or
+  `stochpylib.utils.use_profile()`.
+
+### `spl bench`
+
+- `spl bench [--matrix] [--workload NAME] [--quick] [--save]` times seven workloads (Monte Carlo
+  π, option pricing, SDE paths, bootstrap, GARCH fit, MCMC, ...) per configuration and checks
+  each answer against its reference, so a fast but wrong configuration fails.
+
+### `spl migrate`
+
+- `spl migrate export --dest DIR` packs what git does not carry (the private vault, ignored and
+  untracked files, `~/.stochpylib`, this project's Claude memory and plans) with a sha256
+  manifest; `spl migrate import SRC --repo PATH` hashes everything before it writes anything,
+  remaps paths in the Markdown files and is idempotent; `spl migrate verify` rehashes in place.
+  Secrets are listed and skipped unless `--include-secrets`.
+
 ## Release Process
 
 Releases are fully automated from tags:
@@ -540,7 +591,7 @@ Publishing.
 All 23 modules of the design spec are implemented (794/794 public names). Ongoing work:
 
 - Validate `GPUBackend("cupy")` on real CUDA hardware (the one open item in
-  [Known Limitations](#known-limitations)) and publish the `v0.20.5` release to PyPI.
+  [Known Limitations](#known-limitations)) and publish the `v0.21.0` release to PyPI.
 - Whatever [`todo.md`](todo.md) sets as the next objective.
 
 Full history: [`development/CHANGELOG.md`](development/CHANGELOG.md).

@@ -11,7 +11,8 @@ processes have closed-form MLEs.
 """
 
 import numpy as np
-from scipy import integrate, optimize, special
+from scipy import special
+from stochpylib._lazy import integrate, optimize
 
 from stochpylib.spatial_statistics._common import _ball_volume, _rng
 from stochpylib.spatial_statistics._result import SpatialFunction

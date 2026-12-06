@@ -23,7 +23,8 @@ not as "the" sub-Gaussian/sub-exponential distribution (there isn't one).
 """
 
 import numpy as np
-from scipy import integrate, special
+from scipy import special
+from stochpylib._lazy import integrate
 
 from stochpylib.distributions._base import Distribution
 from stochpylib.distributions.continuous import Cauchy as _Cauchy

@@ -10,9 +10,11 @@ Black-Scholes oracle in the zero-jump / zero-vol limits (see tests).
 import math
 
 import numpy as np
-from scipy import integrate, special
+from scipy import special
+from stochpylib._lazy import integrate
 
 from stochpylib._rng import as_generator as _rng
+from stochpylib._parallel import parallel_paths
 from stochpylib.levy_processes.levy import LevyProcess
 from stochpylib.levy_processes.subordinators import (
     GammaSubordinator,
@@ -76,6 +78,7 @@ class JumpDiffusion(LevyProcess):
         super().__init__(b=b, sigma=sigma, jump_rate=jump_rate,
                          jump_sampler=jump_sampler, jump_cf=jump_cf)
 
+    @parallel_paths("n_paths")
     def simulate_prices(self, S0, T, n_steps, n_paths=1, random_state=None):
         """Price paths ``S_t = S0 * exp(X_t)``; shape ``(n_paths, n_steps+1)``."""
         log_paths = self.simulate(T, n_steps, n_paths, random_state)
@@ -290,6 +293,7 @@ class BatesModel:
         jumps = self.jump_rate * T * (jump_cf - 1.0 - 1j * u * k)
         return np.exp(heston + jumps)
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_steps, n_paths=1, random_state=None, scheme="exact",
                  antithetic=False):
         """Return ``(price_paths, var_paths)`` of shape ``(n_paths, n_steps+1)``."""
@@ -491,6 +495,7 @@ class CGMYProcess:
             total += math.sqrt(dt * self._small_jump_variance()) * float(rng.standard_normal())
         return float(total)
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_steps, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = float(T) / n_steps
@@ -534,6 +539,7 @@ class NormalInverseGaussianProcess:
             np.sqrt(np.maximum(a2 - (self.beta + 1j * u) ** 2, 0.0) + 0j)
             - math.sqrt(a2 - self.beta ** 2)))
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_steps, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = float(T) / n_steps

@@ -383,15 +383,19 @@ def cmd_update(vers=None, yes=False, dry_run=False, force=False,
 
 def cmd_info():
     """Environment report: interpreter, dependencies, install mode, inventory."""
-    import stochpylib
-    from stochpylib.utils import EnvironmentCapture
+    import platform
 
-    env = EnvironmentCapture().capture().to_dict()
+    import numpy
+    import scipy
+
+    import stochpylib
+    from stochpylib import _config
+    from stochpylib.utils import _backends
 
     print(f"stochpylib {get_version()} ({install_mode()} install)")
-    print(f"  python : {env['python_version']} ({env['platform_system']} {env['platform_release']})")
-    print(f"  numpy  : {env['numpy_version']}")
-    print(f"  scipy  : {env['scipy_version']}")
+    print(f"  python : {platform.python_version()} ({platform.system()} {platform.release()})")
+    print(f"  numpy  : {numpy.__version__}")
+    print(f"  scipy  : {scipy.__version__}")
     total = 0
     print("  modules:")
     for name in stochpylib.__all__:
@@ -399,9 +403,18 @@ def cmd_info():
         total += n
         print(f"    {name:<20}{n:>4} public names")
     print(f"  total  : {total} public names across {len(stochpylib.__all__)} modules")
-    backends = ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in
-                         sorted(env["available_backends"].items()))
+    backends = ", ".join(f"{k}={'yes' if _backends.is_installed(k) else 'no'}"
+                         for k in sorted(_backends._EXTRAS))
     print(f"  optional backends: {backends}")
+    from stochpylib.cli_machine import hardware_class, ram_gb
+
+    ram = ram_gb()
+    gpu_hint = "gpu-capable" if _backends.is_installed("cupy") else "cpu"
+    ram_note = f"{ram} GB RAM" if ram else "RAM unknown"
+    prof = _config.profile_path()
+    state = ("applied (STOCHPYLIB_PROFILE set)" if _config.profile_opted_in() else
+             ("saved, not applied (opt in with STOCHPYLIB_PROFILE=1)" if prof.is_file() else "none"))
+    print(f"  machine: {ram_note}, {gpu_hint}; performance profile: {state}")
     print("  verify : spl --test (offline self-check suite, no pytest needed)")
     return 0
 
@@ -504,8 +517,9 @@ def cmd_cite():
     return 0
 
 
-def _build_parser():
+def _build_parser(with_overview=True):
     version = get_version()
+    overview = _implemented_overview() if with_overview else "(run 'spl --help' for the module inventory)"
     description = f"""\
 stochpylib {version} - probability, distributions, stochastic processes, and statistical
 computing in one package (aiming to replace stitching together scipy.stats, statsmodels,
@@ -513,7 +527,7 @@ pymc, arch, lifelines, copulas).
 
 What the installed copy offers:
 
-{_implemented_overview()}
+{overview}
 
 Quick start:
 
@@ -534,7 +548,7 @@ Try a live mini-example:  spl demo <module>   (bare 'spl demo' lists them)
         description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "subcommands: update, info, show, demo, cite - run 'spl <command> --help'\n"
+            "subcommands: update, info, show, demo, cite, hardware, bench, migrate - run 'spl <command> --help'\n"
             "for details.\n\n"
             "status: all 23 planned modules are implemented (794/794 spec names) -\n"
             "see the repository README and development/Implementation-Checklist.md.\n\n"
@@ -571,11 +585,17 @@ Try a live mini-example:  spl demo <module>   (bare 'spl demo' lists them)
     p_demo.add_argument("module", nargs="?", default=None,
                         help="one of the implemented modules, e.g. queueing")
     sub.add_parser("cite", help="citation text (plain + BibTeX)")
+    from stochpylib import cli_bench, cli_machine, cli_migrate
+
+    cli_machine.add_parsers(sub)
+    cli_bench.add_parser(sub)
+    cli_migrate.add_parser(sub)
     return parser
 
 
 def main(argv=None):
-    parser = _build_parser()
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    parser = _build_parser(with_overview=not tokens or any(t in ("-h", "--help") for t in tokens))
     args = parser.parse_args(argv)
 
     if args.version:
@@ -601,6 +621,18 @@ def main(argv=None):
         return run_demo(args.module)
     if args.command == "cite":
         return cmd_cite()
+    if args.command == "hardware":
+        from stochpylib.cli_machine import run_hardware
+
+        return run_hardware(args)
+    if args.command == "bench":
+        from stochpylib.cli_bench import cmd_bench
+
+        return cmd_bench(args)
+    if args.command == "migrate":
+        from stochpylib.cli_migrate import run_migrate
+
+        return run_migrate(args)
     parser.print_help()
     return 0
 

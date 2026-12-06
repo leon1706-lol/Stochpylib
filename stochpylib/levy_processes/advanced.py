@@ -7,7 +7,7 @@ time-rescaling residual KS test. Everything is seeded via ``random_state=``.
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 from stochpylib._rng import as_generator as _rng
 
 __all__ = [

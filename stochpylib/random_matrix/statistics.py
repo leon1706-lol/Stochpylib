@@ -7,7 +7,8 @@ Wigner surmise comparisons use a polynomial unfolding of the empirical staircase
 """
 
 import numpy as np
-from scipy import integrate, special
+from scipy import special
+from stochpylib._lazy import integrate
 
 from stochpylib.random_matrix._common import (
     _MEAN_RATIO_REFERENCE,

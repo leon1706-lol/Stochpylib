@@ -346,6 +346,61 @@ def _hessian():
     assert np.allclose(H, [[6.0, 4.0], [4.0, 0.0]])
 
 
+@exercise("PerformanceOptions")
+def _performance_options():
+    opts = mod.PerformanceOptions()
+    assert opts.is_default() and opts.n_jobs is None and opts.dtype == "float64"
+    assert not mod.PerformanceOptions(n_jobs=-1).is_default()
+
+
+@exercise("get_options")
+def _get_options():
+    assert mod.get_options().is_default()
+
+
+@exercise("options")
+def _options():
+    from stochpylib import montecarlo
+
+    legacy = montecarlo.pi_estimation(40_000, random_state=3)
+    with mod.options(preset="fast") as opts:
+        assert opts.n_jobs == -1 and mod.get_options() is opts
+        fast = montecarlo.pi_estimation(40_000, random_state=3)
+    assert mod.get_options().is_default()
+    assert abs(fast.estimate - legacy.estimate) < 6 * legacy.std_error
+
+
+@exercise("set_options")
+def _set_options():
+    try:
+        got = mod.set_options(n_jobs=2, dtype="float32")
+        assert got.n_jobs == 2 and mod.get_options().dtype == "float32"
+    finally:
+        mod.reset_options()
+
+
+@exercise("reset_options")
+def _reset_options():
+    mod.set_options(n_jobs=3)
+    mod.reset_options()
+    assert mod.get_options().is_default()
+
+
+@exercise("use_profile")
+def _use_profile():
+    import json
+    import os
+    import tempfile
+
+    path = os.path.join(tempfile.mkdtemp(), "profile.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"n_jobs": 2, "parallel_backend": "thread"}, f)
+    try:
+        assert mod.use_profile(path).n_jobs == 2 and mod.get_options().n_jobs == 2
+    finally:
+        mod.reset_options()
+
+
 def test_every_public_name_is_exercised():
     assert set(EXERCISES) == set(mod.__all__), (
         set(mod.__all__) - set(EXERCISES), set(EXERCISES) - set(mod.__all__))

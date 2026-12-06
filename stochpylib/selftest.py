@@ -1222,6 +1222,29 @@ def run(verbose=False):
              np.allclose(_ad_hessian(_f_ad, _x_ad), [[-_s_ad * _e_ad, _c_ad * _e_ad],
                                                     [_c_ad * _e_ad, _s_ad * _e_ad]], rtol=0, atol=1e-12))
 
+    from stochpylib import utils as _pf_utils
+    from stochpylib.levy_processes import Euler_Maruyama as _pf_em, SDE as _pf_sde
+
+    st.check("PERF: options default to the legacy configuration", _pf_utils.get_options().is_default())
+    with _pf_utils.options(n_jobs=2):
+        _pf_inside = _pf_utils.get_options().n_jobs == 2
+    st.check("PERF: options() applies inside the context and restores after",
+             _pf_inside and _pf_utils.get_options().is_default())
+    _pf_model = _pf_sde(lambda t, x: -0.5 * x, lambda t, x: 0.3 + 0.0 * x, 1.0)
+    _pf_a = _pf_em(_pf_model, 1.0, 20, 2_000, random_state=3, n_jobs=1)
+    _pf_b = _pf_em(_pf_model, 1.0, 20, 2_000, random_state=3, n_jobs=3, parallel_backend="thread")
+    st.check("PERF: parallel path simulation is identical for any worker count", np.array_equal(_pf_a, _pf_b))
+    _pf_f32 = _pf_em(_pf_model, 1.0, 20, 2_000, random_state=3, dtype="float32")
+    st.check("PERF: float32 paths keep their dtype and the mean within 6 SE",
+             _pf_f32.dtype == np.float32 and abs(float(_pf_f32[:, -1].mean(dtype=np.float64)) - np.exp(-0.5))
+             < 6.0 * float(_pf_a[:, -1].std() / np.sqrt(2_000)))
+    from stochpylib import _kernels as _pf_kernels
+
+    _pf_e = np.random.default_rng(1).standard_normal(200)
+    _pf_h = _pf_kernels.PURE["garch_variance"](_pf_e ** 2, 0.05, np.array([0.1]), np.array([0.8]), 1.0)
+    st.check("PERF: pure-Python GARCH kernel is a finite positive recursion",
+             bool(np.all(np.isfinite(_pf_h)) and np.all(_pf_h > 0)))
+
     from stochpylib.statistics import ks_test as _st_ks
 
     _ks_exact = _st_ks(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), np.array([2.5, 3.5, 4.5, 6.0, 7.0, 8.0]))

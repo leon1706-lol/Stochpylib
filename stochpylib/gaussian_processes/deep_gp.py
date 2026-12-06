@@ -12,7 +12,7 @@ Monte Carlo and moment-matches the final mixture.
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib._rng import as_generator as _rng
 from stochpylib.gaussian_processes._utils import _as_2d, cholesky_with_jitter

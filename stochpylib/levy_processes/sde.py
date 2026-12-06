@@ -10,7 +10,11 @@ serve as the convergence-study oracles in the tests.
 """
 
 import numpy as np
+
+from stochpylib import _config
+from stochpylib._config import _UNSET
 from stochpylib._rng import as_generator as _rng
+from stochpylib._parallel import parallel_paths
 
 __all__ = [
     "SDE", "Euler_Maruyama", "Milstein", "Runge_Kutta_SDE",
@@ -46,6 +50,51 @@ def _brownian_increments(n_steps, n_paths, dt, rng):
     return rng.standard_normal((n_paths, n_steps)) * np.sqrt(dt)
 
 
+def _device_solve(sde, scheme, T, n_steps, n_paths, rng, gb, dtype):
+    """Euler-Maruyama / Milstein / derivative-free Milstein on numpy (``gb is None``) or CuPy
+    arrays in ``dtype``. ``a``/``b`` must be ufunc/array based (no ``float()``/``math.*``).
+    Returns a numpy array."""
+    dt = T / n_steps
+    sqdt = float(np.sqrt(dt))
+    if gb is not None:
+        if gb.name not in ("numpy", "cupy"):
+            raise ValueError(f"SDE solvers support device='cupy' (or numpy), got {gb.name!r}")
+        xp = gb._xp()
+        dW = gb.standard_normal((n_paths, n_steps), random_state=rng) * sqdt
+    else:
+        xp = np
+        dW = rng.standard_normal((n_paths, n_steps), dtype=dtype) * dtype.type(sqdt)
+    x = xp.full(n_paths, sde.x0, dtype=dtype)
+    paths = xp.empty((n_paths, n_steps + 1), dtype=dtype)
+    paths[:, 0] = x
+    t = 0.0
+    for i in range(n_steps):
+        dw = dW[:, i]
+        if scheme == "euler":
+            x = x + sde.a(t, x) * dt + sde.b(t, x) * dw
+        elif scheme == "milstein":
+            bx = sde.b(t, x)
+            x = x + sde.a(t, x) * dt + bx * dw + 0.5 * bx * sde._b_x(t, x) * (dw ** 2 - dt)
+        else:
+            a0, b0 = sde.a(t, x), sde.b(t, x)
+            b_h = sde.b(t, x + a0 * dt + b0 * sqdt)
+            x = x + a0 * dt + b0 * dw + (0.5 / sqdt) * (b_h - b0) * (dw ** 2 - dt)
+        paths[:, i + 1] = x
+        t += dt
+    return gb.to_numpy(paths) if gb is not None else paths
+
+
+def _solver_target(backend, dtype):
+    """``(gb, np_dtype)`` when the call needs the generic path, else ``None`` (legacy code)."""
+    gb = _config.resolve_backend(backend)
+    if gb is not None:
+        from stochpylib.utils.performance import GPUBackend
+        gb = gb if isinstance(gb, GPUBackend) else GPUBackend(gb)
+        return gb, (np.dtype(gb.dtype) if dtype is _UNSET else _config.np_dtype(dtype))
+    dt = _config.np_dtype(dtype)
+    return None if dt == np.float64 else (None, dt)
+
+
 def _assemble(x0, incs):
     paths = np.empty((incs.shape[0], incs.shape[1] + 1))
     paths[:, 0] = x0
@@ -53,9 +102,17 @@ def _assemble(x0, incs):
     return paths
 
 
-def Euler_Maruyama(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
-    """Strong order 0.5 Euler-Maruyama; returns ``(n_paths, n_steps + 1)``."""
+@parallel_paths("n_paths")
+def Euler_Maruyama(sde, T=1.0, n_steps=100, n_paths=1, random_state=None, backend=_UNSET,
+                   dtype=_UNSET):
+    """Strong order 0.5 Euler-Maruyama; returns ``(n_paths, n_steps + 1)``.
+
+    ``dtype="float32"`` and ``backend`` (a CuPy device, or the ``device`` option) run the
+    generic array path; with the defaults the original float64 numpy code runs unchanged."""
     rng = _rng(random_state)
+    target = _solver_target(backend, dtype)
+    if target is not None:
+        return _device_solve(sde, "euler", T, n_steps, n_paths, rng, *target)
     dt = T / n_steps
     dW = _brownian_increments(n_steps, n_paths, dt, rng)
     x = np.full(n_paths, sde.x0, dtype=float)
@@ -69,9 +126,14 @@ def Euler_Maruyama(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
     return paths
 
 
-def Milstein(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
-    """Strong order 1.0 Milstein scheme (numeric derivative of sigma)."""
+@parallel_paths("n_paths")
+def Milstein(sde, T=1.0, n_steps=100, n_paths=1, random_state=None, backend=_UNSET, dtype=_UNSET):
+    """Strong order 1.0 Milstein scheme (numeric derivative of sigma); ``backend``/``dtype``
+    as in :func:`Euler_Maruyama`."""
     rng = _rng(random_state)
+    target = _solver_target(backend, dtype)
+    if target is not None:
+        return _device_solve(sde, "milstein", T, n_steps, n_paths, rng, *target)
     dt = T / n_steps
     dW = _brownian_increments(n_steps, n_paths, dt, rng)
     x = np.full(n_paths, sde.x0, dtype=float)
@@ -88,7 +150,9 @@ def Milstein(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
     return paths
 
 
-def Runge_Kutta_SDE(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
+@parallel_paths("n_paths")
+def Runge_Kutta_SDE(sde, T=1.0, n_steps=100, n_paths=1, random_state=None, backend=_UNSET,
+                    dtype=_UNSET):
     """Strong order 1.0 derivative-free Milstein (Platen) scheme.
 
     Uses the supporting value ``H = x + a*dt + b*sqrt(dt)`` to approximate the
@@ -99,8 +163,13 @@ def Runge_Kutta_SDE(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
     trapezoidal (stochastic-Heun) average of endpoint drift/diffusion, as
     used previously here, lacks this Ito correction term and only achieves
     strong order 0.5 — no better than Euler-Maruyama (development/Probleme.md).
+
+    ``backend``/``dtype`` as in :func:`Euler_Maruyama`.
     """
     rng = _rng(random_state)
+    target = _solver_target(backend, dtype)
+    if target is not None:
+        return _device_solve(sde, "rk", T, n_steps, n_paths, rng, *target)
     dt = T / n_steps
     sqdt = np.sqrt(dt)
     dW = _brownian_increments(n_steps, n_paths, dt, rng)
@@ -121,6 +190,7 @@ def Runge_Kutta_SDE(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
     return paths
 
 
+@parallel_paths("n_paths")
 def StochasticTaylor(sde, T=1.0, n_steps=100, n_paths=1, random_state=None):
     """Strong order 1.5 stochastic Taylor scheme for scalar SDEs.
 

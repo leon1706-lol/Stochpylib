@@ -12,7 +12,8 @@ closed form exists (most well-known distributions have one for at least ``rvs``)
 """
 
 import numpy as np
-from scipy import integrate, optimize, special
+from scipy import special
+from stochpylib._lazy import integrate, optimize
 from stochpylib._rng import as_generator as _rng
 
 

@@ -23,11 +23,17 @@ Stochpylib/
 │   ├── _parallel.py             # shared n_jobs=/backend= chunking, pooling, thread/process dispatch
 │   ├── _autodiff.py             # native forward-mode autodiff engine (public via utils.grad/jacobian/hessian)
 │   ├── _neighbors.py            # native kNN / range-count search (no scipy.spatial)
+│   ├── _config.py               # opt-in performance options, presets, saved profile
+│   ├── _kernels.py              # numba-compatible GARCH/EGARCH/ARMA loops (pure unless jit is on)
+│   ├── _lazy.py                 # lazy scipy.optimize / scipy.integrate proxies
 │   ├── cli.py                   # the spl console command: --help inventory, --version [--list],
 │   │                            #   --test, and the update/info/show/demo/cite subcommands
 │   ├── cli_pypi.py              # PyPI metadata access behind spl --version/update (cache, offline-safe)
 │   ├── cli_demo.py              # the twenty-three live mini-examples behind spl demo
-│   ├── selftest.py              # embedded 297-check self-check suite shipped in the wheel
+│   ├── cli_machine.py           # spl hardware show/verify/profile
+│   ├── cli_bench.py             # spl bench
+│   ├── cli_migrate.py           # spl migrate export/import/verify
+│   ├── selftest.py              # embedded 302-check self-check suite shipped in the wheel
 │   ├── probability/             # sample spaces, Bayes, exact combinatorics, independence
 │   ├── distributions/           # 47 classes behind the common interface (_base.py fallbacks)
 │   ├── montecarlo/              # QMC sequences, estimators, variance reduction, applications
@@ -64,7 +70,9 @@ Stochpylib/
 │   │   ├── _extract_spec_names.py   # generates conformance lists from the checklist
 │   │   └── _spec_names.json         # cached spec-name lists
 │   ├── docs/tests.py            # doc-consistency suite: every doc claim recomputed from reality
-│   └── cli/tests.py             # spl CLI suite (PyPI/update/info/show/demo/cite; mocked, offline)
+│   ├── cli/tests.py             # spl CLI suite (PyPI/update/info/show/demo/cite; mocked, offline)
+│   ├── machine/tests.py         # spl hardware/bench/migrate and the dev scripts (injected probes, real tmp git repo)
+│   └── conftest.py              # keeps the owner's saved profile out of every test
 ├── development/                 # build history & process docs (guide: development/README.md)
 │   ├── architecture.md          # system architecture: contracts, conventions, module map
 │   ├── infrastructure.md        # packaging/CLI/CI/release runbook
@@ -73,9 +81,10 @@ Stochpylib/
 │   ├── CHANGELOG.md             # append-only per-phase build history
 │   ├── Probleme.md              # bug audit log (Problem → Fix → Verification, severity, status)
 │   ├── Implementation-Checklist.md  # every planned public name as a checkbox (794/794 done)
+│   ├── performance.md           # opt-in performance options, presets, GPU/float32/numba rules
 │   ├── logo.png                 # project logo, referenced by the README banner
 │   ├── stats.json               # live counts; README's tests/public-names badges read this
-│   └── scripts/update_stats.py  # recomputes stats.json from pytest/checklist ground truth
+│   └── scripts/                 # update_stats.py, run_tests.py (parallel shards), new_pc_setup.ps1, server_setup.sh
 ├── build/  dist/  *.egg-info/   # local build artifacts (gitignored, never edited by hand)
 └── Stochpylib-Obsidian-Vault/   # the full design-spec vault (private, not part of the repo)
     ├── Modules/<name>.md        # per-module target API (23 modules)

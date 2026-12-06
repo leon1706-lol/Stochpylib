@@ -2,7 +2,8 @@
 dependence-measure estimators, and the native Student-t quantile function."""
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 __all__ = [
     "pseudo_obs", "as_u_matrix", "kendall_tau_estimate", "spearman_rho_estimate",

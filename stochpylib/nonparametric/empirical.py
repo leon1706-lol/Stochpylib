@@ -3,7 +3,7 @@ Glivenko-Cantelli uniform-convergence bound, and Owen's empirical likelihood.
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib.nonparametric._base import NonparametricDensity
 from stochpylib.nonparametric._common import _dkw_band, _el_logstar, _el_logstar1, _el_logstar2

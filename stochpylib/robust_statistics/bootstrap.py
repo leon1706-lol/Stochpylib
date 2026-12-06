@@ -12,6 +12,7 @@ import math
 import numpy as np
 
 from stochpylib.robust_statistics._base import Resampler, RobustEstimator
+from stochpylib._parallel import parallel_resample
 from stochpylib.robust_statistics._common import _as_1d, _design, _mad, _norm_ppf, _rng
 
 __all__ = ["RobustBootstrap", "WildBootstrap", "BlockBootstrap", "StationaryBootstrap"]
@@ -107,13 +108,16 @@ class RobustBootstrap(Resampler):
         n = len(x)
         self.n_ = n
         self.estimate_ = self._stat_fn(x)
+        self._x = x
         rng = _rng(self.random_state)
-        idx = rng.integers(0, n, size=(self.n_boot, n))
-        self.distribution_ = np.array([self._stat_fn(x[row]) for row in idx])
+        self.distribution_ = parallel_resample(self._replicates, self.n_boot, rng)
         self.std_error_ = float(np.std(self.distribution_, ddof=1))
         self.bias_ = float(np.mean(self.distribution_) - self.estimate_)
-        self._x = x
         return self
+
+    def _replicates(self, size, rng):
+        idx = rng.integers(0, self.n_, size=(size, self.n_))
+        return np.array([self._stat_fn(self._x[row]) for row in idx])
 
     def confidence_interval(self, level=None, method=None):
         level = self.level if level is None else level
@@ -195,17 +199,20 @@ class WildBootstrap(Resampler):
         resid = y - fitted
 
         rng = _rng(self.random_state)
-        w_fn = _WILD_WEIGHTS[self.weights]
-        self.distribution_ = np.empty((self.n_boot, p))
-        for b in range(self.n_boot):
-            v = w_fn(rng, n)
-            y_star = fitted + resid * v
-            self.distribution_[b] = self._fit_once(Xd, y_star)
+        self._wild = (Xd, fitted, resid, _WILD_WEIGHTS[self.weights])
+        self.distribution_ = parallel_resample(self._replicates, self.n_boot, rng)
 
         self.coef_ = base
         self.std_errors_ = np.std(self.distribution_, axis=0, ddof=1)
         self.n_ = n
         return self
+
+    def _replicates(self, size, rng):
+        Xd, fitted, resid, w_fn = self._wild
+        out = np.empty((size, Xd.shape[1]))
+        for b in range(size):
+            out[b] = self._fit_once(Xd, fitted + resid * w_fn(rng, len(resid)))
+        return out
 
     def conf_int(self, level=None, method="percentile"):
         level = self.level if level is None else level
@@ -297,16 +304,21 @@ class BlockBootstrap(Resampler):
         self.n_ = n
         self.estimate_ = self._stat(x)
         rng = _rng(self.random_state)
-        gen = _BLOCK_KINDS[self.kind]
-        boot = np.empty(self.n_boot)
-        for b in range(self.n_boot):
-            idx = gen(rng, n, L)
-            boot[b] = self._stat(x[idx])
+        self._series = (x, L)
+        boot = parallel_resample(self._replicates, self.n_boot, rng)
         self.distribution_ = boot
         self.std_error_ = float(np.std(boot, ddof=1))
         self.bias_ = float(np.mean(boot) - self.estimate_)
         self.block_length_ = L
         return self
+
+    def _replicates(self, size, rng):
+        x, L = self._series
+        gen = _BLOCK_KINDS[self.kind]
+        boot = np.empty(size)
+        for b in range(size):
+            boot[b] = self._stat(x[gen(rng, len(x), L)])
+        return boot
 
     def indices(self, rng, n=None):
         n = self.n_ if n is None else n
@@ -355,14 +367,19 @@ class StationaryBootstrap(Resampler):
         self.n_ = n
         self.estimate_ = self._stat(x)
         rng = _rng(self.random_state)
-        boot = np.empty(self.n_boot)
-        for b in range(self.n_boot):
-            idx = self.indices(rng, n)
-            boot[b] = self._stat(x[idx])
+        self._series = x
+        boot = parallel_resample(self._replicates, self.n_boot, rng)
         self.distribution_ = boot
         self.std_error_ = float(np.std(boot, ddof=1))
         self.bias_ = float(np.mean(boot) - self.estimate_)
         return self
+
+    def _replicates(self, size, rng):
+        x = self._series
+        boot = np.empty(size)
+        for b in range(size):
+            boot[b] = self._stat(x[self.indices(rng, len(x))])
+        return boot
 
     def confidence_interval(self, level=None, method="percentile"):
         level = self.level if level is None else level

@@ -17,12 +17,19 @@ Verify your installation any time with the shipped CLI:
 
 ```bash
 spl --version   # prints the installed version
-spl --test      # embedded self-check suite (291 checks, no pytest needed)
+spl --test      # embedded self-check suite (302 checks, no pytest needed)
 ```
+
+On a new machine: `development/scripts/new_pc_setup.ps1` (Windows) or `server_setup.sh` (Linux) sets up the
+tools, venv and editable install, `spl migrate import` brings over the private vault, and
+`spl hardware show` / `spl hardware verify` say what the machine can do. With spare cores and RAM,
+`python development/scripts/run_tests.py --workers auto` runs the suite one folder per process.
+Performance options are opt-in and must leave every default result byte-identical
+(see `development/performance.md`).
 
 Python >= 3.10 required. NumPy/SciPy are the only runtime dependencies; `stochpylib.utils`
 optionally interops with pandas/torch/jax/numba/cupy (`pip install "stochpylib[pandas,torch,jax,numba]"`,
-or `[gpu]` for cupy) — all five are lazily imported, confined to
+or `[gpu]` / `[gpu-cuda13]` for cupy) — all five are lazily imported, confined to
 `stochpylib/utils/_backends.py`, and never required just to import the library.
 
 ## Ground rules

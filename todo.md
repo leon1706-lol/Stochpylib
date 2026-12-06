@@ -9,20 +9,16 @@ are for — see `AGENTS.md`).
 
 -----
 
-## V0.20.5 — done
+## Beyond: V0.21.0 upwards
 
-Every known limitation is closed, Probleme #20 is rewritten, and the AGENTS.md verification
-tasks and CI-suite tests are in (see `development/CHANGELOG.md`, Phase 40). The tag
-`v0.20.5` has not been created or pushed — that step waits for the owner.
+- make it highspeed
 
-## Open
+- make it lightweight for download and use
+
+## Open/future testing: 
 
 - **Real hardware validation of `GPUBackend("cupy")`.** CI can only exercise it through an
   injected fake module (hosted runners have no GPU); it needs a CUDA machine.
-- **Push the `v0.20.5` tag** so PyPI catches up (`git tag v0.20.5` then `git push origin v0.20.5`;
-  `publish.yml` builds, smoke-tests and publishes through the Trusted Publisher).
-- Anything else you want next — no decision made; ask, or pick one and say so.
-
 -----
 
 ## Blocked by environment, not by choice

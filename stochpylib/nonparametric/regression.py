@@ -6,7 +6,7 @@ facade, and local quantile regression.
 import math
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib._neighbors import sorted_window
 from stochpylib.nonparametric._base import NonparametricRegressor

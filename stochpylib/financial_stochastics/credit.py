@@ -6,8 +6,9 @@
 import math
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
+from stochpylib._parallel import parallel_paths
 from stochpylib.copulas.elliptical import GaussianCopula, StudentTCopula
 from stochpylib.financial_stochastics._common import (
     _bs_price,
@@ -279,6 +280,7 @@ class CreditMigration:
                         G[i, j] = 0.0
         return G
 
+    @parallel_paths("n_paths")
     def simulate(self, state, n_steps, n_paths=1, random_state=None):
         rng = _rng(random_state)
         P = self.transition_matrix_

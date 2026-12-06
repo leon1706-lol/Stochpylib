@@ -10,7 +10,8 @@ spec's ``plot_vs_empirical()``.
 """
 
 import numpy as np
-from scipy import integrate, special
+from scipy import special
+from stochpylib._lazy import integrate
 
 from stochpylib.distributions import Beta
 from stochpylib.distributions._base import Distribution

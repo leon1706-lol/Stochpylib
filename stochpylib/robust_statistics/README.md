@@ -90,6 +90,10 @@ result types.
 - **`TheilSenRegression` / `SiegelRegression`** give bootstrap `std_errors_` / `conf_int_` for any number of predictors; **`R_Estimator`** finds its exact root over the candidate set.
 - **`Sn_Estimator`** in `O(n log n)`, **`Qn_Estimator`** and the Hodges-Lehmann estimators by exact order-statistic selection (no bisection fallback); **`M_Estimator`/`MMRegression`/`HuberRegression`** accept a callable `psi` (or `{psi, rho, weight, psi_prime}`), and `HuberRegression(scale="huber")` updates its scale.
 
+## New in V0.21.0
+
+- `RobustBootstrap`, `WildBootstrap`, `BlockBootstrap`, `StationaryBootstrap` and the scale-estimator bootstrap standard errors resample in parallel chunks (default from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md))); results are identical for any worker count.
+
 ## Notes
 
 - `RANSACRegression`'s default `residual_threshold` comes from a Theil-Sen pilot fit's MAD; pass `residual_threshold=` explicitly when the response's own spread reflects the slope.

@@ -8,8 +8,10 @@ to time-change a Brownian motion. All sampling is native numpy/scipy with
 """
 
 import numpy as np
-from scipy import integrate, special
+from scipy import special
+from stochpylib._lazy import integrate
 from stochpylib._rng import as_generator as _rng
+from stochpylib._parallel import parallel_paths
 
 __all__ = [
     "Subordinator", "GammaSubordinator", "InverseGaussianSubordinator",
@@ -49,6 +51,7 @@ class Subordinator:
         return np.array([self._increment(dt, rng) for _ in range(n)]) \
             if n else np.array([])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_steps, n_paths=1, random_state=None):
         """Simulate ``n_paths`` paths on ``[0, T]`` with ``n_steps`` steps.
 

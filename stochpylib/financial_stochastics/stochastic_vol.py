@@ -6,9 +6,10 @@ variance swaps.
 import math
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
-from stochpylib._parallel import parallelizable
+from stochpylib._parallel import parallel_paths, parallelizable
 from stochpylib.financial_stochastics._common import (
     _bs_price,
     _check_kind,
@@ -120,6 +121,7 @@ class HestonModel:
             v_next[big] = vb
         return v_next
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, scheme="qe", random_state=None,
                  return_variance=False):
         rng = _rng(random_state)
@@ -276,6 +278,7 @@ class SABRModel:
         self.rmse_ = float(np.sqrt(np.mean(res.fun**2)))
         return self
 
+    @parallel_paths("n_paths")
     def simulate(self, F0, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -384,6 +387,7 @@ class RoughHeston:
         call = self.call_price(K, T, **kw)
         return call - self.S0 * math.exp(-self.q * T) + K * math.exp(-self.r * T)
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None, return_variance=False):
         rng = _rng(random_state)
         dt = T / N
@@ -496,6 +500,7 @@ class RoughBergomi:
         W = np.cumsum(dW, axis=1)
         return Y, W
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None, return_variance=False,
                  scheme="auto"):
         if scheme not in ("auto", "cholesky", "hybrid"):
@@ -552,6 +557,7 @@ class LocalVol:
         self.sigma_fn = sigma_fn
         self.S0, self.r, self.q = float(S0), float(r), float(q)
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -690,6 +696,7 @@ class LVSV:
         self.n_bins = int(n_bins)
         self.leverage_grid_ = None
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=10_000, random_state=None, return_variance=False):
         rng = _rng(random_state)
         dt = T / N

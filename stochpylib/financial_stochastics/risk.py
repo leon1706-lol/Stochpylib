@@ -8,7 +8,8 @@ means of the *loss* distribution.
 import math
 
 import numpy as np
-from scipy import integrate, optimize, special
+from scipy import special
+from stochpylib._lazy import integrate, optimize
 
 from stochpylib.distributions.continuous import Student_t
 from stochpylib.distributions.multivariate import MultivariateNormal

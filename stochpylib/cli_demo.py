@@ -617,6 +617,14 @@ def _demo_utils():
         _pi_chunk, 200_000, random_state=7)
     print(f"  ParallelSimulation(n_jobs=4): pi ~= {pooled.estimate:.4f} +/- {pooled.std_error:.4f}")
 
+    from stochpylib.montecarlo import pi_estimation
+    from stochpylib.utils import options
+
+    with options(preset="fast"):
+        fast = pi_estimation(400_000, random_state=7)
+    print(f"  options(preset='fast'): pi ~= {fast.estimate:.4f} +/- {fast.std_error:.4f} "
+          f"(compute: {fast.extras.get('compute')})")
+
     b = Benchmark(repeat=3, number=200).run(lambda: sum(range(200)))
     print(f"  Benchmark: {b.mean_ * 1e6:.2f} us/call over {b.repeat} repeats")
 

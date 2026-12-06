@@ -45,6 +45,9 @@ Package-level files:
   numerical-methods modules.
 - `_neighbors.py` — native chunked nearest-neighbour and range-count search (replaces
   `scipy.spatial`); used by `information_theory`.
+- `_config.py` — the opt-in performance options (`n_jobs`, `device`, `dtype`, `jit`, ...), presets and the saved profile; public face is `utils.options`.
+- `_kernels.py` — numba-compatible GARCH/EGARCH/ARMA loops, pure Python unless `jit` is on.
+- `_lazy.py` — lazy `scipy.optimize`/`scipy.integrate` proxies that keep `import stochpylib` fast.
 - `cli.py` — the `spl` console command: `--help` library inventory (generated
   from each module's `__all__`), `--version [--list]` with PyPI awareness,
   `--test` embedded self-check, and the `update` / `info` / `show` / `demo` /
@@ -52,7 +55,10 @@ Package-level files:
 - `cli_pypi.py` — offline-safe PyPI metadata access (fetch, 24 h cache,
   version parsing, install-mode detection) behind `--version` and `update`.
 - `cli_demo.py` — the twenty-three live mini-examples behind `spl demo <module>`.
-- `selftest.py` — the 297-check self-check suite shipped inside the wheel,
+- `cli_machine.py` — `spl hardware show|verify|profile`: machine detection, the nine-check performance proof, the opt-in profile.
+- `cli_bench.py` — `spl bench`: timed workloads per configuration, each answer checked.
+- `cli_migrate.py` — `spl migrate export|import|verify`: hashed transfer to another machine.
+- `selftest.py` — the 302-check self-check suite shipped inside the wheel,
   runnable from any pip install without pytest or a source checkout.
 
 Target API for every planned module lives in the private Obsidian vault

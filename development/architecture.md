@@ -83,10 +83,10 @@ flowchart TB
     A --> A5["pandas/torch/jax/numba/cupy (optional, lazy -- utils/_backends.py only)"]
     B["Packaging"] --> B1["setuptools + pyproject.toml"]
     B --> B2["PyPI via Trusted Publisher (OIDC)"]
-    B --> B3["spl console CLI (cli.py)"]
+    B --> B3["spl console CLI (cli.py, cli_machine.py, cli_bench.py, cli_migrate.py)"]
     C["Testing"] --> C1["pytest (tests/, outside the package)"]
     C --> C2["scipy.stats / statsmodels / lifelines as test oracles"]
-    C --> C3["spl --test embedded self-check (291 checks)"]
+    C --> C3["spl --test embedded self-check (302 checks)"]
     D["CI / release"] --> D1["GitHub Actions: ci.yml, publish.yml, release.yml"]
     E["Design vault"] --> E1["Stochpylib-Obsidian-Vault (private, generated code graph)"]
 ```
@@ -287,6 +287,14 @@ where they exist and are cross-checked against `scipy.stats` as the test oracle.
   makes `random_state=None` reproducible library-wide; an AST guard pins that no
   `np.random.default_rng`/`.seed`/`RandomState(` call with a non-constant or missing
   argument exists outside that one helper.
+- **Performance options**: `stochpylib/_config.py` holds the opt-in `PerformanceOptions`
+  (`n_jobs`, `parallel_backend`, `chunk_size`, `device`, `dtype`, `jit`, `blas_threads`) in a
+  context variable; precedence is explicit argument > `options()`/`set_options()` > opted-in
+  profile > defaults, and the defaults reproduce the previous release bit for bit.
+  `_parallel` (`parallelizable`, `parallel_paths`, `parallel_resample`) gives every simulator
+  worker-count-invariant streams, `_kernels` holds the numba-compatible loops (pure Python unless
+  `jit` is on), `_lazy` defers `scipy.optimize`/`scipy.integrate`; all three sit below the public
+  modules. Subpackages themselves load lazily (PEP 562).
 - **Derivatives**: `stochpylib/_autodiff.py` is a native forward-mode engine (jets carrying value,
   gradient and, for `hessian`, an exact second-order block; `AutodiffError` on any call it cannot
   trace). `LogDensity`, `Objective`, the BDF/Newton solvers, survival/state-space/statistics Hessians

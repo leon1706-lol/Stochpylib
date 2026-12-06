@@ -84,6 +84,10 @@ module in the same scope.
 - **`shapiro_wilk`** beyond n = 5000 by Monte Carlo (`method="mc"`, `n_mc`, `random_state`).
 - **`glm`** step-halving (`converged_`, `n_iter_`), **`factor_analysis(n_starts=5)`** multi-start, and **`MDS(n_init=4)`** with a working non-metric fit.
 
+## New in V0.21.0
+
+- `bootstrap_ci(..., n_jobs=, parallel_backend=)` splits the resamples (and the BCa jackknife) over workers; default from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md)). Results are identical for any worker count.
+
 ## Notes
 
 - A GLM whose maximum likelihood lies on the boundary of the parameter space has no interior MLE; the IRLS reports non-convergence rather than a spurious solution.

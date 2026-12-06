@@ -9,7 +9,8 @@ differences for functions the autodiff engine cannot trace.
 
 import numpy as np
 
-from stochpylib import _autodiff
+from stochpylib import _autodiff, _config
+from stochpylib._config import _UNSET
 from stochpylib.advanced_mcmc._common import (
     _broadcast_init,
     _numeric_grad,
@@ -235,11 +236,12 @@ class MCMCSampler:
                 logps[i // self.thin] = state["logp"]
         return draws, logps, n_acc / n_total, self._chain_stats()
 
-    def sample(self, theta_init, random_state=None, n_jobs=None, backend="thread"):
+    def sample(self, theta_init, random_state=None, n_jobs=_UNSET, backend=_UNSET):
         """Run every chain and set ``chains_``/``log_probs_``/``acceptance_rates_``.
 
         ``n_jobs=None`` (default) runs chains one after another in-process --
-        byte-identical to the pre-V0.20.0 behavior. ``n_jobs=`` an int runs
+        byte-identical to the pre-V0.20.0 behavior; unset, it follows the global
+        performance options (``stochpylib.utils.options``). ``n_jobs=`` an int runs
         chains on separate workers (each on its own deep-copied sampler, so
         per-chain adaptation state never leaks across chains); the numeric
         chains themselves are identical either way since each chain already
@@ -249,8 +251,11 @@ class MCMCSampler:
         inits = _broadcast_init(theta_init, self.n_chains)
         dim = inits.shape[1]
         rngs = _spawn_rngs(rng, self.n_chains)
+        inherited = n_jobs is _UNSET
+        n_jobs = _config.resolve("n_jobs", n_jobs)
+        backend = _config.resolve("parallel_backend", backend)
 
-        if n_jobs is None:
+        if n_jobs is None or (inherited and self.n_chains == 1):
             results = [self._run_chain(inits[c], rngs[c], dim) for c in range(self.n_chains)]
         else:
             import copy

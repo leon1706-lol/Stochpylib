@@ -250,6 +250,50 @@ class TestNumbaBackend:
         assert abs(result - f(x)) < 1e-10
 
 
+class TestNumbaKernels:
+    def setup_method(self):
+        _require_or_skip("numba")
+        from stochpylib import _kernels
+
+        _kernels._CACHE.clear()
+
+    def test_jitted_kernels_match_the_pure_ones(self):
+        from stochpylib import _kernels, utils
+
+        e = np.random.default_rng(5).standard_normal(500)
+        a, b = np.array([0.07, 0.03]), np.array([0.8])
+        args = (e ** 2, 0.05, a, b, float(np.mean(e[:75] ** 2)))
+        with utils.options(jit="numba"):
+            jitted = _kernels.get("garch_variance")
+            out = jitted(*args)
+            ar = _kernels.lag_arrays({1: 0.5, 3: -0.2})
+            ma = _kernels.lag_arrays({1: 0.3})
+            arma = _kernels.get("arma_innovations")(e, 0.1, *ar, *ma)
+        assert jitted.jitted is not None
+        np.testing.assert_allclose(out, _kernels.PURE["garch_variance"](*args), rtol=1e-12)
+        np.testing.assert_allclose(arma, _kernels.PURE["arma_innovations"](e, 0.1, *ar, *ma), rtol=1e-12)
+
+    def test_garch_fit_and_arma_simulation_are_unchanged_by_jit(self):
+        from stochpylib import timeseries as ts, utils
+
+        y = np.random.default_rng(3).standard_normal(800)
+        base = ts.GARCH(1, 1).fit(y)
+        sim = ts.ARMA(1, 1).fit(y).simulate(100, random_state=2)
+        with utils.options(jit="numba"):
+            fast = ts.GARCH(1, 1).fit(y)
+            fast_sim = ts.ARMA(1, 1).fit(y).simulate(100, random_state=2)
+        np.testing.assert_allclose(fast.sigma2_, base.sigma2_, rtol=1e-9)
+        np.testing.assert_allclose(fast_sim, sim, rtol=1e-12)
+
+    def test_numba_facts_and_hardware_verify_check(self):
+        from stochpylib import cli_machine
+        from stochpylib.utils import _backends
+
+        facts = _backends.numba_facts()
+        assert facts["installed"] and not facts.get("error") and facts["version"]
+        assert cli_machine._check_numba()["status"] == "ok"
+
+
 class TestPandasBackend:
     def setup_method(self):
         _require_or_skip("pandas")

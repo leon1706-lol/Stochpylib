@@ -138,7 +138,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: pytest tests/library tests/docs tests/cli -v
+      - run: pytest tests/library tests/docs tests/cli tests/machine -v
       - run: python -m stochpylib.cli --test
 
   # Keeps development/stats.json (the source the README's live "tests" and "public names"

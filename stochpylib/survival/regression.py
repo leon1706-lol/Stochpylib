@@ -4,7 +4,8 @@ Aalen additive hazards and Fine-Gray subdistribution regression."""
 import warnings
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 from stochpylib.survival._base import _check_durations_events
 from stochpylib.survival.nonparametric import (

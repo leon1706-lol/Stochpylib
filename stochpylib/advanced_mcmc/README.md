@@ -104,6 +104,10 @@ State-of-the-art sampling algorithms, natively on numpy/scipy — no wrapper dep
 - **Gradients are native**: `LogDensity(gradient="auto"|"fd"|"autodiff")` differentiates numpy log-densities exactly (`gradient_method_`), and `MCMCSampler(hessian=...)` feeds the Riemannian samplers (`metric="diagonal_softabs"` is `O(dim)`).
 - **`GelmanRubin`/`PSRF`** accept one chain (split-chain), `raftery_lewis` accepts `(n, d)`, and `geweke` returns per-chain results.
 
+## New in V0.21.0
+
+- `sample(..., n_jobs=, backend=)` defaults from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md)); a single chain stays serial, several chains run in parallel and give identical draws for any worker count.
+
 ## Notes
 
 - Planar flows are hard to train tightly from scratch; use `n_restarts`, check `elbo_history_` and `converged_`, and prefer `NeutraHMC`, which only needs a usable reparameterisation.

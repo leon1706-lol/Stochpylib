@@ -3,13 +3,17 @@ updating, classical confidence intervals, resampling (bootstrap/jackknife), the
 delta method, and profile likelihood.
 """
 
+import functools
 import inspect
 import math
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
-from stochpylib import _autodiff
+from stochpylib import _autodiff, _config, _parallel
+from stochpylib._config import _UNSET
+from stochpylib._parallel import parallel_resample
 from stochpylib.statistics._common import (
     _as_1d, _chi2_ppf, _norm_cdf, _norm_ppf, _numeric_hessian, _numeric_jacobian, _rng,
 )
@@ -324,7 +328,26 @@ def confidence_interval(data, level=0.95, kind="mean", sigma=None, method=None):
     raise ValueError(f"unknown kind: {kind!r}")
 
 
-def bootstrap_ci(data, statistic, n_boot=2000, level=0.95, method="percentile", random_state=None):
+def _boot_chunk(arrays, statistic, n, size, rng):
+    idx = rng.integers(0, n, size=(size, n))
+    batched = [a[idx] for a in arrays]
+    try:
+        boot_stats = np.asarray(statistic(*batched), dtype=float)
+        if boot_stats.shape != (size,):
+            raise ValueError("statistic did not return a vectorized result")
+    except Exception:
+        boot_stats = np.empty(size)
+        for b in range(size):
+            boot_stats[b] = statistic(*[a[b] for a in batched])
+    return boot_stats
+
+
+def _jack_chunk(arrays, statistic, lo, hi):
+    return np.array([statistic(*[np.delete(a, i) for a in arrays]) for i in range(lo, hi)], dtype=float)
+
+
+def bootstrap_ci(data, statistic, n_boot=2000, level=0.95, method="percentile", random_state=None,
+                 n_jobs=_UNSET, parallel_backend=_UNSET):
     """Bootstrap confidence interval for an arbitrary statistic.
 
     ``data`` is a single array, or a tuple of same-length arrays resampled together
@@ -334,22 +357,22 @@ def bootstrap_ci(data, statistic, n_boot=2000, level=0.95, method="percentile", 
     (falling back transparently to a per-replicate Python loop otherwise).
     ``method``: ``"percentile"``, ``"basic"``, ``"normal"``, or ``"bca"``
     (bias-corrected and accelerated, using jackknife acceleration).
+
+    ``n_jobs``/``parallel_backend`` (default: the global performance options, which keep the
+    single-stream legacy path) split the resamples into fixed-size chunks on independent
+    streams; results do not depend on the worker count but differ from the single stream.
     """
     rng = _rng(random_state)
     arrays = [np.asarray(a, dtype=float) for a in data] if isinstance(data, tuple) else [np.asarray(data, dtype=float)]
     n = len(arrays[0])
     theta_hat = float(statistic(*arrays))
+    n_jobs = _config.resolve("n_jobs", n_jobs)
 
-    idx = rng.integers(0, n, size=(n_boot, n))
-    batched = [a[idx] for a in arrays]
-    try:
-        boot_stats = np.asarray(statistic(*batched), dtype=float)
-        if boot_stats.shape != (n_boot,):
-            raise ValueError("statistic did not return a vectorized result")
-    except Exception:
-        boot_stats = np.empty(n_boot)
-        for b in range(n_boot):
-            boot_stats[b] = statistic(*[a[b] for a in batched])
+    if n_jobs is None:
+        boot_stats = _boot_chunk(arrays, statistic, n, n_boot, rng)
+    else:
+        boot_stats = parallel_resample(functools.partial(_boot_chunk, arrays, statistic, n), n_boot, rng,
+                                       n_jobs=n_jobs, backend=parallel_backend)
 
     se = float(np.std(boot_stats, ddof=1))
     alpha2 = (1.0 - level) / 2.0
@@ -363,9 +386,13 @@ def bootstrap_ci(data, statistic, n_boot=2000, level=0.95, method="percentile", 
         z = float(_norm_ppf(1.0 - alpha2))
         lo, hi = theta_hat - z * se, theta_hat + z * se
     elif method == "bca":
-        jack_stats = np.array([
-            statistic(*[np.delete(a, i) for a in arrays]) for i in range(n)
-        ], dtype=float)
+        if n_jobs is None:
+            jack_stats = _jack_chunk(arrays, statistic, 0, n)
+        else:
+            bounds = [(lo_i, min(lo_i + 500, n)) for lo_i in range(0, n, 500)]
+            jack_stats = np.concatenate(_parallel.execute(
+                _jack_chunk, [(arrays, statistic, a, b) for a, b in bounds], n_jobs=n_jobs,
+                backend=_config.resolve("parallel_backend", parallel_backend)))
         jack_mean = np.mean(jack_stats)
         d = jack_mean - jack_stats
         denom = 6.0 * np.sum(d ** 2) ** 1.5

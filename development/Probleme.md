@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fleon1706-lol%2FStochpylib%2Fmain%2Fdevelopment%2Fstats.json&query=%24.tests_badge&label=tests&color=brightgreen&style=flat-square&labelColor=1A1A1A" alt="tests passing (live)">
   <img src="https://img.shields.io/badge/python-3.10%2B-FF8C00?style=flat-square&labelColor=1A1A1A&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/%F0%9F%93%84%20license-MIT-8B5CF6?style=flat-square&labelColor=1A1A1A" alt="License: MIT">
-  <img src="https://img.shields.io/badge/problems-201%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="201 problem entries">
+  <img src="https://img.shields.io/badge/problems-206%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="206 problem entries">
 </p>
 
 Bugs and infrastructure issues found while building `stochpylib`, how they were fixed
@@ -2433,5 +2433,65 @@ tolerances ≥ 3 SE).
 **Fix:** Draws are converted with a shared `_scalar` helper (`arrival_dist`, `service_dist`, per-station services).
 
 **Verification:** A simulation driven by `lambda g: dist.rvs(1, random_state=g)` runs and matches the closed-form M/M/1 waiting time.
+
+---
+
+### 202. `import stochpylib` and every `spl` command imported all 23 subpackages and scipy
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** The package `__init__` imported every subpackage eagerly, so `spl --version` and `spl cite` paid ~3.7 s and the optional `scipy.optimize`/`scipy.integrate` imports in 38 files ran at import time.
+
+**Fix:** Subpackages resolve lazily through a module `__getattr__`; `scipy.optimize`/`scipy.integrate` come from `stochpylib._lazy` proxies; `spl info` no longer builds an `EnvironmentCapture`.
+
+**Verification:** `import stochpylib` 3.70 s → 0.22 s and `spl --version` 3.62 s → 0.65 s; a subprocess test asserts that no subpackage and no scipy is loaded at import and that `from stochpylib import *` still binds all 23 names.
+
+---
+
+### 203. `spl info` really imported torch, jax and cupy just to print which are installed
+
+**Severity:** 3/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** `available_backends()` does a real `import` of each backend; on a machine with torch installed `spl info` spent seconds loading it, and loading CuPy could touch the GPU driver.
+
+**Fix:** `cmd_info` uses `_backends.is_installed` (`find_spec`) and the new `spl hardware show` reports versions through guarded facts functions.
+
+**Verification:** `tests/cli` and `tests/machine` pass; the subprocess import test shows no backend in `sys.modules`.
+
+---
+
+### 204. `GPUBackend` hard-coded float64 on every device path
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** `cupy.float64`/`torch.float64`/`dtype=float` were fixed in `asarray`, the normal draws and `simulate_gbm`, so float32 (half the memory, roughly double the throughput on consumer GPUs) was impossible.
+
+**Fix:** `GPUBackend(dtype=...)` and the global `dtype` option; draws are made in the dtype, estimates are always accumulated in float64.
+
+**Verification:** Fake-CuPy tests assert float32 output and CPU/device agreement; the real-GPU proof is `spl hardware verify` (see #205).
+
+---
+
+### 205. GPU paths are verified only through a numpy-backed fake CuPy
+
+**Severity:** 5/10 · **Status:** 🟡 `partial` (V0.21.0)
+
+**Problem:** The development PC has no CUDA device, so `device="cuda"`, the float32 kernels and the Blackwell (sm_120) NVRTC path have only run against a fake.
+
+**Fix:** `spl hardware verify` runs nine checks against the real device (kernel compile, f64/f32 agreement, pricing within 4 SE of Black-Scholes) and writes a report.
+
+**Verification:** Pending on the RTX 5080 workstation; the entry is closed with that report (arrival checklist in `todo.md`).
+
+---
+
+### 206. `spl migrate export` crashed on, or silently dropped, vault files whose path exceeds 260 characters on Windows
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** The generated vault notes have names of up to 230 characters; copied into `spl-transfer/repo/...` the destination passed 260 characters (`FileNotFoundError`), and a source over the limit failed `is_file()` and was skipped without a message.
+
+**Fix:** Every file operation of export, import, verify and zip handling goes through `long_path` (extended-length `\\?\` form on Windows), and the git bundle is written to a short temporary path first.
+
+**Verification:** A real export, clone, import and verify of this repository (2663 files, vault included) matches every sha256, and a regression test round-trips files whose paths exceed 260 characters.
 
 ---

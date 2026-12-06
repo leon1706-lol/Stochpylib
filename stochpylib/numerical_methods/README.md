@@ -99,6 +99,8 @@ names across six submodules:
 - **`FiniteElement`** supports 2-D P1/P2 with variable `p`, `q`, partial Dirichlet data, quadrature `l2_error` and `evaluate`; **`BoundaryElement`** solves Dirichlet/Neumann/mixed Laplace and Helmholtz problems and reorients clockwise input.
 - **`MatrixLogarithm`** returns the complex principal logarithm for negative eigenvalues (`allow_complex=True`); **`Schur`** deflates anywhere, uses exceptional shifts and reports `converged_`.
 
+- The SDE solvers return solution objects and are not wrapped by the parallel path decorator; use the `levy_processes` solvers (`Euler_Maruyama` etc.) for parallel/float32/GPU path generation.
+
 ## Notes
 
 - `FEniCS_Interface.to_fenics()` hands the actual mesh to a real dolfinx/dolfin install when present (never a runtime dependency; stub-tested); `.solve()` is the native, supported path.

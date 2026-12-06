@@ -6,9 +6,9 @@ and Heath-Jarrow-Morton.
 import math
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
-from stochpylib._parallel import parallelizable
+from stochpylib._parallel import parallel_paths, parallelizable
 from stochpylib.financial_stochastics._common import (
     _bs_price, _mc_result, _norm_cdf, _rng, _solve_tridiagonal,
 )
@@ -65,6 +65,7 @@ class VasicekModel:
     def yield_curve(self, maturities):
         return np.array([self.zero_rate(T) for T in maturities])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -139,6 +140,7 @@ class CIRProcess:
     def yield_curve(self, maturities):
         return np.array([self.zero_rate(T) for T in maturities])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None, scheme="exact"):
         rng = _rng(random_state)
         dt = T / N
@@ -271,6 +273,7 @@ class HullWhiteModel:
     def yield_curve(self, maturities):
         return np.array([self.zero_rate(T) for T in maturities])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -369,6 +372,7 @@ class HoLeeModel:
     def yield_curve(self, maturities):
         return np.array([self.zero_rate(T) for T in maturities])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -426,6 +430,7 @@ class G2ppModel:
     def yield_curve(self, maturities):
         return np.array([self.zero_rate(T) for T in maturities])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -486,6 +491,7 @@ class BlackKarasinski:
             raise ValueError("r0, kappa, theta, sigma must be positive")
         self.r0, self.kappa, self.theta, self.sigma = float(r0), float(kappa), float(theta), float(sigma)
 
+    @parallel_paths("n_paths")
     def simulate(self, T, N=252, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = T / N
@@ -579,6 +585,7 @@ class LMM:
     def discount_factors(self):
         return np.cumprod(1.0 / (1.0 + self.tau * self.forwards))
 
+    @parallel_paths("n_paths")
     def simulate(self, n_paths, substeps=4, random_state=None, scheme="pc"):
         """Spot-measure simulation over the tenor structure.
 
@@ -664,6 +671,7 @@ class HJM:
         x_grid = np.linspace(0.0, self.x_max, self.N + 1)
         return x_grid, np.array([self.forward_curve(x) for x in x_grid])
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dx = self.dx

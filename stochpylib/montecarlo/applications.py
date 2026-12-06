@@ -3,6 +3,8 @@
 import numpy as np
 from dataclasses import dataclass
 
+from stochpylib import _config
+from stochpylib._config import _UNSET
 from stochpylib._parallel import parallelizable
 from stochpylib._rng import as_generator as _rng
 from stochpylib.montecarlo._result import MCResult
@@ -47,11 +49,23 @@ class MonteCarloIntegration:
 
 
 @parallelizable("n")
-def pi_estimation(n=1_000_000, random_state=None):
-    """Estimate pi by sampling the unit square and counting quarter-circle hits."""
+def pi_estimation(n=1_000_000, random_state=None, dtype=_UNSET, backend=_UNSET):
+    """Estimate pi by sampling the unit square and counting quarter-circle hits.
+
+    ``dtype``/``backend`` default to the performance options (float64, numpy): float32 draws
+    halve memory, a GPU backend generates and counts on the device; the hit count and the
+    estimate are always accumulated exactly."""
     rng = _rng(random_state)
-    pts = rng.uniform(size=(n, 2))
-    hits = np.sum(pts[:, 0] ** 2 + pts[:, 1] ** 2 <= 1.0)
+    dt = _config.np_dtype(dtype)
+    gb = _config.resolve_backend(backend)
+    if gb is not None:
+        from stochpylib.utils.performance import GPUBackend
+        gb = gb if isinstance(gb, GPUBackend) else GPUBackend(gb)
+        pts = gb.uniform((n, 2), random_state=rng)
+        hits = int((pts[:, 0] ** 2 + pts[:, 1] ** 2 <= 1.0).sum())
+    else:
+        pts = rng.uniform(size=(n, 2)) if dt == np.float64 else rng.random((n, 2), dtype=dt)
+        hits = np.sum(pts[:, 0] ** 2 + pts[:, 1] ** 2 <= 1.0)
     p_hat = hits / n
     se = float(np.sqrt(p_hat * (1 - p_hat) / n))
     return MCResult(estimate=4.0 * p_hat, std_error=4.0 * se, n_samples=n,
@@ -60,15 +74,19 @@ def pi_estimation(n=1_000_000, random_state=None):
 
 @parallelizable("n", even=True)
 def option_pricing_mc(S=100.0, K=100.0, T=1.0, r=0.05, sigma=0.2, n=100_000,
-                      kind="call", antithetic=True, random_state=None, backend=None):
+                      kind="call", antithetic=True, random_state=None, backend=_UNSET, dtype=_UNSET):
     """European option price under GBM via Monte Carlo (antithetic by default).
 
-    ``backend=None`` (default): unchanged numpy formula. ``backend=`` a device
-    name or :class:`~stochpylib.utils.GPUBackend` moves the exp/arithmetic
-    (not the random draw itself) to that device.
+    ``backend`` unset follows the performance options (numpy by default). Passing
+    ``backend=None`` forces the numpy formula; a device name or
+    :class:`~stochpylib.utils.GPUBackend` moves the exp/arithmetic to that device (the draws
+    still come from numpy's ``Generator`` unless the backend uses its native RNG). ``dtype``
+    float32 halves memory; the payoff mean/SE are always accumulated in float64.
     """
     if kind not in ("call", "put"):
         raise ValueError("kind must be 'call' or 'put'")
+    backend = _config.resolve_backend(backend)
+    dt = _config.np_dtype(dtype)
     gb = None
     if backend is not None:
         from stochpylib.utils.performance import GPUBackend
@@ -77,7 +95,7 @@ def option_pricing_mc(S=100.0, K=100.0, T=1.0, r=0.05, sigma=0.2, n=100_000,
         av = AntitheticVariates(n_simulations=n, random_state=random_state)
         m = n // 2
         if gb is None:
-            z = av.rng.standard_normal(m)
+            z = av.rng.standard_normal(m, dtype=dt)
             up = S * np.exp((r - sigma**2 / 2) * T + sigma * np.sqrt(T) * z)
             down = S * np.exp((r - sigma**2 / 2) * T - sigma * np.sqrt(T) * z)
         else:
@@ -89,13 +107,13 @@ def option_pricing_mc(S=100.0, K=100.0, T=1.0, r=0.05, sigma=0.2, n=100_000,
         else:
             payoffs = 0.5 * (np.maximum(K - up, 0) + np.maximum(K - down, 0))
         disc = np.exp(-r * T)
-        est = disc * float(payoffs.mean())
-        se = disc * float(payoffs.std(ddof=1) / np.sqrt(m))
+        est = disc * float(payoffs.mean(dtype=np.float64))
+        se = disc * float(np.std(payoffs, ddof=1, dtype=np.float64) / np.sqrt(m))
         return MCResult(estimate=est, std_error=se, n_samples=n,
                         method=f"mc-{kind}-antithetic")
     rng = _rng(random_state)
     if gb is None:
-        z = rng.standard_normal(n)
+        z = rng.standard_normal(n, dtype=dt)
         terminal = S * np.exp((r - sigma**2 / 2) * T + sigma * np.sqrt(T) * z)
     else:
         z = gb.standard_normal((n,), random_state=rng)
@@ -105,8 +123,8 @@ def option_pricing_mc(S=100.0, K=100.0, T=1.0, r=0.05, sigma=0.2, n=100_000,
     else:
         payoffs = np.maximum(K - terminal, 0)
     disc = np.exp(-r * T)
-    return MCResult(estimate=disc * float(payoffs.mean()),
-                    std_error=disc * float(payoffs.std(ddof=1) / np.sqrt(n)),
+    return MCResult(estimate=disc * float(payoffs.mean(dtype=np.float64)),
+                    std_error=disc * float(np.std(payoffs, ddof=1, dtype=np.float64) / np.sqrt(n)),
                     n_samples=n, method=f"mc-{kind}")
 
 

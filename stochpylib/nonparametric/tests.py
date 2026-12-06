@@ -6,12 +6,14 @@ Every class subclasses :class:`~stochpylib.nonparametric._base.NonparametricTest
 and returns a shared :class:`stochpylib.statistics.TestResult`.
 """
 
+import functools
 import itertools
 import math
 
 import numpy as np
 from scipy import special
 
+from stochpylib._parallel import parallel_resample
 from stochpylib._rng import as_generator as _rng
 from stochpylib.nonparametric._base import NonparametricTest
 from stochpylib.nonparametric._common import (
@@ -24,6 +26,30 @@ __all__ = ["PermutationTest", "BootstrapTest", "MoodTest", "KruskalWallis",
            "AndersenDarling", "CramerVonMises"]
 
 _EXACT_LIMIT = 20000
+
+
+def _perm_independent(fn, pooled, n1, size, rng):
+    n = len(pooled)
+    null = np.empty(size)
+    for b in range(size):
+        mask = np.zeros(n, dtype=bool)
+        mask[rng.permutation(n)[:n1]] = True
+        null[b] = fn(pooled[mask], pooled[~mask])
+    return null
+
+
+def _perm_pairings(fn, x, y, size, rng):
+    null = np.empty(size)
+    for b in range(size):
+        null[b] = fn(x, rng.permutation(y))
+    return null
+
+
+def _perm_signs(fn, d, size, rng):
+    null = np.empty(size)
+    for b in range(size):
+        null[b] = fn(d * rng.choice([-1.0, 1.0], size=len(d)))
+    return null
 
 
 class PermutationTest(NonparametricTest):
@@ -105,12 +131,7 @@ class PermutationTest(NonparametricTest):
                     null[i] = fn(pooled[mask], pooled[~mask])
                 exact = True
             else:
-                null = np.empty(B)
-                for b in range(B):
-                    perm = rng.permutation(n)
-                    mask = np.zeros(n, dtype=bool)
-                    mask[perm[:n1]] = True
-                    null[b] = fn(pooled[mask], pooled[~mask])
+                null = parallel_resample(functools.partial(_perm_independent, fn, pooled, n1), B, rng)
                 exact = False
 
         elif self.permutation_type == "pairings":
@@ -123,9 +144,7 @@ class PermutationTest(NonparametricTest):
                 null = np.array([fn(x, y[list(p)]) for p in perms])
                 exact = True
             else:
-                null = np.empty(B)
-                for b in range(B):
-                    null[b] = fn(x, rng.permutation(y))
+                null = parallel_resample(functools.partial(_perm_pairings, fn, x, y), B, rng)
                 exact = False
 
         elif self.permutation_type == "samples":
@@ -142,10 +161,7 @@ class PermutationTest(NonparametricTest):
                                   for bits in itertools.product([1, -1], repeat=n)])
                 exact = True
             else:
-                null = np.empty(B)
-                for b in range(B):
-                    signs = rng.choice([-1.0, 1.0], size=n)
-                    null[b] = fn(d * signs)
+                null = parallel_resample(functools.partial(_perm_signs, fn, d), B, rng)
                 exact = False
         else:
             raise ValueError("permutation_type must be 'independent', "

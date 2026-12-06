@@ -16,8 +16,9 @@ DCC. Innovation distribution is Gaussian throughout (QMLE).
 import warnings
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
+from stochpylib import _kernels
 from stochpylib.timeseries._result import ForecastResult
 from stochpylib.timeseries._utils import as_1d, frac_diff_weights
 from stochpylib._rng import as_generator as _rng
@@ -28,6 +29,11 @@ def _garch_recursion(e, omega, alpha, beta):
     T = len(e)
     m = max(len(alpha), len(beta))
     backcast = float(np.mean(e[: min(T, 75)] ** 2)) if T else 0.0
+    kernel = _kernels.get("garch_variance")
+    if kernel is not None:
+        return kernel(np.ascontiguousarray(e, dtype=float) ** 2, float(omega),
+                      np.atleast_1d(np.asarray(alpha, dtype=float)),
+                      np.atleast_1d(np.asarray(beta, dtype=float)), backcast)
     # plain scalar loops beat tiny-array dot products here (numpy call overhead)
     e2_list = (e**2).tolist()
     s2 = [backcast] * T
@@ -49,6 +55,11 @@ _LEVERAGE_MAXFEV_ALT = 1800
 def _egarch_recursion(e, omega, alpha, gamma, beta):
     """log sigma2_t = w + a(|z|-E|z|) + g z + b log sigma2_{t-1}; z = e/sigma."""
     T = len(e)
+    kernel = _kernels.get("egarch_variance")
+    if kernel is not None:
+        ln0 = float(np.log(np.var(e[: min(T, 75)]) if T else 1.0))
+        return kernel(np.ascontiguousarray(e, dtype=float), float(omega), float(alpha),
+                      float(gamma), float(beta), ln0)
     Ez = np.sqrt(2 / np.pi)
     lns2 = np.full(T, np.log(np.var(e[: min(T, 75)]) if T else 1.0))
     z = np.zeros(T)

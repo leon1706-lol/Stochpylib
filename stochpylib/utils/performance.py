@@ -18,7 +18,7 @@ import warnings
 
 import numpy as np
 
-from stochpylib import _parallel
+from stochpylib import _config, _parallel
 from stochpylib.utils import _backends
 
 __all__ = ["Benchmark", "GPUBackend", "JIT_compile", "MemoryPool", "ParallelSimulation",
@@ -222,8 +222,10 @@ class GPUBackend:
     uses the device's own RNG instead (faster, not cross-backend reproducible).
     """
 
-    def __init__(self, device="auto", torch_device=None, native_rng=False):
+    def __init__(self, device="auto", torch_device=None, native_rng=False, dtype=None):
         self.native_rng = native_rng
+        self.dtype = _config.np_dtype(_config._UNSET if dtype is None else dtype).name
+        self._np_dtype = np.dtype(self.dtype)
         self._torch_device = torch_device or "cpu"
         self.name = self._resolve(device)
         self.is_gpu = self.name in ("cupy",) or (
@@ -248,15 +250,15 @@ class GPUBackend:
     @_jax_scoped
     def asarray(self, x):
         if self.name == "numpy":
-            return np.asarray(x, dtype=float)
+            return np.asarray(x, dtype=self._np_dtype)
         if self.name == "cupy":
             cupy = _backends.import_backend("cupy")
-            return cupy.asarray(x, dtype=cupy.float64)
+            return cupy.asarray(x, dtype=self._np_dtype)
         if self.name == "torch":
             torch = _backends.import_backend("torch")
-            return torch.as_tensor(np.asarray(x, dtype=float), device=self._torch_device)
+            return torch.as_tensor(np.asarray(x, dtype=self._np_dtype), device=self._torch_device)
         if self.name == "jax":
-            return _backends.jax_numpy().asarray(np.asarray(x, dtype=float))
+            return _backends.jax_numpy().asarray(np.asarray(x, dtype=self._np_dtype))
         raise ValueError(f"unknown device {self.name!r}")
 
     def to_numpy(self, x):
@@ -328,27 +330,52 @@ class GPUBackend:
     def matmul(self, a, b):
         return self._xp().matmul(a, b)
 
+    def _device_seed(self, random_state):
+        """A reproducible integer seed for a device RNG, drawn from ``random_state``."""
+        from stochpylib import _rng
+        return int(_rng.as_generator(random_state).integers(0, 2**63 - 1))
+
     @_jax_scoped
     def standard_normal(self, shape, random_state=None):
         if self.native_rng and self.name != "numpy":
+            seed = self._device_seed(random_state)
             if self.name == "torch":
                 torch = _backends.import_backend("torch")
                 gen = torch.Generator(device=self._torch_device)
-                if random_state is not None:
-                    gen.manual_seed(int(random_state))
+                gen.manual_seed(seed)
                 return torch.randn(*shape, generator=gen, device=self._torch_device,
-                                   dtype=torch.float64)
+                                   dtype=getattr(torch, self.dtype))
             if self.name == "jax":
-                key = _backends.jax_key(random_state)
                 jax = _backends.jax_module()
-                return jax.random.normal(key, shape)
+                return jax.random.normal(_backends.jax_key(seed), shape,
+                                         dtype=_backends.jax_numpy().dtype(self.dtype))
             if self.name == "cupy":
                 cupy = _backends.import_backend("cupy")
-                rng = cupy.random.default_rng(random_state)
-                return rng.standard_normal(shape)
+                return cupy.random.default_rng(seed).standard_normal(shape, dtype=self._np_dtype)
         from stochpylib import _rng
-        z = _rng.as_generator(random_state).standard_normal(shape)
+        z = _rng.as_generator(random_state).standard_normal(shape, dtype=self._np_dtype)
         return self.asarray(z)
+
+    @_jax_scoped
+    def uniform(self, shape, random_state=None):
+        """Uniform ``[0, 1)`` draws, same device/dtype/seeding rules as :meth:`standard_normal`."""
+        if self.native_rng and self.name != "numpy":
+            seed = self._device_seed(random_state)
+            if self.name == "torch":
+                torch = _backends.import_backend("torch")
+                gen = torch.Generator(device=self._torch_device)
+                gen.manual_seed(seed)
+                return torch.rand(*shape, generator=gen, device=self._torch_device,
+                                  dtype=getattr(torch, self.dtype))
+            if self.name == "jax":
+                jax = _backends.jax_module()
+                return jax.random.uniform(_backends.jax_key(seed), shape,
+                                          dtype=_backends.jax_numpy().dtype(self.dtype))
+            if self.name == "cupy":
+                cupy = _backends.import_backend("cupy")
+                return cupy.random.default_rng(seed).random(shape, dtype=self._np_dtype)
+        from stochpylib import _rng
+        return self.asarray(_rng.as_generator(random_state).random(shape, dtype=self._np_dtype))
 
     @_jax_scoped
     def simulate_gbm(self, S0, mu, sigma, T, n_steps, n_paths, random_state=None):
@@ -366,7 +393,7 @@ class GPUBackend:
         log_paths = self._xp().concatenate([zeros, cum], axis=1) if self.name != "torch" \
             else self._xp().cat([zeros, cum], dim=1)
         paths = float(S0) * self.exp(log_paths)
-        return np.asarray(self.to_numpy(paths), dtype=float)
+        return np.asarray(self.to_numpy(paths), dtype=self._np_dtype)
 
     def mc_estimate(self, values):
         from stochpylib.montecarlo import MCResult

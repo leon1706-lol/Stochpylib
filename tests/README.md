@@ -62,6 +62,12 @@ ship inside the wheel — `development/Probleme.md` [3]).
   progress, the Probleme badge, a CHANGELOG phase per version, a README per folder, the CI
   Python matrix vs the classifiers, every CI job gating the stats badge, no deferral language in
   "Known limitations") is recomputed from reality; a drifted doc fails the suite.
+- `tests/machine/tests.py` — `spl hardware`/`bench`/`migrate` and the dev scripts: injected
+  CPU/RAM/GPU probes and a numpy-backed fake CuPy (no GPU needed), a real throw-away git
+  checkout with a fake home for the migrate round trip, static and (on Windows) PowerShell
+  parse checks for `new_pc_setup.ps1`, and `run_tests.py`'s sharding and junit parsing.
+- `tests/conftest.py` — keeps the saved performance profile and `~/.stochpylib` out of every
+  test and resets the process-wide options around each one.
 - `tests/cli/tests.py` — the `spl` CLI suite: PyPI awareness (`--version`,
   `--list`), `spl update` (validation, dry-run, prompts, editable refusal),
   `spl info`/`show`/`demo`/`cite` — all with **mocked PyPI responses and mocked
@@ -73,8 +79,11 @@ Run everything from the repo root:
 pytest tests/ -v
 ```
 
+On a machine with spare cores and RAM (`spl hardware show` tells), shard the suite instead:
+`python development/scripts/run_tests.py --workers auto` runs one pytest process per test folder.
+
 The package also ships an embedded smoke suite runnable from any pip install:
-`spl --test` (297 checks), which includes the per-module conformance and
+`spl --test` (302 checks), which includes the per-module conformance and
 cross-module spot checks. The live pass count lives only in the root README
 badge — deliberately no second copy here to go stale.
 

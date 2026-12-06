@@ -8,6 +8,7 @@ library's validated Chambers-Mallows-Stuck machinery in
 
 import numpy as np
 from stochpylib._rng import as_generator as _rng
+from stochpylib._parallel import parallel_paths
 
 __all__ = [
     "LevyProcess", "StableProcess", "AlphaStableDistribution",
@@ -45,6 +46,7 @@ class LevyProcess:
                 inc += float(np.sum(self.jump_sampler(n, rng)))
         return inc
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_steps, n_paths=1, random_state=None):
         """Paths on ``[0, T]``; returns array of shape ``(n_paths, n_steps+1)``."""
         rng = _rng(random_state)
@@ -179,6 +181,7 @@ class SubordinatedProcess:
         xs = np.array([self._base_increment(t, rng) for t in taus])
         return np.cumsum(xs)
 
+    @parallel_paths("n_paths")
     def simulate(self, T, n_steps, n_paths=1, random_state=None):
         rng = _rng(random_state)
         dt = float(T) / n_steps

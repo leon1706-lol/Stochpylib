@@ -8,7 +8,7 @@ delegates straight to ``advanced_mcmc.MeanFieldVI``/``ADVI`` rather than duplica
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib.bayesian._common import _as_log_density, _cholesky_psd, _rng
 from stochpylib.bayesian._result import PosteriorApproximation

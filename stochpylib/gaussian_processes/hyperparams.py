@@ -10,7 +10,7 @@ length scale as per-dimension.
 """
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib.gaussian_processes._utils import _as_2d
 

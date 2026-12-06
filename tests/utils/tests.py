@@ -1473,3 +1473,451 @@ def test_backend_maps_resolve_subclasses_and_report_unmapped_names():
     assert _backends._mapped_name(dist_mod.Rayleigh(1.0), _backends._TORCH_DIST_MAP) is None
     assert {"Chi2", "F", "Weibull", "Gumbel", "Pareto", "Kumaraswamy", "VonMises",
             "NegBinomial", "Dirichlet", "MultivariateNormal"} <= set(_backends._TORCH_DIST_MAP)
+
+
+class TestPerformanceOptions:
+    """stochpylib._config / utils.options: defaults, precedence, validation, profile opt-in."""
+
+    def test_defaults_are_legacy_and_record_nothing(self):
+        from stochpylib import _config
+
+        assert _config.current().is_default()
+        assert _config.compute_record() is None
+        assert _config.current().np_dtype == np.float64
+
+    def test_context_restores_even_on_error(self):
+        from stochpylib import utils
+
+        with pytest.raises(RuntimeError):
+            with utils.options(n_jobs=2):
+                assert utils.get_options().n_jobs == 2
+                with utils.options(dtype="float32"):
+                    opts = utils.get_options()
+                    assert opts.n_jobs == 2 and opts.dtype == "float32"
+                raise RuntimeError("boom")
+        assert utils.get_options().is_default()
+
+    def test_set_and_reset_options(self):
+        from stochpylib import utils
+
+        utils.set_options(n_jobs=3)
+        utils.set_options(dtype="float32")
+        assert utils.get_options().n_jobs == 3 and utils.get_options().dtype == "float32"
+        with utils.options(n_jobs=1):
+            assert utils.get_options().n_jobs == 1
+        utils.reset_options()
+        assert utils.get_options().is_default()
+
+    @pytest.mark.parametrize("kwargs", [
+        {"n_jobs": 0}, {"n_jobs": -2}, {"n_jobs": 1.5}, {"n_jobs": True},
+        {"parallel_backend": "gpu"}, {"device": "tpu"}, {"dtype": "float16"},
+        {"jit": "yes"}, {"chunk_size": 0}, {"blas_threads": 0}, {"bogus": 1},
+    ])
+    def test_invalid_options_raise_one_line_errors(self, kwargs):
+        from stochpylib import utils
+
+        with pytest.raises(ValueError):
+            utils.set_options(**kwargs)
+
+    def test_dtype_spellings_normalise(self):
+        from stochpylib import utils
+
+        with utils.options(dtype=np.float32) as a, utils.options(dtype="float32") as b:
+            assert a.dtype == b.dtype == "float32"
+
+    @pytest.mark.parametrize("preset", ["exact", "fast", "gpu", "server", "workstation"])
+    def test_presets_are_valid(self, preset):
+        from stochpylib import utils
+
+        with utils.options(preset=preset) as opts:
+            assert opts.is_default() == (preset == "exact")
+
+    def test_unknown_preset(self):
+        from stochpylib import utils
+
+        with pytest.raises(ValueError, match="unknown preset"):
+            utils.options(preset="turbo").__enter__()
+
+    def test_explicit_argument_beats_context(self):
+        from stochpylib import _config, montecarlo
+
+        with _config.options(n_jobs=3):
+            res = montecarlo.pi_estimation(30_000, random_state=1, n_jobs=None)
+        assert "n_chunks" not in res.extras
+        assert _config.resolve("n_jobs", None) is None
+
+    def test_profile_is_ignored_unless_opted_in(self, tmp_path, monkeypatch):
+        from stochpylib import _config, utils
+
+        path = tmp_path / "profile.json"
+        monkeypatch.setenv("STOCHPYLIB_PROFILE_FILE", str(path))
+        _config.write_profile({"n_jobs": 2, "parallel_backend": "thread"})
+        _config._forget()
+        assert utils.get_options().is_default()
+        monkeypatch.setenv("STOCHPYLIB_PROFILE", "1")
+        _config._forget()
+        opts = utils.get_options()
+        assert opts.n_jobs == 2 and opts.source == f"profile:{path}"
+
+    def test_use_profile_requires_a_file_and_names_a_broken_one(self, tmp_path, monkeypatch):
+        from stochpylib import _config, utils
+
+        path = tmp_path / "p.json"
+        with pytest.raises(ValueError, match="no profile"):
+            utils.use_profile(path)
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(ValueError, match="p.json"):
+            utils.use_profile(path)
+        path.write_text('{"n_jobs": 0}', encoding="utf-8")
+        with pytest.raises(ValueError, match="p.json"):
+            _config.read_profile(path)
+        path.write_text("[1, 2]", encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON object"):
+            _config.read_profile(path)
+
+    def test_profile_round_trip_keeps_only_non_default_fields(self, tmp_path):
+        import json
+
+        from stochpylib import _config
+
+        path = tmp_path / "profile.json"
+        _config.write_profile({"n_jobs": -1, "dtype": "float64"}, path)
+        assert json.loads(path.read_text()) == {"n_jobs": -1}
+        assert _config.clear_profile(path) and not _config.clear_profile(path)
+
+    def test_compute_record_lists_only_non_default_fields(self):
+        from stochpylib import _config, utils
+
+        with utils.options(n_jobs=4, dtype="float32"):
+            rec = _config.compute_record()
+        assert rec == {"n_jobs": 4, "dtype": "float32", "source": "context"}
+
+    def test_threads_inherit_the_callers_options(self):
+        from stochpylib import _config, _parallel
+
+        with _config.options(n_jobs=5):
+            out = _parallel.execute(lambda i: _config.current().n_jobs, [(0,), (1,), (2,)],
+                                    n_jobs=3, backend="thread")
+        assert out == [5, 5, 5]
+
+    def test_process_workers_inherit_the_callers_options(self):
+        from stochpylib import _config, _parallel
+        from tests.utils import _workers
+
+        with _config.options(n_jobs=5, dtype="float32"):
+            out = _parallel.execute(_workers.current_options, [(0,), (1,)], n_jobs=2, backend="process")
+        assert out == [(5, "float32"), (5, "float32")]
+
+    def test_unset_sentinel_survives_pickling(self):
+        import pickle
+
+        from stochpylib._config import _UNSET
+
+        assert pickle.loads(pickle.dumps(_UNSET)) is _UNSET
+
+    def test_blas_env_is_restored_and_untouched_by_default(self, monkeypatch):
+        import os
+
+        from stochpylib import _config, _parallel
+
+        monkeypatch.setenv("OMP_NUM_THREADS", "7")
+        monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+        with _parallel._blas_env(4):
+            assert os.environ["OMP_NUM_THREADS"] == "7"
+        with _config.options(blas_threads=2):
+            with _parallel._blas_env(4):
+                assert os.environ["OMP_NUM_THREADS"] == "2" and os.environ["OPENBLAS_NUM_THREADS"] == "2"
+        assert os.environ["OMP_NUM_THREADS"] == "7" and "OPENBLAS_NUM_THREADS" not in os.environ
+        with _config.options(n_jobs=2):
+            with _parallel._blas_env(2):
+                assert int(os.environ["MKL_NUM_THREADS"]) >= 1
+        assert "MKL_NUM_THREADS" not in os.environ or os.environ["MKL_NUM_THREADS"] != "0"
+
+    def test_options_driven_parallelism_matches_explicit_arguments(self):
+        from stochpylib import montecarlo, utils
+
+        explicit = montecarlo.pi_estimation(60_000, random_state=9, n_jobs=2, parallel_backend="thread")
+        with utils.options(n_jobs=2, parallel_backend="thread"):
+            implicit = montecarlo.pi_estimation(60_000, random_state=9)
+        assert implicit.estimate == explicit.estimate
+        assert implicit.extras["compute"]["n_jobs"] == 2 and "compute" not in explicit.extras
+
+    def test_chunk_size_option_changes_chunking_not_worker_invariance(self):
+        from stochpylib import montecarlo, utils
+
+        with utils.options(chunk_size=10_000):
+            a = montecarlo.pi_estimation(50_000, random_state=2, n_jobs=1)
+            b = montecarlo.pi_estimation(50_000, random_state=2, n_jobs=3, parallel_backend="thread")
+        assert a.extras["n_chunks"] == 5 and a.estimate == b.estimate
+
+    def test_nested_calls_do_not_fan_out_again(self):
+        from stochpylib import financial_stochastics as fs, utils
+
+        with utils.options(n_jobs=2, parallel_backend="thread", chunk_size=2_000):
+            res = fs.MonteCarloOptionPricing(100, 100, 1, 0.05, 0.2).price(n_paths=8_000, random_state=1)
+        assert res.extras["n_chunks"] == 4
+
+    def test_mcmc_chains_follow_the_options_and_stay_identical(self):
+        from stochpylib import advanced_mcmc as am, utils
+
+        def lp(t):
+            return float(-0.5 * np.sum(np.asarray(t) ** 2))
+
+        base = am.MetropolisHastings(lp, n_samples=200, n_warmup=100, n_chains=3).sample(np.zeros(2), random_state=4)
+        with utils.options(n_jobs=2, parallel_backend="thread"):
+            par = am.MetropolisHastings(lp, n_samples=200, n_warmup=100, n_chains=3).sample(np.zeros(2), random_state=4)
+        np.testing.assert_array_equal(base.chains_, par.chains_)
+
+
+class TestParallelPathsDecorator:
+    def test_tuple_outputs_and_worker_invariance(self):
+        from stochpylib import _config
+        from stochpylib._parallel import parallel_paths
+
+        @parallel_paths("n", default_chunk=3)
+        def sim(n, random_state=None):
+            rng = np.random.default_rng(random_state)
+            return rng.standard_normal((n, 2)), rng.standard_normal((n, 4))
+
+        with _config.options(n_jobs=1):
+            a = sim(8, random_state=5)
+        with _config.options(n_jobs=3, parallel_backend="thread"):
+            b = sim(8, random_state=5)
+        assert a[0].shape == (8, 2) and a[1].shape == (8, 4)
+        np.testing.assert_array_equal(a[0], b[0])
+        np.testing.assert_array_equal(a[1], b[1])
+        legacy = sim(8, random_state=5)
+        assert legacy[0].shape == (8, 2)
+
+    def test_parallel_resample_chunks_are_worker_invariant(self):
+        from stochpylib import _parallel
+
+        def chunk(size, rng):
+            return rng.standard_normal(size)
+
+        a = _parallel.parallel_resample(chunk, 2_500, 3, n_jobs=1, backend="serial")
+        b = _parallel.parallel_resample(chunk, 2_500, 3, n_jobs=3, backend="thread")
+        np.testing.assert_array_equal(a, b)
+        assert _parallel.parallel_resample(chunk, 100, 3, n_jobs=None).shape == (100,)
+
+
+class TestJitKernels:
+    """The numba kernels in pure mode against the original loops; fakes stand in for numba."""
+
+    @staticmethod
+    def _series(n=400):
+        return np.random.default_rng(12).standard_normal(n)
+
+    def test_garch_and_egarch_kernels_match_the_legacy_filters(self):
+        from stochpylib import _kernels
+        from stochpylib.timeseries import volatility_models as vm
+
+        e = self._series()
+        alpha, beta = np.array([0.07, 0.03]), np.array([0.8])
+        legacy = vm._garch_recursion(e, 0.05, alpha, beta)
+        backcast = float(np.mean(e[:75] ** 2))
+        np.testing.assert_allclose(_kernels.garch_variance(e ** 2, 0.05, alpha, beta, backcast), legacy, rtol=1e-14)
+        legacy_e = vm._egarch_recursion(e, -0.1, 0.1, -0.05, 0.9)
+        ln0 = float(np.log(np.var(e[:75])))
+        np.testing.assert_allclose(_kernels.egarch_variance(e, -0.1, 0.1, -0.05, 0.9, ln0), legacy_e, rtol=1e-12)
+
+    def test_arma_kernels_match_the_legacy_loops(self):
+        from stochpylib import _kernels
+        from stochpylib.timeseries import linear_models as lm
+
+        y = self._series()
+        ar, ma = {1: 0.5, 3: -0.2}, {1: 0.3}
+        legacy = lm._innovations(y, 0.1, ar, ma)
+        np.testing.assert_allclose(_kernels.arma_innovations(y, 0.1, *_kernels.lag_arrays(ar),
+                                                              *_kernels.lag_arrays(ma)), legacy, rtol=1e-14)
+        sim = _kernels.arma_simulate(y, 0.1, *_kernels.lag_arrays(ar), *_kernels.lag_arrays(ma))
+        resid = lm._innovations(sim, 0.1, ar, ma)
+        np.testing.assert_allclose(resid, y, atol=1e-10)
+
+    def test_get_is_none_when_off_or_when_auto_has_no_numba(self, monkeypatch):
+        from stochpylib import _kernels, utils
+
+        assert _kernels.get("garch_variance") is None
+        monkeypatch.setitem(sys.modules, "numba", None)
+        _kernels._CACHE.clear()
+        with utils.options(jit="auto"):
+            assert _kernels.get("garch_variance") is None
+        with utils.options(jit="numba"):
+            with pytest.raises(ImportError, match="numba"):
+                _kernels.get("garch_variance")
+        _kernels._CACHE.clear()
+
+    def test_kernels_run_through_a_fake_numba_and_fit_matches(self, monkeypatch):
+        import types
+
+        from stochpylib import _kernels, timeseries, utils
+
+        fake = types.ModuleType("numba")
+        fake.njit = lambda **options: (lambda fn: fn)
+        monkeypatch.setitem(sys.modules, "numba", fake)
+        monkeypatch.setattr("stochpylib.utils._backends.is_installed", lambda name: True)
+        _kernels._CACHE.clear()
+        y = self._series(600)
+        base = timeseries.GARCH(1, 1).fit(y)
+        with utils.options(jit="numba"):
+            jit = timeseries.GARCH(1, 1).fit(y)
+            arma = timeseries.ARMA(1, 1).fit(y).simulate(50, random_state=1)
+        np.testing.assert_allclose(jit.sigma2_, base.sigma2_, rtol=1e-9)
+        np.testing.assert_allclose(arma, timeseries.ARMA(1, 1).fit(y).simulate(50, random_state=1), rtol=1e-12)
+        _kernels._CACHE.clear()
+
+    def test_failed_compilation_warns_once_then_uses_the_pure_kernel(self, monkeypatch):
+        import types
+
+        from stochpylib import _kernels, utils
+
+        fake = types.ModuleType("numba")
+
+        def njit(**options):
+            def deco(fn):
+                def broken(*a):
+                    raise TypeError("typing failed")
+                return broken
+            return deco
+
+        fake.njit = njit
+        monkeypatch.setitem(sys.modules, "numba", fake)
+        monkeypatch.setattr("stochpylib.utils._backends.is_installed", lambda name: True)
+        _kernels._CACHE.clear()
+        e2 = self._series() ** 2
+        with utils.options(jit="auto"):
+            kernel = _kernels.get("garch_variance")
+            with pytest.warns(RuntimeWarning, match="pure-Python"):
+                out = kernel(e2, 0.05, np.array([0.1]), np.array([0.8]), 1.0)
+            assert out.shape == e2.shape and kernel.jitted is None
+        _kernels._CACHE.clear()
+        with utils.options(jit="numba"):
+            with pytest.raises(TypeError):
+                _kernels.get("garch_variance")(e2, 0.05, np.array([0.1]), np.array([0.8]), 1.0)
+        _kernels._CACHE.clear()
+
+
+class TestFloat32AndDevice:
+    """float32 paths and the options-driven CuPy device, through a numpy-backed fake ``cupy``."""
+
+    @staticmethod
+    def _fake_cupy(monkeypatch):
+        import types
+
+        class Arr(np.ndarray):
+            def get(self):
+                return np.asarray(self)
+
+        def wrap(fn):
+            return lambda *a, **k: np.asarray(fn(*a, **k)).view(Arr)
+
+        class Gen:
+            def __init__(self, seed):
+                self._g = np.random.default_rng(seed)
+
+            def standard_normal(self, shape, dtype=np.float64):
+                return self._g.standard_normal(shape, dtype=dtype).view(Arr)
+
+            def random(self, shape, dtype=np.float64):
+                return self._g.random(shape, dtype=dtype).view(Arr)
+
+        fake = types.ModuleType("cupy")
+        fake.float64, fake.float32 = np.float64, np.float32
+        fake.asarray = lambda x, dtype=None: np.asarray(x, dtype=dtype).view(Arr)
+        for name in ("exp", "log", "sqrt", "maximum", "where", "cumsum", "sum", "mean", "std",
+                     "matmul", "concatenate", "zeros", "full", "empty", "allclose", "arange"):
+            setattr(fake, name, wrap(getattr(np, name)) if name not in ("allclose",) else getattr(np, name))
+        fake.random = types.SimpleNamespace(default_rng=Gen)
+        monkeypatch.setitem(sys.modules, "cupy", fake)
+        monkeypatch.setattr("stochpylib.utils._backends.cupy_has_device", lambda: True)
+        monkeypatch.setattr("stochpylib.utils._backends.is_installed", lambda name: True if name == "cupy" else
+                            __import__("importlib").util.find_spec(name) is not None)
+        return Arr
+
+    def test_float32_option_changes_dtype_but_not_the_answer(self):
+        from stochpylib import financial_stochastics as fs, levy_processes as lv, montecarlo as mc, utils
+
+        sde = lv.SDE(lambda t, x: -0.5 * x, lambda t, x: 0.3 + 0 * x, 1.0)
+        p32 = lv.Euler_Maruyama(sde, 1.0, 40, 40_000, random_state=1, dtype="float32")
+        p64 = lv.Euler_Maruyama(sde, 1.0, 40, 40_000, random_state=1)
+        assert p32.dtype == np.float32 and p64.dtype == np.float64
+        assert abs(float(p32[:, -1].mean(dtype=np.float64)) - float(p64[:, -1].mean())) < 5 * float(p64[:, -1].std() / 200)
+        with utils.options(dtype="float32"):
+            gbm = fs.MonteCarloOptionPricing(100, 100, 1, 0.05, 0.2)
+            assert gbm.simulate_paths(500, 20, random_state=1).dtype == np.float32
+            r = mc.option_pricing_mc(n=400_000, random_state=2)
+            pi = mc.pi_estimation(400_000, random_state=2)
+        assert abs(r.estimate - 10.4506) < 5 * r.std_error
+        assert abs(pi.estimate - np.pi) < 5 * pi.std_error
+
+    def test_milstein_and_rk_float32(self):
+        from stochpylib import levy_processes as lv
+
+        sde = lv.SDE(lambda t, x: -0.5 * x, lambda t, x: 0.3 + 0 * x, 1.0)
+        for solver in (lv.Milstein, lv.Runge_Kutta_SDE):
+            out = solver(sde, 1.0, 30, 20_000, random_state=3, dtype="float32")
+            assert out.dtype == np.float32 and abs(float(out[:, -1].mean()) - np.exp(-0.5)) < 0.01
+
+    def test_cuda_device_without_cupy_raises_a_clear_error(self, monkeypatch):
+        from stochpylib import _config, montecarlo, utils
+
+        monkeypatch.setattr("stochpylib.utils._backends.cupy_has_device", lambda: False)
+        _config._BACKEND_CACHE.clear()
+        with utils.options(device="cuda"):
+            with pytest.raises(RuntimeError, match="CuPy sees no CUDA device"):
+                montecarlo.option_pricing_mc(n=1_000, random_state=1)
+        with utils.options(device="auto"):
+            assert _config.resolve_backend() is None
+            assert montecarlo.pi_estimation(2_000, random_state=1).n_samples == 2_000
+
+    def test_cupy_backend_native_float32_through_the_fake(self, monkeypatch):
+        from stochpylib import _config, financial_stochastics as fs, levy_processes as lv, montecarlo as mc, utils
+        from stochpylib.utils.performance import GPUBackend
+
+        arr = self._fake_cupy(monkeypatch)
+        _config._BACKEND_CACHE.clear()
+        gb = GPUBackend("cupy", native_rng=True, dtype="float32")
+        z = gb.standard_normal((6, 3), random_state=4)
+        assert isinstance(z, arr) and z.dtype == np.float32
+        np.testing.assert_array_equal(z, gb.standard_normal((6, 3), random_state=4))
+        assert gb.uniform((5,), random_state=1).dtype == np.float32
+        paths = gb.simulate_gbm(100.0, 0.05, 0.2, 1.0, 12, 50, random_state=2)
+        assert paths.dtype == np.float32 and paths.shape == (50, 13) and not isinstance(paths, arr)
+        with utils.options(device="cuda", dtype="float32"):
+            r = mc.option_pricing_mc(n=200_000, random_state=3)
+            pi = mc.pi_estimation(200_000, random_state=3)
+            sde = lv.SDE(lambda t, x: -0.5 * x, lambda t, x: 0.3 + 0 * x, 1.0)
+            em = lv.Euler_Maruyama(sde, 1.0, 20, 4_000, random_state=1)
+            gbm = fs.MonteCarloOptionPricing(100, 100, 1, 0.05, 0.2).price(n_paths=100_000, random_state=1,
+                                                                            antithetic=False)
+        assert abs(r.estimate - 10.4506) < 5 * r.std_error and abs(pi.estimate - np.pi) < 5 * pi.std_error
+        assert em.dtype == np.float32 and not isinstance(em, arr)
+        assert abs(gbm.estimate - 10.4506) < 5 * gbm.std_error
+        _config._BACKEND_CACHE.clear()
+
+    def test_cupy_facts_and_kernel_check(self, monkeypatch):
+        import types
+
+        from stochpylib.utils import _backends
+
+        monkeypatch.setitem(sys.modules, "cupy", None)
+        assert _backends.cupy_facts() == {"installed": False}
+        fake = types.ModuleType("cupy")
+        fake.__version__ = "13.9.0"
+        rt = types.SimpleNamespace(
+            runtimeGetVersion=lambda: 13000, driverGetVersion=lambda: 13000, getDeviceCount=lambda: 1,
+            getDeviceProperties=lambda i: {"name": b"NVIDIA GeForce RTX 5080", "major": 12, "minor": 0,
+                                           "totalGlobalMem": 17_000_000_000})
+        fake.cuda = types.SimpleNamespace(runtime=rt)
+        fake.float64 = np.float64
+        fake.arange = np.arange
+        fake.allclose = np.allclose
+        fake.ElementwiseKernel = lambda inp, out, body, name: (lambda x: x * 2.0 + 1.0)
+        monkeypatch.setitem(sys.modules, "cupy", fake)
+        monkeypatch.setattr("stochpylib.utils._backends.is_installed", lambda name: True)
+        facts = _backends.cupy_facts()
+        assert facts["capability"] == "12.0" and facts["name"] == "NVIDIA GeForce RTX 5080"
+        assert facts["cuda_runtime"] == 13000 and facts["vram_gb"] == 17.0
+        assert _backends.cupy_kernel_check() is True
+        rt.getDeviceCount = lambda: (_ for _ in ()).throw(RuntimeError("driver"))
+        assert "driver" in _backends.cupy_facts()["error"]

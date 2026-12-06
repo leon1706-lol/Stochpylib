@@ -30,6 +30,9 @@ from stochpylib.utils.io import (
 from stochpylib.utils.compat import (
     jax_interface, numpy_interface, pandas_interface, scipy_interface, torch_interface,
 )
+from stochpylib.utils.config import (
+    PerformanceOptions, get_options, options, reset_options, set_options, use_profile,
+)
 from stochpylib.utils._results import FitResult, OutlierResult
 from stochpylib.utils.autodiff import grad, hessian, jacobian, value_and_grad
 
@@ -47,6 +50,7 @@ __all__ = [
     "MemoryPool",
     "OutlierResult",
     "ParallelSimulation",
+    "PerformanceOptions",
     "Profiler",
     "RandomStream",
     "Reproducibility",
@@ -59,6 +63,7 @@ __all__ = [
     "from_dict",
     "from_json",
     "from_pickle",
+    "get_options",
     "goodness_of_fit",
     "grad",
     "hessian",
@@ -67,10 +72,13 @@ __all__ = [
     "missing_imputation",
     "moment_matching",
     "numpy_interface",
+    "options",
     "outlier_detection",
     "pandas_interface",
     "random_state",
+    "reset_options",
     "scipy_interface",
+    "set_options",
     "set_seed",
     "spawn_generator",
     "summary",
@@ -78,6 +86,7 @@ __all__ = [
     "to_json",
     "to_pickle",
     "torch_interface",
+    "use_profile",
     "value_and_grad",
 ]
 

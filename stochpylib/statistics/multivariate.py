@@ -5,7 +5,8 @@ correlation, discriminant analysis, clustering, and multidimensional scaling.
 import math
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 from stochpylib.statistics._common import _as_2d, _f_sf, _rng
 from stochpylib.statistics._result import (

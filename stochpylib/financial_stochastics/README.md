@@ -104,6 +104,11 @@ dependencies.
 - **`LongstaffSchwartz.price(out_of_sample=True, upper_bound=True)`**: an independent-path low estimate and an Andersen-Broadie dual upper bound (`extras["upper"]`, `"duality_gap"`).
 - **`LMM.simulate(scheme="pc")`** (Hunter-Jaeckel-Joshi predictor-corrector, the default) removes most of the Euler drift bias; `"euler"` remains.
 
+## New in V0.21.0
+
+- The credit, option-pricing, rate-model and stochastic-volatility simulators take `n_jobs=`/`parallel_backend=` (default from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md))); results are identical for any worker count.
+- `MonteCarloOptionPricing.simulate_paths`/`price` take `backend=` (CuPy) and `dtype="float32"`; the estimate and its standard error are always accumulated in float64.
+
 ## Notes
 
 - The Longstaff-Schwartz in-sample standard error is slightly optimistic; use the out-of-sample estimate and the duality gap for a defensible bracket.

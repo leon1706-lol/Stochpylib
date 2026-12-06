@@ -9,6 +9,7 @@ working on the library — they hold the structure and plan context.
 | [`Development.md`](Development.md) | Package layout decisions and workflow notes (why tests live outside the package, naming history, the wrap-up workflow) |
 | [`architecture.md`](architecture.md) | The full system architecture: design thesis, module map, the common distribution contract, cross-cutting conventions, and per-module design notes |
 | [`infrastructure.md`](infrastructure.md) | Build/packaging/CI runbook: local setup, the `spl` CLI, GitHub Actions workflows, the PyPI Trusted-Publisher release pipeline |
+| [`performance.md`](performance.md) | The opt-in performance options (parallel, GPU, float32, numba), presets, the profile opt-in and the numerics rules |
 | [`project_structure.md`](project_structure.md) | The annotated directory tree: what every folder and top-level file is for |
 | [`CHANGELOG.md`](CHANGELOG.md) | Detailed, append-only, per-phase build history: what was built, when, and why |
 | [`Probleme.md`](Probleme.md) | Audit log of bugs and infrastructure issues, each with a severity rating (1–10) and a status from the legend at the top (fixed / partial / closed). Add an entry for every bug you find and fix |

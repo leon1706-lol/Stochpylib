@@ -53,6 +53,10 @@ an honest standard error and confidence interval.
 - **Sobol in up to 1111 dimensions** (Joe-Kuo direction numbers stored compactly, the matrix built lazily), equal to `scipy.stats.qmc.Sobol` set-wise.
 - **`risk_analysis(method="filtered")`**: filtered historical simulation (GARCH(1,1) volatility, bootstrapped standardised residuals) with horizon scaling and quantile standard errors.
 
+## New in V0.21.0
+
+- `pi_estimation` and `option_pricing_mc` take `dtype="float32"` and `backend=` (CuPy); estimates stay float64. `parallelizable` estimators take their `n_jobs`/`parallel_backend` default from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md)).
+
 ## Notes
 
 - Historical VaR/ES (`method="historical"`) are quantile estimates on the raw sample; use `"filtered"` for volatility-clustered returns.

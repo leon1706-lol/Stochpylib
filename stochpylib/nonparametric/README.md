@@ -95,6 +95,10 @@ than defining new result types.
 - **`LogsplineEstimator(knots="adaptive")`**: Kooperberg-Stone stepwise knot deletion with BIC (`n_knots_`, `bic_path_`, `converged_`).
 - **Local estimators** (`LocalPolynomialReg`, `QuantileRegression(method="local")`) restrict each query to a sorted kernel window (`n_kernel_evals_`), and `GPR_Nonparametric` no longer double-counts noise.
 
+## New in V0.21.0
+
+- The permutation tests and correlation permutation nulls resample in parallel chunks (default from the options (`stochpylib.utils.options`, see [`development/performance.md`](../../development/performance.md))); results are identical for any worker count.
+
 ## Notes
 
 - A raw k-NN density does not integrate to 1; `NearestNeighborDensity` truncates (and renormalises) to its support and is zero outside it.

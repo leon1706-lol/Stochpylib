@@ -24,3 +24,11 @@ def logp_std_normal(theta):
     """Standard-normal log-density, used as a picklable MCMC target for the
     ``backend="process"`` sampler test."""
     return float(-0.5 * np.sum(theta ** 2))
+
+
+def current_options(_):
+    """The performance options a process worker sees, as ``(n_jobs, dtype)``."""
+    from stochpylib import _config
+
+    opts = _config.current()
+    return opts.n_jobs, opts.dtype

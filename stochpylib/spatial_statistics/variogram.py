@@ -10,7 +10,8 @@ only -- scipy.stats is the test suite's oracle only.
 """
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 from stochpylib.spatial_statistics._common import _as_coords, _as_values, _pairwise
 

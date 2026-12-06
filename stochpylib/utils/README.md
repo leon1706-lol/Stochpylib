@@ -105,6 +105,12 @@ to_json(est, path="estimate.json")
 - **`missing_imputation`**: real `max_iter`/`tol` handling, per-column logistic/Poisson/Bayesian-OLS models for `"mice"`, multiple imputation (`n_imputations`), and an EM M-step with the conditional-covariance term.
 - **`torch_interface`/`jax_interface`** map many more distributions (subclasses by MRO) and wrap any other `Distribution` generically; `jax` runs inside a scoped float64 context.
 
+## New in V0.21.0
+
+- Six names: `PerformanceOptions`, `options` (context manager, also `preset="fast"|"gpu"|"server"|"exact"`), `set_options`, `reset_options`, `get_options`, `use_profile`. Defaults reproduce v0.20.5 exactly; see [`development/performance.md`](../../development/performance.md).
+- `GPUBackend(dtype=...)` draws and returns float32/float64 and seeds the device RNG from `random_state`; `uniform()` was added. float32 applies to path simulation and pricing only, never to fits or `rvs`, and estimates return float64.
+- `_backends` gained `numba_jit`, `numba_facts`, `cupy_facts` and `cupy_kernel_check` (all lazy imports).
+
 ## Notes
 
 - `Generator`/`SeedSequence` are numpy's own classes, re-exported for convenience; numpy's semantics apply.

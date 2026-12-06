@@ -219,3 +219,13 @@ development history; see [`README.md`](../README.md) for current usage docs and
 - **Changed defaults** (old behaviour stays reachable): `BDF` adaptive when neither `h` nor `n_steps` is given; Bates `scheme="exact"`; LMM `scheme="pc"`; Niederreiter `construction="niederreiter"`; EP/VI algorithms; `gradient="auto"`; Fine-Gray sandwich variance; `risk_analysis` reports `std_error`; unknown `MixtureModel` families raise; CWT default scales are in samples; Lindley default `grid_size` 2^13.
 - **Housekeeping.** Python 3.14 joins the CI matrix, a `slow` marker enables `pytest -m "not slow"`, new guards cover banners, layering, `scipy.spatial`, docs and CI; ~69 bugs fixed (Probleme #133-201, #20 rewritten). The only remaining limitation is real-GPU validation of `cupy`; the PyPI release awaits the v0.20.5 tag.
 - **Version 0.20.5.**
+
+
+## Phase 41 — V0.21.0 workstation-ready
+- **Opt-in performance options.** `utils.options/set_options/use_profile/get_options/reset_options` and `PerformanceOptions` control `n_jobs`, `parallel_backend`, `chunk_size`, `device`, `dtype`, `jit` and `blas_threads`; every default is byte-identical to v0.20.5 (golden hashes) and results record the non-default configuration in `extras["compute"]`.
+- **Multi-core.** 23 path simulators (`parallel_paths`), the bootstrap / permutation resamplers (`parallel_resample`) and MCMC chains parallelise with worker-count-invariant streams; process workers inherit the options and a BLAS thread guard prevents oversubscription.
+- **float32, CuPy and numba.** Path simulation and MC pricing run in float32 with float64 accumulation, `GPUBackend` gained dtype and device-native RNG, SDE solvers and option pricing accept `backend=`, and `_kernels` supplies numba GARCH/EGARCH/ARMA recursions (GARCH fit 18x faster, identical variances).
+- **Lightweight start.** Lazy subpackages and lazy scipy proxies cut `import stochpylib` from 3.70 s to 0.22 s and `spl --version` from 3.62 s to 0.65 s.
+- **Machine tooling.** `spl hardware show|verify|profile`, `spl bench [--matrix] [--save]` and `spl migrate export|import|verify` (hashed bundle, all-or-nothing import, Claude memory remap), plus `development/scripts/{run_tests.py,new_pc_setup.ps1,server_setup.sh}`.
+- **Five problems** logged (Probleme #202-206; #205 stays partial until the real-GPU verify report).
+- **Version 0.21.0.**

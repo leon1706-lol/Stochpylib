@@ -20,7 +20,8 @@ numerically integrated tau.
 """
 
 import numpy as np
-from scipy import integrate, special
+from scipy import special
+from stochpylib._lazy import integrate
 
 from stochpylib._rng import as_generator as _rng
 from stochpylib.copulas._base import BaseCopula

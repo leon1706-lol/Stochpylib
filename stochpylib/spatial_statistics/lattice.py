@@ -10,7 +10,7 @@ existing ``_numeric_hessian`` convention (``statistics._common``).
 """
 
 import numpy as np
-from scipy.optimize import minimize_scalar
+from stochpylib._lazy import optimize
 
 from stochpylib import _autodiff
 from stochpylib.statistics._common import _numeric_hessian
@@ -77,7 +77,7 @@ class SARModel:
             ll = -0.5 * n * (np.log(2.0 * np.pi) + 1.0) - 0.5 * n * np.log(sigma2) + logdet(rho)
             return -ll
 
-        res = minimize_scalar(neg_conc_loglik, bounds=(rho_lo, rho_hi), method="bounded")
+        res = optimize.minimize_scalar(neg_conc_loglik, bounds=(rho_lo, rho_hi), method="bounded")
         rho = float(res.x)
         beta, sigma2 = fit_at(rho)
         self.rho_, self.beta_, self.sigma2_ = rho, beta, sigma2
@@ -168,7 +168,7 @@ class CARModel:
             ll = -0.5 * n * np.log(2.0 * np.pi) - 0.5 * n * np.log(sigma2) + 0.5 * logdet(rho) - 0.5 * n
             return -ll
 
-        res = minimize_scalar(neg_conc_loglik, bounds=(rho_lo, rho_hi), method="bounded")
+        res = optimize.minimize_scalar(neg_conc_loglik, bounds=(rho_lo, rho_hi), method="bounded")
         rho = float(res.x)
         beta, sigma2 = fit_at(rho)
         self.rho_, self.beta_, self.sigma2_ = rho, beta, sigma2

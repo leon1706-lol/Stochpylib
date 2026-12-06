@@ -11,7 +11,8 @@ psi-functions, specialized to the one-sample (and, for R, two-sample) case.
 import math
 
 import numpy as np
-from scipy import optimize, special
+from scipy import special
+from stochpylib._lazy import optimize
 
 from stochpylib.robust_statistics._base import RobustEstimator
 from stochpylib.robust_statistics._common import (

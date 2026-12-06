@@ -7,7 +7,7 @@ re-deriving any of it.
 import math
 
 import numpy as np
-from scipy import optimize
+from stochpylib._lazy import optimize
 
 from stochpylib.utils._results import FitResult, OutlierResult
 

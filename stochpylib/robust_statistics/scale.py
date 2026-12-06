@@ -7,8 +7,11 @@ requiring a location estimate; ``RobustStd`` dispatches to all of them plus
 Huber/biweight/tau scale M-estimators.
 """
 
+import functools
+
 import numpy as np
 
+from stochpylib._parallel import parallel_resample
 from stochpylib.robust_statistics._base import RobustEstimator
 from stochpylib.robust_statistics._common import (
     _biweight_midvariance, _kth_pairwise, _lomed, _mad, _QN_CONST, _rng,
@@ -52,10 +55,13 @@ def _bootstrap_se(x, statistic, n_boot, random_state):
     if n_boot is None or n_boot <= 0:
         return float("nan"), None
     rng = _rng(random_state)
-    n = len(x)
-    idx = rng.integers(0, n, size=(n_boot, n))
-    boot = np.array([statistic(x[row]) for row in idx])
+    boot = parallel_resample(functools.partial(_boot_chunk, x, statistic), n_boot, rng)
     return float(np.std(boot, ddof=1)), boot
+
+
+def _boot_chunk(x, statistic, size, rng):
+    idx = rng.integers(0, len(x), size=(size, len(x)))
+    return np.array([statistic(x[row]) for row in idx])
 
 
 class MedianAbsoluteDeviation(RobustEstimator):

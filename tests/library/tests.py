@@ -913,12 +913,13 @@ def test_autodiff_engine_imports_only_numpy_and_scipy_special():
 
 
 def test_private_infrastructure_never_imports_public_modules():
-    """The shared infrastructure (_rng, _parallel, _autodiff, _neighbors) sits below every public module: no
+    """The shared infrastructure (_rng, _parallel, _autodiff, _neighbors, _config, _kernels, _lazy) sits below every public module: no
     module-level import of one (``_parallel`` imports ``montecarlo`` lazily, inside a function, on purpose)."""
     import pathlib
 
     pkg_dir = pathlib.Path(stochpylib.__file__).parent
-    for name in ("_rng.py", "_parallel.py", "_autodiff.py", "_neighbors.py"):
+    for name in ("_rng.py", "_parallel.py", "_autodiff.py", "_neighbors.py", "_config.py", "_kernels.py",
+                 "_lazy.py"):
         for module, names in _imports_of(pkg_dir / name, top_level_only=True):
             if module.split(".")[0] != "stochpylib":
                 continue
@@ -980,3 +981,64 @@ def test_autodiff_gradients_flow_through_mcmc_optimization_and_bayesian():
     post = posterior(Normal(0, 10), likelihood("normal", y, sigma=1.0), method="laplace")
     assert float(np.asarray(post.mean_).ravel()[0]) == pytest.approx(
         50 * y.mean() / (50 + 1 / 100), rel=1e-5)
+
+
+def test_import_is_lazy_and_light():
+    """`import stochpylib` loads no subpackage and no scipy; a module loads on first attribute use."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, time\n"
+        "t = time.perf_counter()\n"
+        "import stochpylib\n"
+        "subs = sorted(m for m in sys.modules if m.startswith('stochpylib.') and m.count('.') == 1)\n"
+        "print(repr(subs), 'scipy' in sys.modules, 'stochpylib.distributions' in sys.modules)\n"
+        "stochpylib.distributions.Normal\n"
+        "print('stochpylib.distributions' in sys.modules, 'distributions' in dir(stochpylib), "
+        "'options' in dir(stochpylib), callable(stochpylib.options))\n"
+        "ns = {}\n"
+        "exec('from stochpylib import *', ns)\n"
+        "print(sorted(set(stochpylib.__all__) - set(ns)))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    first, second, third = out.stdout.strip().splitlines()
+    subs, scipy_loaded, dist_loaded = first.rsplit(" ", 2)
+    allowed = {"_config", "_lazy", "_rng", "_parallel"}
+    loaded = {s.split(".")[1] for s in eval(subs)}
+    assert loaded <= allowed, f"subpackages imported eagerly: {loaded - allowed}"
+    assert scipy_loaded == "False" and dist_loaded == "False"
+    assert second == "True True True True" and third == "[]"
+
+
+def test_cheap_cli_commands_import_no_subpackage():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "import stochpylib.cli as c\n"
+        "c.main(['cite'])\n"
+        "print(sorted(m for m in sys.modules if m.startswith('stochpylib.') and m.count('.') == 1 "
+        "and not m.split('.')[1].startswith('_') and not m.split('.')[1].startswith('cli')))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "[]", out.stdout
+
+
+def test_lazy_scipy_modules_import_on_first_use():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "from stochpylib._lazy import optimize\n"
+        "before = 'scipy.optimize' in sys.modules\n"
+        "optimize.brentq(lambda x: x - 1.0, 0.0, 2.0)\n"
+        "print(before, 'scipy.optimize' in sys.modules)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "False True"

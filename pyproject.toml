@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stochpylib"
-version = "0.20.5"
+version = "0.21.0"
 description = "A Python library for probability, distributions, stochastic processes, and statistical computing"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,7 @@ torch = ["torch"]
 jax = ["jax"]
 numba = ["numba"]
 gpu = ["cupy-cuda12x"]
+gpu-cuda13 = ["cupy-cuda13x"]
 all = ["pandas", "torch", "jax", "numba"]
 
 [project.scripts]
