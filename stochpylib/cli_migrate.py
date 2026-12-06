@@ -270,8 +270,8 @@ def _open_source(source):
         tmp = long_path(tempfile.mkdtemp(prefix="spl-import-"))
         with zipfile.ZipFile(long_path(source)) as zf:
             for name in zf.namelist():
-                target = (tmp / name).resolve()
-                if tmp.resolve() not in target.parents and target != tmp.resolve():
+                parts = name.replace(chr(92), "/").split("/")
+                if name.startswith(("/", chr(92))) or ".." in parts or ":" in parts[0]:
                     raise TransferError(f"unsafe path in zip: {name}")
             for info in zf.infolist():
                 target = tmp / info.filename

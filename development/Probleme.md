@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fleon1706-lol%2FStochpylib%2Fmain%2Fdevelopment%2Fstats.json&query=%24.tests_badge&label=tests&color=brightgreen&style=flat-square&labelColor=1A1A1A" alt="tests passing (live)">
   <img src="https://img.shields.io/badge/python-3.10%2B-FF8C00?style=flat-square&labelColor=1A1A1A&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/%F0%9F%93%84%20license-MIT-8B5CF6?style=flat-square&labelColor=1A1A1A" alt="License: MIT">
-  <img src="https://img.shields.io/badge/problems-207%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="207 problem entries">
+  <img src="https://img.shields.io/badge/problems-208%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="208 problem entries">
 </p>
 
 Bugs and infrastructure issues found while building `stochpylib`, how they were fixed
@@ -2505,5 +2505,17 @@ tolerances ≥ 3 SE).
 **Fix:** The test first runs `bash -c "echo spl-ok"` and skips when no real shell answers; `*.sh` is pinned to LF in `.gitattributes`.
 
 **Verification:** The test passes locally with Git Bash; the Windows cells run it as a skip.
+
+---
+
+### 208. `spl migrate import` rejected every zip on Python 3.10 / Windows while checking member names
+
+**Severity:** 4/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** The zip-slip guard called `Path.resolve()` on an extended-length path containing `..`, which raises `OSError: [WinError 123]` on Python 3.10.
+
+**Fix:** The guard is a string check on the member name (absolute, drive letter or `..` component are refused) and never touches the filesystem.
+
+**Verification:** The unsafe-zip test passes on Python 3.14 locally and on the 3.10 Windows CI cell.
 
 ---
