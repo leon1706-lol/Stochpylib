@@ -121,7 +121,7 @@ def _git(root, args, run=None):
         code, out = run(["git", *args], root)
     else:
         try:
-            proc = subprocess.run(["git", *args], cwd=root, capture_output=True)
+            proc = subprocess.run(["git", "-c", "core.longpaths=true", *args], cwd=root, capture_output=True)
         except OSError as exc:
             raise TransferError(f"git is not available ({exc})") from exc
         code, out = proc.returncode, proc.stdout
@@ -211,7 +211,7 @@ def export_transfer(root, destination, *, include_secrets=False, only=None, allo
     if dry_run:
         return result
     destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
+    long_path(destination).mkdir(parents=True, exist_ok=True)
     free = disk_usage(destination).free
     if free < total * FREE_SPACE_MARGIN:
         raise TransferError(f"not enough free space at {destination}: need {total * FREE_SPACE_MARGIN / 1e9:.2f} GB, "

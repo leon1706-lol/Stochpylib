@@ -1,9 +1,9 @@
 {
   "version": "0.21.0",
-  "tests_collected": 3588,
-  "tests_passed": 3586,
+  "tests_collected": 3589,
+  "tests_passed": 3587,
   "tests_skipped": 2,
-  "tests_badge": "3586 of 3588 passing",
+  "tests_badge": "3587 of 3589 passing",
   "spec_names_total": 794,
   "spec_names_done": 794,
   "spec_names_badge": "794 of 794"

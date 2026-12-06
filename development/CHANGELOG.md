@@ -227,5 +227,6 @@ development history; see [`README.md`](../README.md) for current usage docs and
 - **float32, CuPy and numba.** Path simulation and MC pricing run in float32 with float64 accumulation, `GPUBackend` gained dtype and device-native RNG, SDE solvers and option pricing accept `backend=`, and `_kernels` supplies numba GARCH/EGARCH/ARMA recursions (GARCH fit 18x faster, identical variances).
 - **Lightweight start.** Lazy subpackages and lazy scipy proxies cut `import stochpylib` from 3.70 s to 0.22 s and `spl --version` from 3.62 s to 0.65 s.
 - **Machine tooling.** `spl hardware show|verify|profile`, `spl bench [--matrix] [--save]` and `spl migrate export|import|verify` (hashed bundle, all-or-nothing import, Claude memory remap), plus `development/scripts/{run_tests.py,new_pc_setup.ps1,server_setup.sh}`.
-- **Seven problems** logged (Probleme #202-208; #205 stays partial until the real-GPU verify report).
+- **Real-GPU validation.** `spl hardware verify` passes all nine checks on the RTX 5080; it exposed a float32 stream mismatch, missing CUDA headers in the `gpu` extras and a long-path gap in `migrate export` (Probleme #209-211).
+- **Ten problems** logged (Probleme #202-211).
 - **Version 0.21.0.**

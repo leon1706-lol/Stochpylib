@@ -342,6 +342,14 @@ class TestGPUBackendNumpy:
         b = np.random.default_rng(5).standard_normal((100,))
         assert np.allclose(a, b)
 
+    def test_float32_draws_are_rounded_float64_draws(self):
+        gb = GPUBackend("numpy", dtype="float32")
+        z = gb.standard_normal((500,), random_state=5)
+        u = gb.uniform((500,), random_state=5)
+        assert z.dtype == np.float32 and u.dtype == np.float32
+        assert np.allclose(z, np.random.default_rng(5).standard_normal(500), atol=1e-6)
+        assert np.allclose(u, np.random.default_rng(5).random(500), atol=1e-6)
+
     def test_mc_estimate_returns_mcresult(self):
         gb = GPUBackend("numpy")
         vals = np.random.default_rng(0).standard_normal(1000)

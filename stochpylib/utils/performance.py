@@ -353,7 +353,8 @@ class GPUBackend:
                 cupy = _backends.import_backend("cupy")
                 return cupy.random.default_rng(seed).standard_normal(shape, dtype=self._np_dtype)
         from stochpylib import _rng
-        z = _rng.as_generator(random_state).standard_normal(shape, dtype=self._np_dtype)
+        # float32 draws come from a different numpy algorithm; draw float64 and cast to keep the stream shared
+        z = _rng.as_generator(random_state).standard_normal(shape).astype(self._np_dtype, copy=False)
         return self.asarray(z)
 
     @_jax_scoped
@@ -375,7 +376,8 @@ class GPUBackend:
                 cupy = _backends.import_backend("cupy")
                 return cupy.random.default_rng(seed).random(shape, dtype=self._np_dtype)
         from stochpylib import _rng
-        return self.asarray(_rng.as_generator(random_state).random(shape, dtype=self._np_dtype))
+        u = _rng.as_generator(random_state).random(shape).astype(self._np_dtype, copy=False)
+        return self.asarray(u)
 
     @_jax_scoped
     def simulate_gbm(self, S0, mu, sigma, T, n_steps, n_paths, random_state=None):

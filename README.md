@@ -50,9 +50,8 @@ execution, reproducibility, data cleaning, serialization, interop). See
 
 ## Known Limitations
 
-- **The CuPy / CUDA paths (`device="cuda"`, `GPUBackend("cupy")`) have not been validated on real GPU hardware.** CI exercises them only
-  through an injected fake module (hosted runners have no GPU); `spl hardware verify` is the real-device proof and
-  runs on the RTX 5080 workstation next (Probleme #205). Every other optional backend
+- **The CuPy / CUDA paths (`device="cuda"`, `GPUBackend("cupy")`) run in CI only through an injected fake module** (hosted runners
+  have no GPU); `spl hardware verify` is the real-device proof and passes on the RTX 5080 workstation (Probleme #205). Every other optional backend
   (pandas, torch, jax, numba, matplotlib) runs for real in its own CI job.
 - **PyPI lags the repository** (`0.6.4` published; `0.21.0` is the repository version) until
   the `v0.21.0` tag is pushed. Install from source for the current code; see
@@ -396,7 +395,7 @@ conventions and its documented limitations — this table is the index:
 pytest tests/ -v
 ```
 
-**3586 passed / 2 skipped** (the 2 skips are documented VonMises/Kumaraswamy scipy
+**3587 passed / 2 skipped** (the 2 skips are documented VonMises/Kumaraswamy scipy
 cross-checks, covered by dedicated checks instead).
 
 - Deterministic — fixed seeds everywhere, lives outside the installed package.

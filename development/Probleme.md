@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fleon1706-lol%2FStochpylib%2Fmain%2Fdevelopment%2Fstats.json&query=%24.tests_badge&label=tests&color=brightgreen&style=flat-square&labelColor=1A1A1A" alt="tests passing (live)">
   <img src="https://img.shields.io/badge/python-3.10%2B-FF8C00?style=flat-square&labelColor=1A1A1A&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/%F0%9F%93%84%20license-MIT-8B5CF6?style=flat-square&labelColor=1A1A1A" alt="License: MIT">
-  <img src="https://img.shields.io/badge/problems-208%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="208 problem entries">
+  <img src="https://img.shields.io/badge/problems-211%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="211 problem entries">
 </p>
 
 Bugs and infrastructure issues found while building `stochpylib`, how they were fixed
@@ -2474,13 +2474,13 @@ tolerances ≥ 3 SE).
 
 ### 205. GPU paths are verified only through a numpy-backed fake CuPy
 
-**Severity:** 5/10 · **Status:** 🟡 `partial` (V0.21.0)
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.21.0)
 
 **Problem:** The development PC has no CUDA device, so `device="cuda"`, the float32 kernels and the Blackwell (sm_120) NVRTC path have only run against a fake.
 
 **Fix:** `spl hardware verify` runs nine checks against the real device (kernel compile, f64/f32 agreement, pricing within 4 SE of Black-Scholes) and writes a report.
 
-**Verification:** Pending on the RTX 5080 workstation; the entry is closed with that report (arrival checklist in `todo.md`).
+**Verification:** On the RTX 5080 workstation (driver 610.88, CUDA runtime 13.2, CuPy 14.2) all nine checks pass; the run exposed #209-211.
 
 ---
 
@@ -2517,5 +2517,41 @@ tolerances ≥ 3 SE).
 **Fix:** The guard is a string check on the member name (absolute, drive letter or `..` component are refused) and never touches the filesystem.
 
 **Verification:** The unsafe-zip test passes on Python 3.14 locally and on the 3.10 Windows CI cell.
+
+---
+
+### 209. float32 `GPUBackend` draws were a different random stream than float64
+
+**Severity:** 6/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** `standard_normal` / `uniform` asked numpy for `dtype=float32` directly, which uses another algorithm and yields different numbers, not rounded float64 ones; on the real GPU `gpu-agreement-f32` failed with a max relative error of 2.1.
+
+**Fix:** The shared-stream path draws float64 and casts to the backend dtype.
+
+**Verification:** `spl hardware verify` on the RTX 5080: f32 error 2.3e-07 against the 1e-4 tolerance.
+
+---
+
+### 210. The `gpu` and `gpu-cuda13` extras could not compile a CuPy kernel
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** `cupy-cuda13x` without the CUDA toolkit headers fails every NVRTC kernel with "Failed to find CUDA headers" on a PC with no CUDA toolkit installed (four `hardware verify` checks).
+
+**Fix:** The extras depend on `cupy-cuda12x[ctk]` / `cupy-cuda13x[ctk]`.
+
+**Verification:** After installing the `[ctk]` wheels, `cupy-kernel` and both GPU agreement checks run.
+
+---
+
+### 211. `spl migrate export` dropped over-260-character files when git's long-path support was off
+
+**Severity:** 5/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** On Windows without `core.longpaths`, `git ls-files` silently skipped the deepest vault notes, and the export destination was created without `long_path`; the 260-character round-trip test failed on a fresh machine.
+
+**Fix:** Every git call runs with `-c core.longpaths=true` and the destination folder goes through `long_path`.
+
+**Verification:** `tests/machine` passes (77 passed) on the fresh Windows 11 workstation.
 
 ---
