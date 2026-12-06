@@ -656,7 +656,10 @@ class TestScripts:
         assert "set -euo pipefail" in text and "\r" not in text
         assert "gpu-cuda13" in text and "cupy-cuda" not in text
         try:
-            bash = subprocess.run(["bash", "-n", script.name], capture_output=True, text=True, cwd=SCRIPTS)
-        except OSError:
+            probe = subprocess.run(["bash", "-c", "echo spl-ok"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
             pytest.skip("bash not available")
+        if probe.stdout.strip() != "spl-ok":
+            pytest.skip("bash is a stub without a distribution (Windows WSL launcher)")
+        bash = subprocess.run(["bash", "-n", script.name], capture_output=True, text=True, cwd=SCRIPTS)
         assert bash.returncode == 0, bash.stderr

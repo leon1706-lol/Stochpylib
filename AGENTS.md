@@ -148,7 +148,13 @@ manual real repro — green unit tests alone have missed real bugs here.
    `tests/docs/tests.py` recomputes every number the docs claim — it fails
    on any drift.
 6. **Git — ask, don't act:** stage only intended files, never secrets; propose
-   the exact commit message (`vX.Y.Z: <short description>`) and wait. Same
+   the exact commit message (`vX.Y.Z: <short description>`) and wait.
+   **A release's follow-up commits carry a fourth number.** When a release (say V0.21.0)
+   lands as several commits (CI fixes, hotfixes), each message after the first starts with
+   the release and its place in it: `V0.21.0.1: ...`, `V0.21.0.2: ...`, counted from the
+   first follow-up (`git log --oneline --grep "^V0.21.0"` shows how many exist). The fourth
+   number is for commit messages only: tags, `pyproject` versions, the CHANGELOG heading and
+   Probleme entries keep three (`v0.21.0`, `## Phase 41 — V0.21.0`, `(V0.21.0)`). Same
    for anything with side effects outside the checkout (publish, tags).
 7. **Vault handoff:** from `Stochpylib-Obsidian-Vault/`, run
    `scripts/generate_code_graph.py` and `scripts/regenerate_vault.py`

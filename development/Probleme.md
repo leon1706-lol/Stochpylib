@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fleon1706-lol%2FStochpylib%2Fmain%2Fdevelopment%2Fstats.json&query=%24.tests_badge&label=tests&color=brightgreen&style=flat-square&labelColor=1A1A1A" alt="tests passing (live)">
   <img src="https://img.shields.io/badge/python-3.10%2B-FF8C00?style=flat-square&labelColor=1A1A1A&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/%F0%9F%93%84%20license-MIT-8B5CF6?style=flat-square&labelColor=1A1A1A" alt="License: MIT">
-  <img src="https://img.shields.io/badge/problems-206%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="206 problem entries">
+  <img src="https://img.shields.io/badge/problems-207%20entries-0097E8?style=flat-square&labelColor=1A1A1A" alt="207 problem entries">
 </p>
 
 Bugs and infrastructure issues found while building `stochpylib`, how they were fixed
@@ -2493,5 +2493,17 @@ tolerances ≥ 3 SE).
 **Fix:** Every file operation of export, import, verify and zip handling goes through `long_path` (extended-length `\\?\` form on Windows), and the git bundle is written to a short temporary path first.
 
 **Verification:** A real export, clone, import and verify of this repository (2663 files, vault included) matches every sha256, and a regression test round-trips files whose paths exceed 260 characters.
+
+---
+
+### 207. The `server_setup.sh` syntax test failed on Windows CI runners
+
+**Severity:** 2/10 · **Status:** 🟢 `fixed` (V0.21.0)
+
+**Problem:** `bash` on the hosted Windows runners is the WSL launcher stub ("no installed distributions"), so `bash -n` exited 1 on all five Windows cells while Ubuntu passed.
+
+**Fix:** The test first runs `bash -c "echo spl-ok"` and skips when no real shell answers; `*.sh` is pinned to LF in `.gitattributes`.
+
+**Verification:** The test passes locally with Git Bash; the Windows cells run it as a skip.
 
 ---
